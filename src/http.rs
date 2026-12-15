@@ -1,4 +1,5 @@
-use crate::model::{redact_stream_url, Secret};
+use crate::model::{redact_stream_url, scrub, Secret};
+use crate::presets;
 use crate::status::{Board, RelaySwitch, Snapshot};
 use crate::store::Store;
 use axum::extract::{Path, Request, State};
@@ -38,6 +39,7 @@ pub(crate) fn router(
         .route("/", get(index))
         .route("/api/status", get(status))
         .route("/api/events", get(events))
+        .route("/api/presets", get(presets_index))
         .route("/api/destinations", get(list).post(add))
         .route("/api/destinations/{id}", axum::routing::delete(remove))
         .route("/api/destinations/{id}/enabled", post(set_enabled))
@@ -204,15 +206,64 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"status failed\"".to_string())
 }
 
+async fn presets_index() -> impl IntoResponse {
+    let presets = presets::all()
+        .iter()
+        .map(|preset| PresetBody {
+            id: preset.id,
+            name: preset.name,
+            url: presets::normalized_url(preset).expect("preset url"),
+            server_label: preset.server_label,
+            key_label: preset.key_label,
+        })
+        .collect();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(PresetList { presets }),
+    )
+}
+
 async fn add(
     State(st): State<AppState>,
     Json(body): Json<AddBody>,
 ) -> Result<(StatusCode, Json<PublicDest>), ApiError> {
-    let dest = st
-        .store
-        .add(&body.name, &body.url, Secret::new(body.key))
-        .map_err(map_store)?;
+    let url = match publish_url(&body) {
+        Ok(url) => url,
+        Err(err) => {
+            return Err(map_store(scrub(&err, &Secret::new(body.key.as_str()))));
+        }
+    };
+    let key = Secret::new(body.key);
+    let dest = match st.store.add(&body.name, &url, key.clone()) {
+        Ok(dest) => dest,
+        Err(err) => return Err(map_store(scrub(&err, &key))),
+    };
     Ok((StatusCode::CREATED, Json(public_dest(&dest))))
+}
+
+fn publish_url(body: &AddBody) -> Result<String, String> {
+    let id = body
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let Some(id) = id else {
+        return required_url(body, "destination url");
+    };
+    let preset = presets::get(id).ok_or_else(|| format!("unknown preset {id}"))?;
+    match preset.url {
+        Some(url) => Ok(url.to_string()),
+        None => required_url(body, preset.server_label.unwrap_or("destination url")),
+    }
+}
+
+fn required_url(body: &AddBody, label: &str) -> Result<String, String> {
+    let url = body.url.as_deref().unwrap_or("").trim();
+    if url.is_empty() {
+        Err(format!("{label} is empty"))
+    } else {
+        Ok(url.to_string())
+    }
 }
 
 async fn remove(State(st): State<AppState>, Path(id): Path<u64>) -> Result<StatusCode, ApiError> {
@@ -317,11 +368,28 @@ struct PublicDest {
     key_set: bool,
 }
 
+#[derive(Serialize)]
+struct PresetList {
+    presets: Vec<PresetBody>,
+}
+
+#[derive(Serialize)]
+struct PresetBody {
+    id: &'static str,
+    name: &'static str,
+    url: Option<String>,
+    server_label: Option<&'static str>,
+    key_label: &'static str,
+}
+
 #[derive(Deserialize)]
 struct AddBody {
     name: String,
-    url: String,
+    #[serde(default)]
+    url: Option<String>,
     key: String,
+    #[serde(default)]
+    preset: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -370,5 +438,43 @@ mod tests {
 
         headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(cross_origin(&headers));
+    }
+
+    #[test]
+    fn fixed_preset_supplies_the_server_and_per_stream_presets_need_one() {
+        let youtube = AddBody {
+            name: "yt".into(),
+            url: Some("rtmp://evil.example/live".into()),
+            key: "pasted-key".into(),
+            preset: Some("youtube".into()),
+        };
+        assert_eq!(
+            publish_url(&youtube).unwrap(),
+            "rtmps://a.rtmps.youtube.com/live2"
+        );
+        let kick = AddBody {
+            name: "kick".into(),
+            url: None,
+            key: "pasted-key".into(),
+            preset: Some(" kick ".into()),
+        };
+        let err = publish_url(&kick).unwrap_err();
+        assert!(err.contains("Stream URL"), "{err}");
+        assert!(!err.contains("pasted-key"), "{err}");
+        assert!(publish_url(&AddBody {
+            name: "nope".into(),
+            url: None,
+            key: "pasted-key".into(),
+            preset: Some("nope".into()),
+        })
+        .unwrap_err()
+        .contains("unknown preset"));
+        let custom = AddBody {
+            name: "c".into(),
+            url: Some(" rtmp://127.0.0.1/live ".into()),
+            key: "pasted-key".into(),
+            preset: None,
+        };
+        assert_eq!(publish_url(&custom).unwrap(), "rtmp://127.0.0.1/live");
     }
 }

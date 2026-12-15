@@ -1,6 +1,8 @@
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::ServerConfig;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1471,6 +1473,7 @@ fn dashboard_never_exposes_stream_keys() {
     let live_key = "dash-trace-live-6b1d0e44c9aa8811";
     let dead_key = "dash-trace-dead-a83f57c012bb2299";
     let replaced = "dash-trace-next-91c4e0aa7781bb00";
+    let preset_key = "dash-trace-preset-c0ffee77aa19b001";
     let sink_port = free_port();
     let dead_port = free_port();
     let _ = fs::remove_file(dir.join("redact.flv"));
@@ -1480,7 +1483,7 @@ fn dashboard_never_exposes_stream_keys() {
     let listen = format!("127.0.0.1:{ingest}");
     let mut bot = spawn_saved(&dir, &listen, &data, &[], &[("RUST_LOG", "trace")]);
     let base = dashboard_base(&mut bot);
-    let keys = [live_key, dead_key, replaced];
+    let keys = [live_key, dead_key, replaced, preset_key];
     for (name, port, key) in [
         ("saved-live", sink_port, live_key),
         ("saved-dead", dead_port, dead_key),
@@ -1490,6 +1493,30 @@ fn dashboard_never_exposes_stream_keys() {
         assert_no_keys(&resp.raw, &keys);
         assert_no_keys(&resp.body, &keys);
     }
+    let preset_body = serde_json::json!({
+        "name": "saved-preset",
+        "preset": "kick",
+        "url": format!("rtmp://127.0.0.1:{dead_port}/live"),
+        "key": preset_key
+    })
+    .to_string();
+    let preset_resp = http_call(
+        "POST",
+        &format!("{base}/api/destinations"),
+        None,
+        Some(&preset_body),
+        &[],
+    );
+    assert_eq!(preset_resp.status, 201, "{}", preset_resp.body);
+    assert!(
+        preset_resp
+            .body
+            .contains(&format!("rtmp://127.0.0.1:{dead_port}/live")),
+        "{}",
+        preset_resp.body
+    );
+    assert_no_keys(&preset_resp.raw, &keys);
+    assert_no_keys(&preset_resp.body, &keys);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "8");
     let start = Instant::now();
@@ -1528,6 +1555,20 @@ fn dashboard_never_exposes_stream_keys() {
     let page = http_call("GET", &format!("{base}/"), None, None, &[]);
     assert_eq!(page.status, 200, "{}", page.body);
     assert!(page.body.contains("streambot"), "{}", page.body);
+    assert!(page.body.contains("id=\"preset\""), "{}", page.body);
+    assert!(
+        !page.body.contains("a.rtmps.youtube.com"),
+        "preset urls are hardcoded in the page\n{}",
+        page.body
+    );
+    let preset_list = http_call("GET", &format!("{base}/api/presets"), None, None, &[]);
+    assert_eq!(preset_list.status, 200, "{}", preset_list.body);
+    assert!(
+        preset_list.body.contains("a.rtmps.youtube.com"),
+        "{}",
+        preset_list.body
+    );
+    assert_no_keys(&preset_list.raw, &keys);
     let status = http_call("GET", &format!("{base}/api/status"), None, None, &[]);
     assert_eq!(status.status, 200, "{}", status.body);
     let list = http_call("GET", &format!("{base}/api/destinations"), None, None, &[]);
@@ -1542,8 +1583,8 @@ fn dashboard_never_exposes_stream_keys() {
         "live update stream was empty\n{events}"
     );
     let combined = format!(
-        "{}\n{}\n{}\n{}\n{}",
-        page.raw, status.raw, list.raw, events, page.body
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        page.raw, status.raw, list.raw, events, page.body, preset_list.raw
     );
     assert_no_keys(&combined, &keys);
     let _ = publisher.wait_timeout(Duration::from_secs(20));
@@ -1553,6 +1594,7 @@ fn dashboard_never_exposes_stream_keys() {
     assert!(!data_dir_contains_key(&data, live_key));
     assert!(!data_dir_contains_key(&data, dead_key));
     assert!(!data_dir_contains_key(&data, replaced));
+    assert!(!data_dir_contains_key(&data, preset_key));
 }
 
 #[test]
@@ -1720,4 +1762,371 @@ fn dashboard_rejects_cross_origin_writes() {
     let rows = serde_json::from_str::<serde_json::Value>(&list.body).unwrap();
     assert_eq!(rows["destinations"].as_array().unwrap().len(), 2);
     assert_no_keys(&list.raw, &[key]);
+}
+
+#[test]
+fn presets_fill_a_fixed_server_and_hide_the_key() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("presets");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&dir).unwrap();
+    let listen = format!("127.0.0.1:{}", free_port());
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let base = dashboard_base(&mut bot);
+    let listed = http_call("GET", &format!("{base}/api/presets"), None, None, &[]);
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let presets: serde_json::Value = serde_json::from_str(&listed.body).unwrap();
+    let rows = presets["presets"].as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        ["youtube", "twitch", "kick", "x", "linkedin", "facebook", "custom"]
+    );
+    let youtube = rows.iter().find(|row| row["id"] == "youtube").unwrap();
+    assert_eq!(youtube["url"], "rtmps://a.rtmps.youtube.com:443/live2");
+    assert!(youtube["server_label"].is_null());
+    let kick = rows.iter().find(|row| row["id"] == "kick").unwrap();
+    assert!(kick["url"].is_null());
+    assert_eq!(kick["server_label"], "Stream URL");
+    let facebook = rows.iter().find(|row| row["id"] == "facebook").unwrap();
+    assert_eq!(facebook["url"], "rtmps://rtmp-api.facebook.com:443/rtmp");
+    let twitch = rows.iter().find(|row| row["id"] == "twitch").unwrap();
+    assert_eq!(
+        twitch["url"],
+        "rtmps://ingest.global-contribute.live-video.net:443/app"
+    );
+
+    let key = "preset-fixed-key-19aa77c310b4e0ff";
+    let body = serde_json::json!({
+        "name": "YouTube",
+        "preset": "youtube",
+        "key": key
+    })
+    .to_string();
+    let added = http_call(
+        "POST",
+        &format!("{base}/api/destinations"),
+        None,
+        Some(&body),
+        &[],
+    );
+    assert_eq!(added.status, 201, "{}", added.body);
+    assert!(
+        added.body.contains("rtmps://a.rtmps.youtube.com:443/live2"),
+        "{}",
+        added.body
+    );
+    assert_no_keys(&added.raw, &[key]);
+    let missing = serde_json::json!({
+        "name": "Kick",
+        "preset": "kick",
+        "key": key
+    })
+    .to_string();
+    let rejected = http_call(
+        "POST",
+        &format!("{base}/api/destinations"),
+        None,
+        Some(&missing),
+        &[],
+    );
+    assert_eq!(rejected.status, 400, "{}", rejected.body);
+    assert!(rejected.body.contains("Stream URL"), "{}", rejected.body);
+    assert_no_keys(&rejected.raw, &[key]);
+    let page = http_call("GET", &format!("{base}/"), None, None, &[]);
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("id=\"preset\""), "{}", page.body);
+    assert!(!page.body.contains("a.rtmps.youtube.com"), "{}", page.body);
+    assert_no_keys(&page.raw, &[key]);
+    let list = http_call("GET", &format!("{base}/api/destinations"), None, None, &[]);
+    assert_eq!(list.status, 200, "{}", list.body);
+    assert_no_keys(&list.raw, &[key]);
+    assert!(!data_dir_contains_key(&data, key));
+}
+
+struct TlsProxy {
+    port: u16,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for TlsProxy {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn openssl(dir: &Path, args: &[&str]) {
+    let out = Command::new("openssl")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap_or_else(|err| panic!("spawn openssl: {err}"));
+    assert!(
+        out.status.success(),
+        "openssl {}\n{}{}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn write_test_ca(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let ca = dir.join("ca.pem");
+    let ca_key = dir.join("ca.key");
+    let cert = dir.join("leaf.pem");
+    let key = dir.join("leaf.key");
+    let csr = dir.join("leaf.csr");
+    let ext = dir.join("leaf.ext");
+    fs::write(
+        &ext,
+        "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n",
+    )
+    .unwrap();
+    openssl(
+        dir,
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=streambot-test-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+        ],
+    );
+    openssl(
+        dir,
+        &[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            csr.to_str().unwrap(),
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+    );
+    openssl(
+        dir,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            csr.to_str().unwrap(),
+            "-CA",
+            ca.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            ext.to_str().unwrap(),
+        ],
+    );
+    (ca, cert, key)
+}
+
+fn pem_certs(path: &Path) -> Vec<CertificateDer<'static>> {
+    let bytes = fs::read(path).unwrap();
+    rustls_pemfile::certs(&mut Cursor::new(bytes))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|err| panic!("certs {}: {err}", path.display()))
+}
+
+fn pem_key(path: &Path) -> PrivateKeyDer<'static> {
+    let bytes = fs::read(path).unwrap();
+    rustls_pemfile::private_key(&mut Cursor::new(bytes))
+        .unwrap_or_else(|err| panic!("key {}: {err}", path.display()))
+        .unwrap_or_else(|| panic!("no key in {}", path.display()))
+}
+
+fn spawn_tls_proxy(cert: &Path, key: &Path, sink_port: u16) -> TlsProxy {
+    let port = free_port();
+    let certs = pem_certs(cert);
+    let key = pem_key(key);
+    let (stop, stop_rx) = tokio::sync::oneshot::channel();
+    let thread = thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tls proxy runtime");
+        runtime.block_on(tls_proxy(port, certs, key, sink_port, stop_rx));
+    });
+    let start = Instant::now();
+    loop {
+        if std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            break;
+        }
+        if thread.is_finished() || start.elapsed() > Duration::from_secs(5) {
+            panic!("tls proxy did not listen on {port}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    TlsProxy {
+        port,
+        stop: Some(stop),
+        thread: Some(thread),
+    }
+}
+
+async fn tls_proxy(
+    port: u16,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    sink_port: u16,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("tls cert");
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap_or_else(|err| panic!("bind tls proxy {port}: {err}"));
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            accepted = listener.accept() => {
+                let Ok((sock, _)) = accepted else { break };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
+                    let Ok(mut plain) = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, sink_port)).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn relays_ffmpeg_over_rtmps_and_a_bad_cert_is_a_destination_error() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rtmps");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (ca, cert, key_pem) = write_test_ca(&dir);
+    let key = "rtmps-proof-key-7c31aa04e19b00ee";
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/{key}");
+    let mut sink = spawn_listening_sink(&dir, "rtmps.flv", &sink_url, "120");
+    let proxy = spawn_tls_proxy(&cert, &key_pem, sink_port);
+    let edge = format!("rtmps://127.0.0.1:{}/live", proxy.port);
+
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let failed = {
+        let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+        let base = dashboard_base(&mut bot);
+        let added = http_call(
+            "POST",
+            &format!("{base}/api/destinations"),
+            None,
+            Some(
+                &serde_json::json!({
+                    "name": "edge",
+                    "url": edge,
+                    "key": key
+                })
+                .to_string(),
+            ),
+            &[],
+        );
+        assert_eq!(added.status, 201, "{}", added.body);
+        assert_no_keys(&added.raw, &[key]);
+        let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+        let mut publisher = spawn_publisher(&dir, &publish_url, "6");
+        let failed = wait_status(
+            &base,
+            |snap| {
+                let row = dest(snap, "edge");
+                let error = row["last_error"].as_str().unwrap_or("");
+                row["state"] == "backoff" && error.to_ascii_lowercase().contains("tls")
+            },
+            Duration::from_secs(15),
+        );
+        let error = dest(&failed, "edge")["last_error"].as_str().unwrap_or("");
+        assert!(!error.is_empty(), "{failed}");
+        assert_no_keys(&failed.to_string(), &[key]);
+        publisher.stop();
+        let (stdout, stderr) = bot.finish();
+        assert_no_keys(&format!("{stdout}{stderr}"), &[key]);
+        assert!(
+            stderr.to_ascii_lowercase().contains("tls"),
+            "cert failure was not logged\n{stderr}"
+        );
+        assert!(
+            !sink.try_exited(),
+            "sink accepted a connection before the certificate was trusted\n{}",
+            sink.stderr()
+        );
+        failed
+    };
+
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(
+        &dir,
+        &listen,
+        &data,
+        &[],
+        &[("STREAMBOT_TLS_CA", ca.to_str().unwrap())],
+    );
+    let base = dashboard_base(&mut bot);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "8");
+    let live = wait_status(
+        &base,
+        |snap| {
+            let row = dest(snap, "edge");
+            row["state"] == "live" && row["bitrate"].as_u64().unwrap_or(0) > 0
+        },
+        Duration::from_secs(20),
+    );
+    assert_no_keys(&live.to_string(), &[key]);
+    assert_no_keys(&failed.to_string(), &[key]);
+    let publish_status = publisher.wait_timeout(Duration::from_secs(30));
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let context = format!(
+        "streambot:\n{}\npublish:\n{}\nsink:\n{}\nstatus:\n{live}",
+        bot.stderr(),
+        publisher.stderr(),
+        sink.stderr()
+    );
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(sink_status.success(), "ffmpeg sink failed\n{context}");
+    assert_playable(&dir.join("rtmps.flv"), &context);
+    let (stdout, stderr) = bot.finish();
+    assert_no_keys(&format!("{stdout}{stderr}"), &[key]);
 }
