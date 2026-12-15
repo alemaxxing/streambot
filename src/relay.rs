@@ -1,6 +1,6 @@
 use crate::model::{ConnectionState, Destination};
 use crate::rtmp;
-use crate::session::{Fanout, MediaKind, MediaPacket};
+use crate::session::{is_video_keyframe, Fanout, MediaKind, MediaPacket};
 use kodecs_rtmp::handshake::PeerType;
 use kodecs_rtmp::sessions::{
     ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult,
@@ -15,62 +15,83 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::sync::{mpsc, Mutex};
 
-pub async fn run(dest: Destination, mut joins: mpsc::Receiver<Weak<Fanout>>) {
-    let mut state = match ConnectionState::Disabled.begin() {
-        Ok(connecting) => connecting,
-        Err(current) => current,
-    };
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 1s, 2s, 4s, then 8s. `attempt` starts at 1.
+pub(crate) fn backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(3);
+    Duration::from_secs(1u64 << shift)
+}
+
+pub async fn run(destinations: Vec<Destination>, mut joins: mpsc::Receiver<Weak<Fanout>>) {
+    while let Some(weak) = joins.recv().await {
+        let Some(fanout) = weak.upgrade() else {
+            continue;
+        };
+        let mut tasks = Vec::with_capacity(destinations.len());
+        for dest in destinations.clone() {
+            let packets = fanout.subscribe();
+            let weak = Weak::clone(&weak);
+            tasks.push(tokio::spawn(
+                async move { drive(dest, weak, packets).await },
+            ));
+        }
+        drop(fanout);
+        for task in tasks {
+            if let Err(err) = task.await {
+                eprintln!("streambot: destination task stopped: {err}");
+            }
+        }
+    }
+}
+
+async fn drive(
+    dest: Destination,
+    weak: Weak<Fanout>,
+    mut packets: broadcast::Receiver<MediaPacket>,
+) {
+    let mut state = ConnectionState::Connecting;
     if !dest.enabled {
         state = state.disable();
+        log_state(&dest, &state);
+        return;
     }
     let mut attempt = 0u32;
-    log_state(&dest, &state);
-    while let Some(weak) = joins.recv().await {
-        if !dest.enabled {
-            state = state.disable();
-            log_state(&dest, &state);
-            continue;
+    loop {
+        if weak.upgrade().is_none() {
+            break;
         }
-        loop {
-            if weak.upgrade().is_none() {
+        state = match state.begin() {
+            Ok(next) => next,
+            Err(current) => {
+                log_state(&dest, &current);
                 break;
             }
-            state = match state.begin() {
-                Ok(next) => next,
-                Err(current) => current,
-            };
-            if !matches!(state, ConnectionState::Connecting) {
-                state = ConnectionState::Connecting;
+        };
+        log_state(&dest, &state);
+        match forward(&dest, &weak, &mut packets, &mut state).await {
+            Ok(()) => {
+                state = match state.publish_ended() {
+                    Ok(next) => next,
+                    Err(current) => current,
+                };
+                log_state(&dest, &state);
+                break;
             }
-            log_state(&dest, &state);
-            match forward(&dest, &weak, &mut state).await {
-                Ok(()) => {
-                    if let ConnectionState::Live { bitrate } = &state {
-                        eprintln!(
-                            "streambot: destination {} stopped at {bitrate} bps",
-                            dest.name
-                        );
-                    }
-                    state = match state.publish_ended() {
-                        Ok(next) => next,
-                        Err(current) => current,
-                    };
-                    attempt = 0;
+            Err(error) => {
+                if weak.upgrade().is_none() {
                     break;
                 }
-                Err(error) => {
-                    if weak.upgrade().is_none() {
-                        break;
-                    }
-                    attempt = attempt.saturating_add(1);
-                    state = match state.fail(attempt, error) {
-                        Ok(next) => next,
-                        Err(current) => current,
-                    };
-                    log_state(&dest, &state);
-                    let shift = attempt.saturating_sub(1).min(3);
-                    tokio::time::sleep(Duration::from_secs(1 << shift)).await;
+                if matches!(state, ConnectionState::Live { .. }) {
+                    attempt = 0;
                 }
+                attempt = attempt.saturating_add(1);
+                state = match state.fail(attempt, error) {
+                    Ok(next) => next,
+                    Err(current) => current,
+                };
+                log_state(&dest, &state);
+                tokio::time::sleep(backoff_delay(attempt)).await;
             }
         }
     }
@@ -83,16 +104,12 @@ fn log_state(dest: &Destination, state: &ConnectionState) {
 async fn forward(
     dest: &Destination,
     weak: &Weak<Fanout>,
+    packets: &mut broadcast::Receiver<MediaPacket>,
     state: &mut ConnectionState,
 ) -> Result<(), String> {
-    let (mut packets, late) = {
-        let fanout = weak.upgrade().ok_or("publish ended")?;
-        let mut hold = fanout.hold.lock().expect("hold");
-        match hold.take() {
-            Some(rx) => (rx, false),
-            None => (fanout.tx.subscribe(), true),
-        }
-    };
+    if weak.upgrade().is_none() {
+        return Ok(());
+    }
     let addr = dest.resolve().await?;
     let mut sock = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
         .await
@@ -113,16 +130,6 @@ async fn forward(
         .map_err(|_| "destination was not connecting".to_string())?;
     log_state(dest, state);
 
-    if late {
-        if let Some(fanout) = weak.upgrade() {
-            let prelude = fanout.headers.lock().expect("headers").prelude();
-            drop(fanout);
-            for packet in prelude {
-                write_media(&mut sock, &mut session, &packet).await?;
-            }
-        }
-    }
-
     let (mut reader, writer) = sock.into_split();
     let writer = Arc::new(Mutex::new(writer));
     let mut buf = vec![0u8; 16 * 1024];
@@ -130,6 +137,7 @@ async fn forward(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let _ = tick.tick().await;
+    let mut need_keyframe = true;
     loop {
         tokio::select! {
             biased;
@@ -147,19 +155,25 @@ async fn forward(
             incoming = packets.recv() => {
                 match incoming {
                     Ok(packet) => {
-                        meter.add(packet.payload.len() as u64);
+                        if need_keyframe && !starts_at_keyframe(&packet) {
+                            continue;
+                        }
                         let mut writer = writer.lock().await;
+                        if need_keyframe {
+                            send_prelude(&mut *writer, &mut session, weak).await?;
+                            need_keyframe = false;
+                        }
+                        meter.add(packet.payload.len() as u64);
                         write_media(&mut *writer, &mut session, &packet).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if let Some(fanout) = weak.upgrade() {
-                            let prelude = fanout.headers.lock().expect("headers").prelude();
-                            drop(fanout);
-                            let mut writer = writer.lock().await;
-                            for packet in prelude {
-                                write_media(&mut *writer, &mut session, &packet).await?;
-                            }
+                        if !need_keyframe {
+                            eprintln!(
+                                "streambot: destination {} dropping to the next keyframe",
+                                dest.name
+                            );
                         }
+                        need_keyframe = true;
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
@@ -171,6 +185,27 @@ async fn forward(
             }
         }
     }
+}
+
+fn starts_at_keyframe(packet: &MediaPacket) -> bool {
+    packet.kind == MediaKind::Video && is_video_keyframe(&packet.payload)
+}
+
+async fn send_prelude<W>(
+    sock: &mut W,
+    session: &mut ClientSessionAny,
+    weak: &Weak<Fanout>,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let fanout = weak.upgrade().ok_or("publish ended")?;
+    let prelude = fanout.headers.lock().expect("headers").prelude();
+    drop(fanout);
+    for packet in prelude {
+        write_media(sock, session, &packet).await?;
+    }
+    Ok(())
 }
 
 async fn open_publish(
@@ -188,18 +223,14 @@ async fn open_publish(
         }
         if matches!(session, ClientSessionAny::Disconnected(_)) && !connect_sent {
             let bytes = send_connect(&mut session, dest.app(), started.elapsed())?;
-            sock.write_all(&bytes)
-                .await
-                .map_err(|e| format!("destination write: {e}"))?;
+            write_all(sock, &bytes).await?;
             connect_sent = true;
             continue;
         }
         if matches!(session, ClientSessionAny::Connected(_)) && !publish_sent {
             let key = dest.key.expose().to_string();
             let bytes = command_publish(&mut session, &key, started.elapsed())?;
-            sock.write_all(&bytes)
-                .await
-                .map_err(|e| format!("destination write: {e}"))?;
+            write_all(sock, &bytes).await?;
             publish_sent = true;
             continue;
         }
@@ -266,9 +297,7 @@ where
     for result in results {
         match result {
             ClientSessionResult::OutboundResponse(packet) => {
-                sock.write_all(&packet.bytes)
-                    .await
-                    .map_err(|e| format!("destination write: {e}"))?;
+                write_all(sock, &packet.bytes).await?;
             }
             ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestRejected {
                 code,
@@ -304,10 +333,17 @@ where
     }
     .map_err(|e| e.to_string())?;
     let bytes = outbound(result)?;
-    sock.write_all(&bytes)
+    write_all(sock, &bytes).await
+}
+
+async fn write_all<W>(sock: &mut W, bytes: &[u8]) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(bytes))
         .await
-        .map_err(|e| format!("destination write: {e}"))?;
-    Ok(())
+        .map_err(|_| "destination write timed out".to_string())?
+        .map_err(|e| format!("destination write: {e}"))
 }
 
 #[derive(Default)]
@@ -324,5 +360,20 @@ impl ByteMeter {
         let bits = self.bytes.saturating_mul(8);
         self.bytes = 0;
         bits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_caps_at_eight_seconds() {
+        assert_eq!(backoff_delay(1), Duration::from_secs(1));
+        assert_eq!(backoff_delay(2), Duration::from_secs(2));
+        assert_eq!(backoff_delay(3), Duration::from_secs(4));
+        assert_eq!(backoff_delay(4), Duration::from_secs(8));
+        assert_eq!(backoff_delay(5), Duration::from_secs(8));
+        assert_eq!(backoff_delay(30), Duration::from_secs(8));
     }
 }

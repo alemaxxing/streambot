@@ -1,7 +1,10 @@
 use kodecs_rtmp::handshake::Initial;
 use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum Phase {
     Server(Handshake<Initial>),
@@ -15,17 +18,15 @@ pub async fn handshake(sock: &mut TcpStream, peer: PeerType) -> Result<Vec<u8>, 
         PeerType::Server => Phase::Server(Handshake::new(PeerType::Server)),
         PeerType::Client => {
             let (handshake, first) = Handshake::new(PeerType::Client).generate_outbound_p0_and_p1();
-            sock.write_all(&first)
-                .await
-                .map_err(|e| format!("handshake write: {e}"))?;
+            write_all(sock, &first).await?;
             Phase::Going(HandshakeInProgress::WaitingForP0(handshake))
         }
     };
     let mut buf = [0u8; 4096];
     loop {
-        let n = sock
-            .read(&mut buf)
+        let n = tokio::time::timeout(IO_TIMEOUT, sock.read(&mut buf))
             .await
+            .map_err(|_| "handshake timed out".to_string())?
             .map_err(|e| format!("handshake read: {e}"))?;
         if n == 0 {
             return Err("peer closed during handshake".into());
@@ -44,9 +45,7 @@ pub async fn handshake(sock: &mut TcpStream, peer: PeerType) -> Result<Vec<u8>, 
                 response_bytes,
             } => {
                 if !response_bytes.is_empty() {
-                    sock.write_all(&response_bytes)
-                        .await
-                        .map_err(|e| format!("handshake write: {e}"))?;
+                    write_all(sock, &response_bytes).await?;
                 }
                 phase = Phase::Going(handshake);
             }
@@ -55,12 +54,17 @@ pub async fn handshake(sock: &mut TcpStream, peer: PeerType) -> Result<Vec<u8>, 
                 remaining_bytes,
             } => {
                 if !response_bytes.is_empty() {
-                    sock.write_all(&response_bytes)
-                        .await
-                        .map_err(|e| format!("handshake write: {e}"))?;
+                    write_all(sock, &response_bytes).await?;
                 }
                 return Ok(remaining_bytes);
             }
         }
     }
+}
+
+async fn write_all(sock: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+    tokio::time::timeout(IO_TIMEOUT, sock.write_all(bytes))
+        .await
+        .map_err(|_| "handshake timed out".to_string())?
+        .map_err(|e| format!("handshake write: {e}"))
 }

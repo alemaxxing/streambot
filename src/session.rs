@@ -2,6 +2,11 @@ use bytes::Bytes;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
+/// How many media packets a destination may have unread before it has lagged.
+/// Push never waits on a destination. A lagged destination drops to the next
+/// keyframe instead of stalling ingest or any other destination.
+pub const DEST_BUFFER: usize = 256;
+
 /// One media message from the ingest, already a raw RTMP/FLV payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaPacket {
@@ -63,21 +68,29 @@ pub fn is_audio_sequence(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] >> 4 == 10 && data[1] == 0
 }
 
-/// Fanout for one ingest publish. The held receiver keeps packets until the relay takes it.
+/// An AVC keyframe that a destination can start (or restart) playback on.
+/// Sequence headers use the keyframe frame-type too, and those ride in the prelude.
+pub fn is_video_keyframe(data: &[u8]) -> bool {
+    data.len() >= 2 && data[0] >> 4 == 1 && data[0] & 0x0f == 7 && data[1] == 1
+}
+
+/// Fanout for one ingest publish. Each destination subscribes on its own.
 pub struct Fanout {
-    pub tx: broadcast::Sender<MediaPacket>,
-    pub hold: Mutex<Option<broadcast::Receiver<MediaPacket>>>,
+    tx: broadcast::Sender<MediaPacket>,
     pub headers: Mutex<Headers>,
 }
 
 impl Fanout {
     pub fn new() -> Arc<Self> {
-        let (tx, rx) = broadcast::channel(2048);
+        let (tx, _) = broadcast::channel(DEST_BUFFER);
         Arc::new(Self {
             tx,
-            hold: Mutex::new(Some(rx)),
             headers: Mutex::new(Headers::default()),
         })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<MediaPacket> {
+        self.tx.subscribe()
     }
 
     pub fn push(&self, packet: MediaPacket) {
@@ -122,5 +135,44 @@ mod tests {
             headers.note(packet);
         }
         assert_eq!(headers.prelude(), vec![script, video_seq, audio_seq]);
+    }
+
+    #[test]
+    fn video_keyframe_is_an_avc_nalu_not_a_sequence_header() {
+        assert!(is_video_keyframe(&[0x17, 0x01, 0x00, 0x00, 0x00, 0x01]));
+        assert!(!is_video_keyframe(&[0x17, 0x00, 0x00, 0x00, 0x00]));
+        assert!(!is_video_keyframe(&[0x27, 0x01, 0x00, 0x00, 0x00]));
+        assert!(!is_video_keyframe(&[0xaf, 0x01, 0x11]));
+    }
+
+    #[test]
+    fn a_slow_subscriber_does_not_block_push_or_a_kept_up_subscriber() {
+        let fanout = Fanout::new();
+        let mut slow = fanout.subscribe();
+        let mut fast = fanout.subscribe();
+        let mut got = 0usize;
+        for timestamp in 0..1_000u32 {
+            fanout.push(MediaPacket {
+                kind: MediaKind::Video,
+                timestamp,
+                payload: Bytes::from_static(&[0x17, 0x01, 0x00, 0x00, 0x00]),
+            });
+            loop {
+                match fast.try_recv() {
+                    Ok(packet) => {
+                        got += 1;
+                        assert_eq!(packet.timestamp, (got - 1) as u32);
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(broadcast::error::TryRecvError::Closed) => panic!("fanout closed"),
+                }
+            }
+        }
+        assert_eq!(got, 1_000);
+        assert!(matches!(
+            slow.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
     }
 }
