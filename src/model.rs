@@ -28,13 +28,25 @@ impl fmt::Display for Secret {
 }
 
 /// Where one ingest is relayed. `url` is `rtmp://host:port/app` and does not include the key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Destination {
     pub id: u64,
     pub name: String,
     pub url: String,
     pub key: Secret,
     pub enabled: bool,
+}
+
+impl fmt::Debug for Destination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Destination")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &redact_stream_url(&self.url))
+            .field("key", &self.key)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 impl Destination {
@@ -166,9 +178,59 @@ pub fn parse_destination(raw: &str) -> Result<Destination, String> {
 fn host_port(url: &str) -> Result<(String, u16), String> {
     let rest = url
         .strip_prefix("rtmp://")
-        .ok_or_else(|| format!("bad destination url {url}"))?;
+        .ok_or_else(|| format!("bad destination url {}", redact_stream_url(url)))?;
     let authority = rest.split('/').next().unwrap_or("");
     host_port_authority(authority)
+}
+
+/// `rtmp://host[:port]/app` with the port filled in and no stream key.
+pub(crate) fn normalize_publish_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
+    let rest = raw
+        .strip_prefix("rtmp://")
+        .ok_or("destination url must be rtmp://host[:port]/app")?;
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or("destination url must be rtmp://host[:port]/app")?;
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() != 1 {
+        return Err(
+            "destination url must be rtmp://host[:port]/app; pass the stream key separately".into(),
+        );
+    }
+    let (host, port) = host_port_authority(authority)?;
+    Ok(format!("rtmp://{host}:{port}/{}", parts[0]))
+}
+
+/// Hide everything after the app segment of an RTMP url. A url that already
+/// stops at the app is unchanged. Query strings are dropped.
+pub(crate) fn redact_stream_url(raw: &str) -> String {
+    let base = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
+    let Some(rest) = base.strip_prefix("rtmp://") else {
+        return base.to_string();
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return format!("rtmp://{rest}");
+    };
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    let Some(app) = parts.next() else {
+        return format!("rtmp://{authority}");
+    };
+    if parts.next().is_none() {
+        format!("rtmp://{authority}/{app}")
+    } else {
+        format!("rtmp://{authority}/{app}/[redacted]")
+    }
+}
+
+pub(crate) fn scrub(text: &str, secret: &Secret) -> String {
+    let key = secret.expose();
+    if key.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(key, "[redacted]")
+    }
 }
 
 fn host_port_authority(authority: &str) -> Result<(String, u16), String> {
@@ -218,6 +280,18 @@ mod tests {
         let rendered = format!("{dest:?}");
         assert!(!rendered.contains("topsecret"));
         assert!(rendered.contains("[redacted]"));
+        assert_eq!(
+            redact_stream_url("rtmp://127.0.0.1:1936/live/nested/topsecret"),
+            "rtmp://127.0.0.1:1936/live/[redacted]"
+        );
+        assert_eq!(
+            redact_stream_url("rtmp://127.0.0.1:1936/live"),
+            "rtmp://127.0.0.1:1936/live"
+        );
+        assert!(
+            !redact_stream_url("rtmp://127.0.0.1/live/topsecret?token=topsecret")
+                .contains("topsecret")
+        );
     }
 
     #[test]
