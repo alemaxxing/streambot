@@ -1,5 +1,6 @@
 use crate::rtmp;
 use crate::session::{Fanout, MediaKind};
+use crate::source::{Claim, SourceKind, SourceSlot};
 use crate::status::Board;
 use bytes::Bytes;
 use kodecs_rtmp::handshake::PeerType;
@@ -7,31 +8,18 @@ use kodecs_rtmp::sessions::{
     ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
 };
 use kodecs_rtmp::time::RtmpTimestamp;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-struct Held {
-    gate: Arc<AtomicBool>,
-    board: Arc<Board>,
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.gate.store(false, Ordering::Release);
-        self.board.set_publishing(false);
-    }
-}
-
 struct Conn {
     sock: TcpStream,
     started: Instant,
     session: Option<ServerSessionAny>,
-    gate: Arc<AtomicBool>,
-    held: Option<Held>,
+    slot: Arc<SourceSlot>,
+    held: Option<Claim>,
     joins: mpsc::Sender<Weak<Fanout>>,
     fanout: Option<Arc<Fanout>>,
     board: Arc<Board>,
@@ -41,18 +29,18 @@ pub async fn serve(
     listener: TcpListener,
     joins: mpsc::Sender<Weak<Fanout>>,
     board: Arc<Board>,
+    slot: Arc<SourceSlot>,
 ) -> Result<(), String> {
-    let gate = Arc::new(AtomicBool::new(false));
     loop {
         let (sock, _) = listener
             .accept()
             .await
             .map_err(|e| format!("accept: {e}"))?;
-        let gate = Arc::clone(&gate);
+        let slot = Arc::clone(&slot);
         let joins = joins.clone();
         let board = Arc::clone(&board);
         tokio::spawn(async move {
-            if let Err(err) = connection(sock, gate, joins, board).await {
+            if let Err(err) = connection(sock, slot, joins, board).await {
                 eprintln!("streambot: ingest connection closed: {err}");
             }
         });
@@ -61,7 +49,7 @@ pub async fn serve(
 
 async fn connection(
     sock: TcpStream,
-    gate: Arc<AtomicBool>,
+    slot: Arc<SourceSlot>,
     joins: mpsc::Sender<Weak<Fanout>>,
     board: Arc<Board>,
 ) -> Result<(), String> {
@@ -74,7 +62,7 @@ async fn connection(
         sock,
         started: Instant::now(),
         session: Some(ServerSessionAny::Started(session)),
-        gate,
+        slot,
         held: None,
         joins,
         fanout: None,
@@ -146,12 +134,8 @@ impl Conn {
                 ServerSessionAny::PublishRequested(session),
                 ServerSessionEvent::PublishStreamRequested { .. },
             ) => {
-                if self.fanout.is_some()
-                    || self
-                        .gate
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                {
+                let claim = self.slot.claim(SourceKind::Rtmp, &self.board);
+                if self.fanout.is_some() || claim.is_none() {
                     let (session, results) = session
                         .reject_publish(
                             "NetStream.Publish.BadName",
@@ -162,11 +146,7 @@ impl Conn {
                     self.write_results(results).await?;
                     ServerSessionAny::Completed(session)
                 } else {
-                    self.held = Some(Held {
-                        gate: Arc::clone(&self.gate),
-                        board: Arc::clone(&self.board),
-                    });
-                    self.board.set_publishing(true);
+                    self.held = claim;
                     let (session, results) =
                         session.accept_publish(elapsed).map_err(|e| e.to_string())?;
                     self.write_results(results).await?;

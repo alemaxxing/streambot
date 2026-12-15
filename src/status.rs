@@ -1,7 +1,8 @@
 use crate::model::{redact_stream_url, ConnectionState, Destination};
+use crate::source::SourceKind;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -96,7 +97,8 @@ struct Entry {
 
 pub(crate) struct Board {
     relay: Arc<RelaySwitch>,
-    ingest_on: AtomicBool,
+    /// 0 idle, 1 RTMP, 2 browser.
+    source: AtomicU8,
     ingest_meter: Mutex<SlidingBytes>,
     dests: Mutex<HashMap<u64, Entry>>,
     next_gen: AtomicU64,
@@ -113,22 +115,39 @@ impl Board {
     pub(crate) fn new(relay: Arc<RelaySwitch>) -> Self {
         Self {
             relay,
-            ingest_on: AtomicBool::new(false),
+            source: AtomicU8::new(0),
             ingest_meter: Mutex::new(SlidingBytes::default()),
             dests: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
         }
     }
 
-    pub(crate) fn set_publishing(&self, on: bool) {
-        let was = self.ingest_on.swap(on, Ordering::AcqRel);
-        if was && !on {
+    pub(crate) fn set_source(&self, kind: Option<SourceKind>) {
+        let next = match kind {
+            None => 0,
+            Some(SourceKind::Rtmp) => 1,
+            Some(SourceKind::Browser) => 2,
+        };
+        let prev = self.source.swap(next, Ordering::AcqRel);
+        if prev != 0 && next == 0 {
             self.ingest_meter().clear();
         }
     }
 
+    fn publishing(&self) -> bool {
+        self.source.load(Ordering::Acquire) != 0
+    }
+
+    fn source_kind(&self) -> Option<SourceKind> {
+        match self.source.load(Ordering::Acquire) {
+            1 => Some(SourceKind::Rtmp),
+            2 => Some(SourceKind::Browser),
+            _ => None,
+        }
+    }
+
     pub(crate) fn ingest_add(&self, n: u64) {
-        if n == 0 || !self.ingest_on.load(Ordering::Acquire) {
+        if n == 0 || !self.publishing() {
             return;
         }
         self.ingest_meter().add(n);
@@ -189,7 +208,7 @@ impl Board {
 
     pub(crate) fn snapshot(&self, destinations: &[Destination]) -> Snapshot {
         let relaying = self.relay.get();
-        let publishing = self.ingest_on.load(Ordering::Acquire);
+        let publishing = self.publishing();
         let ingest_bitrate = if publishing {
             self.ingest_meter().bits_per_sec()
         } else {
@@ -198,12 +217,13 @@ impl Board {
         let dests = self.dests();
         let destinations = destinations
             .iter()
-            .map(|dest| dest_snap(dest, relaying, dests.get(&dest.id)))
+            .map(|dest| dest_snap(dest, relaying, publishing, dests.get(&dest.id)))
             .collect();
         Snapshot {
             relaying,
             ingest: IngestSnap {
                 publishing,
+                source: self.source_kind(),
                 bitrate: ingest_bitrate,
             },
             destinations,
@@ -242,9 +262,16 @@ impl Drop for StatusSink {
     }
 }
 
-fn dest_snap(dest: &Destination, relaying: bool, entry: Option<&Entry>) -> DestSnap {
+fn dest_snap(
+    dest: &Destination,
+    relaying: bool,
+    publishing: bool,
+    entry: Option<&Entry>,
+) -> DestSnap {
     let (state, bitrate, last_error) = if !dest.enabled || !relaying {
         ("disabled", 0, None)
+    } else if !publishing {
+        ("waiting_for_source", 0, None)
     } else {
         match entry {
             None => ("connecting", 0, None),
@@ -284,6 +311,7 @@ pub(crate) struct Snapshot {
 #[derive(Serialize)]
 pub(crate) struct IngestSnap {
     pub publishing: bool,
+    pub source: Option<SourceKind>,
     pub bitrate: u64,
 }
 
@@ -303,6 +331,7 @@ pub(crate) struct DestSnap {
 mod tests {
     use super::*;
     use crate::model::Secret;
+    use crate::source::SourceKind;
 
     #[test]
     fn sliding_window_averages_bytes_over_two_seconds() {
@@ -329,10 +358,19 @@ mod tests {
             key: Secret::new(key),
             enabled: true,
         };
-        let json = serde_json::to_string(&board.snapshot(&[dest])).unwrap();
+        let json = serde_json::to_string(&board.snapshot(std::slice::from_ref(&dest))).unwrap();
         assert!(!json.contains(key), "{json}");
         assert!(json.contains("[redacted]"));
         assert!(json.contains("\"key_set\":true"));
         assert!(json.contains("\"relaying\":true"));
+        assert!(json.contains("waiting_for_source"), "{json}");
+        assert!(json.contains("\"source\":null"), "{json}");
+
+        board.set_source(Some(SourceKind::Browser));
+        let json = serde_json::to_string(&board.snapshot(std::slice::from_ref(&dest))).unwrap();
+        assert!(json.contains("\"source\":\"browser\""), "{json}");
+        assert!(json.contains("\"publishing\":true"), "{json}");
+        assert!(json.contains("connecting"), "{json}");
+        assert!(!json.contains("waiting_for_source"), "{json}");
     }
 }

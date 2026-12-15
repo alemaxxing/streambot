@@ -1,4 +1,7 @@
 FROM rust:1-bookworm AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -18,9 +21,10 @@ COPY --from=build /src/target/release/streambot /usr/local/bin/streambot
 USER streambot
 WORKDIR /data
 VOLUME /data
-EXPOSE 1935 8080
+EXPOSE 1935 8080 5004/udp
 # The dashboard binds every interface, so the process requires a token.
 ENV STREAMBOT_LISTEN=0.0.0.0:1935 \
     STREAMBOT_HTTP=0.0.0.0:8080 \
+    STREAMBOT_WHIP_UDP=0.0.0.0:5004 \
     STREAMBOT_DATA_DIR=/data
 ENTRYPOINT ["streambot"]
