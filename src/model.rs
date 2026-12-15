@@ -116,6 +116,24 @@ impl fmt::Display for ConnectionState {
     }
 }
 
+/// Number `raws` as `dest-1`, `dest-2`, ... in order.
+pub fn parse_destinations<'a>(
+    raws: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<Destination>, String> {
+    let mut destinations = Vec::new();
+    for raw in raws {
+        let mut destination = parse_destination(raw)?;
+        let id = destinations.len() as u64 + 1;
+        destination.id = id;
+        destination.name = format!("dest-{id}");
+        destinations.push(destination);
+    }
+    if destinations.is_empty() {
+        return Err("missing --dest or STREAMBOT_DEST".into());
+    }
+    Ok(destinations)
+}
+
 /// `rtmp://host[:port]/app/key`. The first path segment is the app; the rest is the key.
 pub fn parse_destination(raw: &str) -> Result<Destination, String> {
     let raw = raw.trim();
@@ -200,6 +218,20 @@ mod tests {
         let rendered = format!("{dest:?}");
         assert!(!rendered.contains("topsecret"));
         assert!(rendered.contains("[redacted]"));
+    }
+
+    #[test]
+    fn destination_list_numbers_each_entry() {
+        let dests =
+            parse_destinations(["rtmp://127.0.0.1:1/live/one", "rtmp://127.0.0.1:2/live/two"])
+                .unwrap();
+        assert_eq!(dests.len(), 2);
+        assert_eq!(dests[0].id, 1);
+        assert_eq!(dests[0].name, "dest-1");
+        assert_eq!(dests[0].key.expose(), "one");
+        assert_eq!(dests[1].id, 2);
+        assert_eq!(dests[1].url, "rtmp://127.0.0.1:2/live");
+        assert!(parse_destinations(std::iter::empty()).is_err());
     }
 
     #[test]
