@@ -81,6 +81,8 @@ pub struct Fanout {
     pub headers: Mutex<Headers>,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    need_key: AtomicBool,
+    key_notify: Arc<Notify>,
 }
 
 impl Drop for Fanout {
@@ -115,7 +117,24 @@ impl Fanout {
             headers: Mutex::new(Headers::default()),
             stopped: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
+            need_key: AtomicBool::new(false),
+            key_notify: Arc::new(Notify::new()),
         })
+    }
+
+    /// A destination is waiting on a keyframe. The browser source sends PLI.
+    /// An RTMP publisher ignores this and keeps its own GOP.
+    pub fn request_keyframe(&self) {
+        self.need_key.store(true, Ordering::Release);
+        self.key_notify.notify_waiters();
+    }
+
+    pub fn take_keyframe_request(&self) -> bool {
+        self.need_key.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn keyframe_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.key_notify)
     }
 
     pub fn finished(&self) -> Finish {
