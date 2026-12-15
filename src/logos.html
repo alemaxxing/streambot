@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090909">
+<title>streambot logos</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tokens.css">
+<link rel="stylesheet" href="/assets/components.css">
+<style>
+  .sheet {
+    width: min(760px, 100%);
+    margin: 0 auto;
+    padding: 32px 20px 64px;
+  }
+  .sheet h1 {
+    margin: 0 0 8px;
+    font-size: 18px;
+    font-weight: 500;
+    letter-spacing: -0.04em;
+  }
+  .sheet > p { margin: 0 0 28px; color: var(--text-dim); font-size: 14px; }
+  .sheet h2 {
+    margin: 28px 0 6px;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+  }
+  .sheet h2 + p { margin: 0 0 12px; color: var(--text-dim); font-size: 14px; }
+  .tile {
+    width: 720px;
+    max-width: 100%;
+    height: 160px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 0 36px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .tile + .tile { margin-top: 12px; }
+  .tile.dark { background: #090909; color: #f3f3f3; }
+  .tile.light { background: #f6f6f4; color: #141414; border-color: rgba(0, 0, 0, 0.08); }
+  .sheet-mark {
+    width: 44px;
+    height: 44px;
+    flex: none;
+    background: currentColor;
+    -webkit-mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    -webkit-mask-size: contain;
+    mask-repeat: no-repeat;
+    mask-position: center;
+    mask-size: contain;
+  }
+  .m1 {
+    -webkit-mask-image: url("/assets/logos/option-1-mark.svg");
+    mask-image: url("/assets/logos/option-1-mark.svg");
+  }
+  .m2 {
+    -webkit-mask-image: url("/assets/logos/option-2-mark.svg");
+    mask-image: url("/assets/logos/option-2-mark.svg");
+  }
+  .m3 {
+    -webkit-mask-image: url("/assets/logos/option-3-mark.svg");
+    mask-image: url("/assets/logos/option-3-mark.svg");
+  }
+  .sheet-word {
+    font-size: 32px;
+    font-weight: 500;
+    letter-spacing: -0.045em;
+    line-height: 1;
+  }
+  .sizes {
+    margin-left: auto;
+    display: flex;
+    align-items: flex-end;
+    gap: 16px;
+  }
+  .size {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    color: inherit;
+    opacity: 0.8;
+    font-family: var(--font-mono);
+    font-size: 10px;
+  }
+  .size .sheet-mark.s32 { width: 32px; height: 32px; }
+  .size .sheet-mark.s16 { width: 16px; height: 16px; }
+</style>
+</head>
+<body class="sb-sheet">
+<main class="sheet">
+  <h1 class="sb-brand"><span class="sb-mark" aria-hidden="true"></span>streambot</h1>
+  <p>Three marks for one stream splitting into many. Option 1 is on the dashboard. Swap it by changing the two ACTIVE LOGO lines in <span class="sb-mono">src/http.rs</span>.</p>
+
+  <h2>Option 1</h2>
+  <p>One stem splits into three.</p>
+  <section id="option-1-dark" class="tile dark" aria-label="Option 1 on dark">
+    <span class="sheet-mark m1" aria-hidden="true"></span>
+    <span class="sheet-word">streambot</span>
+    <span class="sizes" aria-hidden="true"><span class="size"><span class="sheet-mark m1 s32"></span>32</span><span class="size"><span class="sheet-mark m1 s16"></span>16</span></span>
+  </section>
+  <section id="option-1-light" class="tile light" aria-label="Option 1 on light">
+    <span class="sheet-mark m1" aria-hidden="true"></span>
+    <span class="sheet-word">streambot</span>
+    <span class="sizes" aria-hidden="true"><span class="size"><span class="sheet-mark m1 s32"></span>32</span><span class="size"><span class="sheet-mark m1 s16"></span>16</span></span>
+  </section>
+
+  <h2>Option 2</h2>
+  <p>One line in, three lines out.</p>
+  <section id="option-2-dark" class="tile dark" aria-label="Option 2 on dark">
+    <span class="sheet-mark m2" aria-hidden="true"></span>
+    <span class="sheet-word">streambot</span>
+    <span class="sizes" aria-hidden="true"><span class="size"><span class="sheet-mark m2 s32"></span>32</span><span class="size"><span class="sheet-mark m2 s16"></span>16</span></span>
+  </section>
+  <section id="option-2-light" class="tile light" aria-label="Option 2 on light">
+    <span class="sheet-mark m2" aria-hidden="true"></span>
+    <span class="sheet-word">streambot</span>
+    <span class="sizes" aria-hidden="true"><span class="size"><span class="sheet-mark m2 s32"></span>32</span><span class="size"><span class="sheet-mark m2 s16"></span>16</span></span>
+  </section>
+
+  <h2>Option 3</h2>
+  <p>One block becomes three.</p>
+  <section id="option-3-dark" class="tile dark" aria-label="Option 3 on dark">
+    <span class="sheet-mark m3" aria-hidden="true"></span>
+    <span class="sheet-word">streambot</span>
+    <span class="sizes" aria-hidden="true"><span class="size"><span class="sheet-mark m3 s32"></span>32</span><span class="size"><span class="sheet-mark m3 s16"></span>16</span></span>
+  </section>
+  <section id="option-3-light" class="tile light" aria-label="Option 3 on light">
+    <span class="sheet-mark m3" aria-hidden="true"></span>
+    <span class="sheet-word">streambot</span>
+    <span class="sizes" aria-hidden="true"><span class="size"><span class="sheet-mark m3 s32"></span>32</span><span class="size"><span class="sheet-mark m3 s16"></span>16</span></span>
+  </section>
+</main>
+</body>
+</html>

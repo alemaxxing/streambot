@@ -9,6 +9,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bytes::Bytes;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -37,6 +38,10 @@ pub(crate) fn router(
     };
     Router::new()
         .route("/", get(index))
+        .route("/design", get(design))
+        .route("/design/logos", get(logos))
+        .route("/favicon.svg", get(favicon))
+        .route("/assets/{*path}", get(asset))
         .route("/api/status", get(status))
         .route("/api/events", get(events))
         .route("/api/presets", get(presets_index))
@@ -140,13 +145,102 @@ fn token_eq(expected: &str, got: &str) -> bool {
 }
 
 async fn index() -> impl IntoResponse {
+    html(include_str!("dashboard.html"))
+}
+
+async fn design() -> impl IntoResponse {
+    html(include_str!("design.html"))
+}
+
+async fn logos() -> impl IntoResponse {
+    html(include_str!("logos.html"))
+}
+
+async fn favicon() -> impl IntoResponse {
+    svg(ACTIVE_FAVICON_SVG)
+}
+
+async fn asset(Path(path): Path<String>) -> Response {
+    asset_response(&path)
+}
+
+fn html(body: &'static str) -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        include_str!("dashboard.html"),
+        body,
     )
+}
+
+// ACTIVE LOGO. To swap, point both lines at option-2 or option-3.
+const ACTIVE_MARK_SVG: &str = include_str!("assets/logos/option-1-mark.svg");
+const ACTIVE_FAVICON_SVG: &str = include_str!("assets/logos/option-1-favicon.svg");
+
+fn asset_response(path: &str) -> Response {
+    match path {
+        "tokens.css" => css(include_str!("assets/tokens.css")),
+        "components.css" => css(include_str!("assets/components.css")),
+        "logo.svg" => svg(ACTIVE_MARK_SVG),
+        "logos/option-1.svg" => svg(include_str!("assets/logos/option-1.svg")),
+        "logos/option-1-mark.svg" => svg(include_str!("assets/logos/option-1-mark.svg")),
+        "logos/option-2.svg" => svg(include_str!("assets/logos/option-2.svg")),
+        "logos/option-2-mark.svg" => svg(include_str!("assets/logos/option-2-mark.svg")),
+        "logos/option-3.svg" => svg(include_str!("assets/logos/option-3.svg")),
+        "logos/option-3-mark.svg" => svg(include_str!("assets/logos/option-3-mark.svg")),
+        "fonts/geist-sans-400.woff2" => font(include_bytes!("assets/fonts/geist-sans-400.woff2")),
+        "fonts/geist-sans-500.woff2" => font(include_bytes!("assets/fonts/geist-sans-500.woff2")),
+        "fonts/geist-sans-600.woff2" => font(include_bytes!("assets/fonts/geist-sans-600.woff2")),
+        "fonts/geist-mono-400.woff2" => font(include_bytes!("assets/fonts/geist-mono-400.woff2")),
+        "fonts/geist-mono-500.woff2" => font(include_bytes!("assets/fonts/geist-mono-500.woff2")),
+        "fonts/OFL.txt" => text(include_str!("assets/fonts/OFL.txt")),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn css(body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn svg(body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn font(body: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "font/woff2"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        Bytes::from_static(body),
+    )
+        .into_response()
+}
+
+fn text(body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn status(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
@@ -411,6 +505,39 @@ struct RelayBody {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn design_assets_are_linked_and_embedded() {
+        let page = include_str!("dashboard.html");
+        assert!(page.contains("id=\"preset\""));
+        assert!(page.contains("/assets/tokens.css"));
+        assert!(page.contains("/assets/components.css"));
+        assert!(page.contains("/favicon.svg"));
+        assert!(page.contains("class=\"sb-app\""));
+        assert!(!page.contains("a.rtmps.youtube.com"));
+        let design = include_str!("design.html");
+        assert!(design.contains("Go live"));
+        assert!(design.contains("sb-preview"));
+        assert!(design.contains("sb-pill-live"));
+        let license = include_str!("assets/fonts/OFL.txt");
+        assert!(license.contains("SIL Open Font License"));
+        assert_eq!(asset_response("tokens.css").status(), StatusCode::OK);
+        assert_eq!(asset_response("components.css").status(), StatusCode::OK);
+        assert_eq!(asset_response("logo.svg").status(), StatusCode::OK);
+        assert_eq!(
+            asset_response("fonts/geist-sans-400.woff2").status(),
+            StatusCode::OK
+        );
+        assert_eq!(asset_response("fonts/OFL.txt").status(), StatusCode::OK);
+        assert_eq!(
+            asset_response("../dashboard.html").status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            asset_response("missing.css").status(),
+            StatusCode::NOT_FOUND
+        );
+    }
 
     #[test]
     fn token_compare_rejects_a_different_length_and_value() {

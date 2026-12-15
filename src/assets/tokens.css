@@ -1,0 +1,92 @@
+/* Geist and Geist Mono
+   Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)
+   SIL Open Font License 1.1.
+   Copyright (c) 2023 Vercel, in collaboration with basement.studio.
+   License text: /assets/fonts/OFL.txt */
+
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/assets/fonts/geist-sans-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/assets/fonts/geist-sans-500.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/assets/fonts/geist-sans-600.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/assets/fonts/geist-mono-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/assets/fonts/geist-mono-500.woff2") format("woff2");
+}
+
+:root {
+  --bg: #090909;
+  --bg-elev: #101010;
+  --bg-card: #121212;
+  --bg-input: #0c0c0c;
+  --bg-hover: #1c1c1c;
+  --line: rgba(255, 255, 255, 0.1);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --text: #f3f3f3;
+  --text-dim: #b7b7b7;
+  --text-faint: #9a9a9a;
+  --text-inverse: #111111;
+  --live: #7dcea0;
+  --live-bg: rgba(125, 206, 160, 0.14);
+  --live-line: rgba(125, 206, 160, 0.4);
+  --danger: #f0a3a3;
+  --danger-bg: rgba(240, 163, 163, 0.12);
+  --danger-line: rgba(240, 163, 163, 0.42);
+  --focus: #f3f3f3;
+  --shadow: 0 16px 40px rgba(0, 0, 0, 0.4);
+  --font-sans: "Geist", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+  --text-xs: 0.6875rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.9375rem;
+  --text-md: 1.0625rem;
+  --text-lg: 1.125rem;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur: 160ms;
+  color-scheme: dark;
+  background: var(--bg);
+  color: var(--text);
+}
