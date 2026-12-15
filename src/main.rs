@@ -2,12 +2,16 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use streambot::{default_data_dir, parse_destinations, Destination, Store};
+use streambot::{
+    dashboard_bind_allowed, default_data_dir, parse_destinations, Dashboard, Destination, Store,
+};
 
 struct Config {
     listen: SocketAddr,
     data_dir: PathBuf,
     destinations: Vec<Destination>,
+    http: SocketAddr,
+    token: Option<String>,
 }
 
 fn main() {
@@ -16,12 +20,14 @@ fn main() {
         env::var("STREAMBOT_LISTEN").ok(),
         env::var("STREAMBOT_DEST").ok(),
         env::var("STREAMBOT_DATA_DIR").ok(),
+        env::var("STREAMBOT_HTTP").ok(),
+        env::var("STREAMBOT_DASHBOARD_TOKEN").ok(),
     ) {
         Ok(config) => config,
         Err(err) => {
             eprintln!("streambot: {err}");
             eprintln!(
-                "usage: streambot [--listen 0.0.0.0:1935] [--data-dir DIR] [--dest rtmp://host:1935/app/key ...]"
+                "usage: streambot [--listen 0.0.0.0:1935] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest rtmp://host:1935/app/key ...]"
             );
             std::process::exit(2);
         }
@@ -34,13 +40,17 @@ fn main() {
 
 fn run(config: Config) -> Result<(), String> {
     let store = Arc::new(Store::open(&config.data_dir)?);
+    let dashboard = Dashboard {
+        bind: config.http,
+        token: config.token,
+    };
     let ephemeral = config.destinations;
     let listen = config.listen;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(streambot::run(listen, store, ephemeral))
+    runtime.block_on(streambot::run(listen, store, ephemeral, dashboard))
 }
 
 impl Config {
@@ -49,14 +59,24 @@ impl Config {
         listen_env: Option<String>,
         dest_env: Option<String>,
         data_dir_env: Option<String>,
+        http_env: Option<String>,
+        token_env: Option<String>,
     ) -> Result<Self, String> {
         let mut listen = listen_env.unwrap_or_else(|| "0.0.0.0:1935".into());
+        let mut http = http_env.unwrap_or_else(|| "127.0.0.1:8080".into());
+        let mut token = token_env;
         let mut data_dir = data_dir_env;
         let mut dests = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--listen" => {
                     listen = args.next().ok_or("missing value for --listen")?;
+                }
+                "--http" => {
+                    http = args.next().ok_or("missing value for --http")?;
+                }
+                "--dashboard-token" => {
+                    token = Some(args.next().ok_or("missing value for --dashboard-token")?);
                 }
                 "--data-dir" => {
                     data_dir = Some(args.next().ok_or("missing value for --data-dir")?);
@@ -71,6 +91,18 @@ impl Config {
         let listen = listen
             .parse::<SocketAddr>()
             .map_err(|_| format!("bad listen address {listen}"))?;
+        let http = http
+            .parse::<SocketAddr>()
+            .map_err(|_| format!("bad dashboard address {http}"))?;
+        let token = token.and_then(|token| {
+            let token = token.trim().to_string();
+            if token.is_empty() {
+                None
+            } else {
+                Some(token)
+            }
+        });
+        dashboard_bind_allowed(http, token.as_deref())?;
         let data_dir = match data_dir {
             Some(dir) => PathBuf::from(dir),
             None => default_data_dir()?,
@@ -87,20 +119,12 @@ impl Config {
         } else {
             Vec::new()
         };
-        if destinations.is_empty() {
-            let saved = data_dir.join("destinations.json");
-            if !saved.is_file() {
-                return Err("missing --dest or STREAMBOT_DEST".into());
-            }
-            let store = Store::open(&data_dir)?;
-            if store.list()?.is_empty() {
-                return Err("missing --dest or STREAMBOT_DEST".into());
-            }
-        }
         Ok(Self {
             listen,
             data_dir,
             destinations,
+            http,
+            token,
         })
     }
 }
@@ -139,6 +163,8 @@ mod tests {
             None,
             dest_env.map(str::to_string),
             Some(empty_data_dir().display().to_string()),
+            None,
+            None,
         )
     }
 
@@ -174,7 +200,8 @@ mod tests {
         assert_eq!(config.destinations.len(), 2);
         assert_eq!(config.destinations[1].url, "rtmp://127.0.0.1:1936/live");
         assert_eq!(config.destinations[1].key.expose(), "b");
-        assert!(parse(std::iter::empty::<&str>(), None).is_err());
+        let empty = parse(std::iter::empty::<&str>(), None).unwrap();
+        assert!(empty.destinations.is_empty());
     }
 
     #[test]
@@ -193,6 +220,8 @@ mod tests {
             None,
             None,
             Some(ignored.display().to_string()),
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(config.data_dir, dir);
@@ -214,9 +243,82 @@ mod tests {
             None,
             None,
             Some(saved.display().to_string()),
+            None,
+            None,
         )
         .unwrap();
         assert!(config.destinations.is_empty());
         assert_eq!(config.data_dir, saved);
+    }
+
+    #[test]
+    fn non_loopback_dashboard_requires_a_token() {
+        let dir = empty_data_dir();
+        let err = match Config::parse(
+            [
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--http",
+                "0.0.0.0:8080",
+                "--dest",
+                "rtmp://127.0.0.1/live/k",
+            ]
+            .into_iter()
+            .map(str::to_string),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("non-loopback dashboard was accepted without a token"),
+        };
+        assert!(err.contains("non-loopback"), "{err}");
+        assert!(err.contains("dashboard-token"), "{err}");
+
+        let config = Config::parse(
+            [
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--http",
+                "[::1]:9090",
+                "--dest",
+                "rtmp://127.0.0.1/live/k",
+            ]
+            .into_iter()
+            .map(str::to_string),
+            None,
+            None,
+            None,
+            None,
+            Some("  from-env  ".into()),
+        )
+        .unwrap();
+        assert!(config.http.ip().is_loopback());
+        assert_eq!(config.http.port(), 9090);
+        assert_eq!(config.token.as_deref(), Some("from-env"));
+
+        let config = Config::parse(
+            [
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--http",
+                "0.0.0.0:8080",
+                "--dashboard-token",
+                "from-flag",
+                "--dest",
+                "rtmp://127.0.0.1/live/k",
+            ]
+            .into_iter()
+            .map(str::to_string),
+            None,
+            None,
+            None,
+            None,
+            Some("from-env".into()),
+        )
+        .unwrap();
+        assert_eq!(config.token.as_deref(), Some("from-flag"));
     }
 }

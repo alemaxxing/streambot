@@ -1,6 +1,7 @@
 use crate::model::{redact_stream_url, scrub, ConnectionState, Destination};
 use crate::rtmp;
 use crate::session::{is_video_keyframe, Fanout, MediaKind, MediaPacket};
+use crate::status::{Board, SlidingBytes, StatusSink};
 use crate::store::Store;
 use kodecs_rtmp::handshake::PeerType;
 use kodecs_rtmp::sessions::{
@@ -9,16 +10,17 @@ use kodecs_rtmp::sessions::{
 };
 use kodecs_rtmp::time::RtmpTimestamp;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::Weak;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::AbortHandle;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+type Meter = Arc<StdMutex<SlidingBytes>>;
 
 /// 1s, 2s, 4s, then 8s. `attempt` starts at 1.
 pub(crate) fn backoff_delay(attempt: u32) -> Duration {
@@ -30,6 +32,8 @@ pub(crate) async fn run(
     store: Arc<Store>,
     ephemeral: Vec<Destination>,
     mut joins: mpsc::Receiver<Weak<Fanout>>,
+    board: Arc<Board>,
+    mut relayed: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut changes = store.subscribe();
     while let Some(weak) = joins.recv().await {
@@ -37,30 +41,33 @@ pub(crate) async fn run(
             continue;
         };
         let finished = fanout.finished();
-        let mut live = Live::default();
-        if let Err(err) = live.sync(&store, &ephemeral, &weak) {
-            eprintln!("streambot: {err}");
-        }
+        let mut live = Live::new(*relayed.borrow());
         drop(fanout);
         loop {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            let relaying = *relayed.borrow();
+            if let Err(err) = live.sync(&store, &ephemeral, &weak, &board, relaying) {
+                eprintln!("streambot: {err}");
+            }
             tokio::select! {
                 biased;
                 _ = finished.wait() => break,
                 changed = changes.recv() => {
                     match changed {
                         Err(broadcast::error::RecvError::Closed) => break,
-                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if weak.upgrade().is_none() {
-                                break;
-                            }
-                            if let Err(err) = live.sync(&store, &ephemeral, &weak) {
-                                eprintln!("streambot: {err}");
-                            }
-                        }
+                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    }
+                }
+                result = relayed.changed() => {
+                    if result.is_err() {
+                        break;
                     }
                 }
             }
         }
+        live.stop_all();
     }
 }
 
@@ -69,22 +76,52 @@ struct Running {
     abort: AbortHandle,
 }
 
-#[derive(Default)]
 struct Live {
     stored: HashMap<u64, Running>,
     ephemeral: Vec<AbortHandle>,
+    relaying: bool,
 }
 
 impl Live {
+    fn new(relaying: bool) -> Self {
+        Self {
+            stored: HashMap::new(),
+            ephemeral: Vec::new(),
+            relaying,
+        }
+    }
+
+    fn stop_all(&mut self) {
+        for handle in self.ephemeral.drain(..) {
+            handle.abort();
+        }
+        for (_, running) in self.stored.drain() {
+            running.abort.abort();
+        }
+    }
+
     fn sync(
         &mut self,
         store: &Store,
         ephemeral: &[Destination],
         weak: &Weak<Fanout>,
+        board: &Arc<Board>,
+        relaying: bool,
     ) -> Result<(), String> {
+        if self.relaying != relaying {
+            self.relaying = relaying;
+            eprintln!(
+                "streambot: relay {}",
+                if relaying { "started" } else { "stopped" }
+            );
+        }
+        if !relaying {
+            self.stop_all();
+            return Ok(());
+        }
         if self.ephemeral.is_empty() {
             for dest in ephemeral {
-                let Some(abort) = spawn_dest(dest.clone(), weak) else {
+                let Some(abort) = spawn_dest(dest.clone(), weak, None) else {
                     for started in self.ephemeral.drain(..) {
                         started.abort();
                     }
@@ -121,7 +158,7 @@ impl Live {
             if !dest.enabled || self.stored.contains_key(&dest.id) {
                 continue;
             }
-            if let Some(abort) = spawn_dest(dest.clone(), weak) {
+            if let Some(abort) = spawn_dest(dest.clone(), weak, Some(Arc::clone(board))) {
                 self.stored.insert(dest.id, Running { dest, abort });
             }
         }
@@ -134,15 +171,20 @@ fn note(dest: &Destination, rest: &str) {
     eprintln!("{}", scrub(&line, &dest.key));
 }
 
-fn spawn_dest(dest: Destination, weak: &Weak<Fanout>) -> Option<AbortHandle> {
+fn spawn_dest(
+    dest: Destination,
+    weak: &Weak<Fanout>,
+    board: Option<Arc<Board>>,
+) -> Option<AbortHandle> {
     let fanout = weak.upgrade()?;
     let packets = fanout.subscribe();
     drop(fanout);
+    let sink = board.map(|board| board.open(dest.id));
     let weak = Weak::clone(weak);
     let name = dest.name.clone();
     let key = dest.key.clone();
     let handle = tokio::spawn(async move {
-        drive(dest, weak, packets).await;
+        drive(dest, weak, packets, sink).await;
     });
     let abort = handle.abort_handle();
     tokio::spawn(async move {
@@ -160,11 +202,12 @@ async fn drive(
     dest: Destination,
     weak: Weak<Fanout>,
     mut packets: broadcast::Receiver<MediaPacket>,
+    sink: Option<StatusSink>,
 ) {
     let mut state = ConnectionState::Connecting;
     if !dest.enabled {
         state = state.disable();
-        log_state(&dest, &state);
+        log_state(&dest, &state, &sink);
         return;
     }
     let mut attempt = 0u32;
@@ -175,18 +218,18 @@ async fn drive(
         state = match state.begin() {
             Ok(next) => next,
             Err(current) => {
-                log_state(&dest, &current);
+                log_state(&dest, &current, &sink);
                 break;
             }
         };
-        log_state(&dest, &state);
-        match forward(&dest, &weak, &mut packets, &mut state).await {
+        log_state(&dest, &state, &sink);
+        match forward(&dest, &weak, &mut packets, &mut state, &sink).await {
             Ok(()) => {
                 state = match state.publish_ended() {
                     Ok(next) => next,
                     Err(current) => current,
                 };
-                log_state(&dest, &state);
+                log_state(&dest, &state, &sink);
                 break;
             }
             Err(error) => {
@@ -202,15 +245,18 @@ async fn drive(
                     Ok(next) => next,
                     Err(current) => current,
                 };
-                log_state(&dest, &state);
+                log_state(&dest, &state, &sink);
                 tokio::time::sleep(backoff_delay(attempt)).await;
             }
         }
     }
 }
 
-fn log_state(dest: &Destination, state: &ConnectionState) {
+fn log_state(dest: &Destination, state: &ConnectionState, sink: &Option<StatusSink>) {
     note(dest, &state.to_string());
+    if let Some(sink) = sink {
+        sink.set(state);
+    }
 }
 
 async fn forward(
@@ -218,38 +264,78 @@ async fn forward(
     weak: &Weak<Fanout>,
     packets: &mut broadcast::Receiver<MediaPacket>,
     state: &mut ConnectionState,
+    sink: &Option<StatusSink>,
 ) -> Result<(), String> {
     if weak.upgrade().is_none() {
         return Ok(());
     }
     let addr = dest.resolve().await?;
     let target = redact_stream_url(&dest.url);
-    let mut sock = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+    let mut tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
         .await
         .map_err(|_| format!("connect to {target} timed out"))?
         .map_err(|e| format!("connect to {target}: {e}"))?;
-    let remaining = rtmp::handshake(&mut sock, PeerType::Client).await?;
+    let _ = tcp.set_nodelay(true);
+    let meter = sink.as_ref().map(|sink| &sink.meter);
+    if dest.tls() {
+        let host = dest.host()?;
+        let mut tls = crate::tls::connect(&host, tcp)
+            .await
+            .map_err(|err| format!("connect to {target}: {err}"))?;
+        let (session, started) = open_session(&mut tls, dest, state, meter).await?;
+        log_state(dest, state, sink);
+        let (reader, writer) = tokio::io::split(tls);
+        pump(reader, writer, session, dest, weak, packets, started, meter).await
+    } else {
+        let (session, started) = open_session(&mut tcp, dest, state, meter).await?;
+        log_state(dest, state, sink);
+        let (reader, writer) = tcp.into_split();
+        pump(reader, writer, session, dest, weak, packets, started, meter).await
+    }
+}
+
+async fn open_session<S>(
+    sock: &mut S,
+    dest: &Destination,
+    state: &mut ConnectionState,
+    meter: Option<&Meter>,
+) -> Result<(ClientSessionAny, Instant), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let remaining = rtmp::handshake(sock, PeerType::Client).await?;
     let started = Instant::now();
     let mut config = ClientSessionConfig::new();
     config.tc_url = Some(dest.url.clone());
     let mut session = ClientSessionAny::Disconnected(ClientSession::new(config));
     if !remaining.is_empty() {
-        session = apply_input(&mut sock, session, started, &remaining).await?;
+        session = apply_input(sock, session, started, &remaining, meter).await?;
     }
-    session = open_publish(&mut sock, session, started, dest).await?;
+    session = open_publish(sock, session, started, dest, meter).await?;
     *state = state
         .clone()
         .live(0)
         .map_err(|_| "destination was not connecting".to_string())?;
-    log_state(dest, state);
+    Ok((session, started))
+}
 
-    let (mut reader, writer) = sock.into_split();
+#[allow(clippy::too_many_arguments)]
+async fn pump<R, W>(
+    mut reader: R,
+    writer: W,
+    mut session: ClientSessionAny,
+    dest: &Destination,
+    weak: &Weak<Fanout>,
+    packets: &mut broadcast::Receiver<MediaPacket>,
+    started: Instant,
+    meter: Option<&Meter>,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let writer = Arc::new(Mutex::new(writer));
     let mut buf = vec![0u8; 16 * 1024];
-    let mut meter = ByteMeter::default();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let _ = tick.tick().await;
     let mut need_keyframe = true;
     loop {
         tokio::select! {
@@ -260,7 +346,7 @@ async fn forward(
                     return Err("destination closed".into());
                 }
                 let mut writer = writer.lock().await;
-                session = apply_input(&mut *writer, session, started, &buf[..n]).await?;
+                session = apply_input(&mut *writer, session, started, &buf[..n], meter).await?;
                 if !matches!(session, ClientSessionAny::Publishing(_)) {
                     return Err("destination ended the publish".into());
                 }
@@ -273,11 +359,10 @@ async fn forward(
                         }
                         let mut writer = writer.lock().await;
                         if need_keyframe {
-                            send_prelude(&mut *writer, &mut session, weak).await?;
+                            send_prelude(&mut *writer, &mut session, weak, meter).await?;
                             need_keyframe = false;
                         }
-                        meter.add(packet.payload.len() as u64);
-                        write_media(&mut *writer, &mut session, &packet).await?;
+                        write_media(&mut *writer, &mut session, &packet, meter).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !need_keyframe {
@@ -286,11 +371,6 @@ async fn forward(
                         need_keyframe = true;
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                }
-            }
-            _ = tick.tick() => {
-                if let Ok(next) = state.clone().live(meter.take_bits()) {
-                    *state = next;
                 }
             }
         }
@@ -305,6 +385,7 @@ async fn send_prelude<W>(
     sock: &mut W,
     session: &mut ClientSessionAny,
     weak: &Weak<Fanout>,
+    meter: Option<&Meter>,
 ) -> Result<(), String>
 where
     W: AsyncWrite + Unpin,
@@ -313,17 +394,21 @@ where
     let prelude = fanout.headers.lock().expect("headers").prelude();
     drop(fanout);
     for packet in prelude {
-        write_media(sock, session, &packet).await?;
+        write_media(sock, session, &packet, meter).await?;
     }
     Ok(())
 }
 
-async fn open_publish(
-    sock: &mut TcpStream,
+async fn open_publish<S>(
+    sock: &mut S,
     mut session: ClientSessionAny,
     started: Instant,
     dest: &Destination,
-) -> Result<ClientSessionAny, String> {
+    meter: Option<&Meter>,
+) -> Result<ClientSessionAny, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut connect_sent = false;
     let mut publish_sent = false;
     let mut buf = vec![0u8; 16 * 1024];
@@ -333,14 +418,14 @@ async fn open_publish(
         }
         if matches!(session, ClientSessionAny::Disconnected(_)) && !connect_sent {
             let bytes = send_connect(&mut session, dest.app(), started.elapsed())?;
-            write_all(sock, &bytes).await?;
+            write_all(sock, &bytes, meter).await?;
             connect_sent = true;
             continue;
         }
         if matches!(session, ClientSessionAny::Connected(_)) && !publish_sent {
             let key = dest.key.expose().to_string();
             let bytes = command_publish(&mut session, &key, started.elapsed())?;
-            write_all(sock, &bytes).await?;
+            write_all(sock, &bytes, meter).await?;
             publish_sent = true;
             continue;
         }
@@ -351,7 +436,7 @@ async fn open_publish(
         if n == 0 {
             return Err("destination closed before publish".into());
         }
-        session = apply_input(sock, session, started, &buf[..n]).await?;
+        session = apply_input(sock, session, started, &buf[..n], meter).await?;
     }
 }
 
@@ -397,6 +482,7 @@ async fn apply_input<W>(
     session: ClientSessionAny,
     started: Instant,
     bytes: &[u8],
+    meter: Option<&Meter>,
 ) -> Result<ClientSessionAny, String>
 where
     W: AsyncWrite + Unpin,
@@ -407,7 +493,7 @@ where
     for result in results {
         match result {
             ClientSessionResult::OutboundResponse(packet) => {
-                write_all(sock, &packet.bytes).await?;
+                write_all(sock, &packet.bytes, meter).await?;
             }
             ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestRejected {
                 code,
@@ -428,6 +514,7 @@ async fn write_media<W>(
     sock: &mut W,
     session: &mut ClientSessionAny,
     packet: &MediaPacket,
+    meter: Option<&Meter>,
 ) -> Result<(), String>
 where
     W: AsyncWrite + Unpin,
@@ -443,34 +530,26 @@ where
     }
     .map_err(|e| e.to_string())?;
     let bytes = outbound(result)?;
-    write_all(sock, &bytes).await
+    write_all(sock, &bytes, meter).await
 }
 
-async fn write_all<W>(sock: &mut W, bytes: &[u8]) -> Result<(), String>
+async fn write_all<W>(sock: &mut W, bytes: &[u8], meter: Option<&Meter>) -> Result<(), String>
 where
     W: AsyncWrite + Unpin,
 {
     tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(bytes))
         .await
         .map_err(|_| "destination write timed out".to_string())?
-        .map_err(|e| format!("destination write: {e}"))
-}
-
-#[derive(Default)]
-struct ByteMeter {
-    bytes: u64,
-}
-
-impl ByteMeter {
-    fn add(&mut self, n: u64) {
-        self.bytes = self.bytes.saturating_add(n);
+        .map_err(|e| format!("destination write: {e}"))?;
+    if let Some(meter) = meter {
+        if !bytes.is_empty() {
+            meter
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .add(bytes.len() as u64);
+        }
     }
-
-    fn take_bits(&mut self) -> u64 {
-        let bits = self.bytes.saturating_mul(8);
-        self.bytes = 0;
-        bits
-    }
+    Ok(())
 }
 
 #[cfg(test)]

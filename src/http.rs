@@ -1,0 +1,374 @@
+use crate::model::{redact_stream_url, Secret};
+use crate::status::{Board, RelaySwitch, Snapshot};
+use crate::store::Store;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream};
+use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone)]
+struct AppState {
+    store: Arc<Store>,
+    board: Arc<Board>,
+    relay: Arc<RelaySwitch>,
+    token: Option<Arc<str>>,
+}
+
+pub(crate) fn router(
+    store: Arc<Store>,
+    board: Arc<Board>,
+    relay: Arc<RelaySwitch>,
+    token: Option<String>,
+) -> Router {
+    let state = AppState {
+        store,
+        board,
+        relay,
+        token: token.map(Arc::<str>::from),
+    };
+    Router::new()
+        .route("/", get(index))
+        .route("/api/status", get(status))
+        .route("/api/events", get(events))
+        .route("/api/destinations", get(list).post(add))
+        .route("/api/destinations/{id}", axum::routing::delete(remove))
+        .route("/api/destinations/{id}/enabled", post(set_enabled))
+        .route("/api/destinations/{id}/key", post(set_key))
+        .route("/api/relay", post(set_relay))
+        .layer(middleware::from_fn_with_state(state.clone(), gate))
+        .with_state(state)
+}
+
+async fn gate(State(st): State<AppState>, request: Request, next: Next) -> Response {
+    if is_write(request.method()) && cross_origin(request.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "cross-origin request rejected".into(),
+            }),
+        )
+            .into_response();
+    }
+    if request.uri().path().starts_with("/api/") {
+        if let Some(token) = st.token.as_deref() {
+            if !bearer_ok(request.headers(), token) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorBody {
+                        error: "unauthorized".into(),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(request).await
+}
+
+fn is_write(method: &Method) -> bool {
+    matches!(
+        method,
+        &Method::POST | &Method::PUT | &Method::PATCH | &Method::DELETE
+    )
+}
+
+fn cross_origin(headers: &HeaderMap) -> bool {
+    if let Some(site) = header_str(headers, "sec-fetch-site") {
+        if site != "same-origin" && site != "none" {
+            return true;
+        }
+    }
+    if let Some(origin) = header_str(headers, header::ORIGIN.as_str()) {
+        let Some(host) = header_str(headers, header::HOST.as_str()) else {
+            return true;
+        };
+        if !origin_matches(origin, host) {
+            return true;
+        }
+    }
+    false
+}
+
+fn origin_matches(origin: &str, host: &str) -> bool {
+    let Some((_, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.eq_ignore_ascii_case(host)
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(got) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    token_eq(token, got)
+}
+
+fn token_eq(expected: &str, got: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = got.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for (left, right) in a.iter().zip(b.iter()) {
+        diff |= (*left ^ *right) as usize;
+    }
+    let longer = if a.len() > b.len() { a } else { b };
+    let shared = a.len().min(b.len());
+    for byte in &longer[shared..] {
+        diff |= *byte as usize;
+    }
+    diff == 0
+}
+
+async fn index() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("dashboard.html"),
+    )
+}
+
+async fn status(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let snap = current(&st)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snap)))
+}
+
+async fn list(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let destinations = st.store.list().map_err(map_store)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(DestList {
+            destinations: destinations.iter().map(public_dest).collect(),
+        }),
+    ))
+}
+
+async fn events(
+    State(st): State<AppState>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>> + Send>, ApiError> {
+    let _ = current(&st)?;
+    let stream = stream::unfold(
+        Tick {
+            state: st,
+            first: true,
+        },
+        |mut tick| async move {
+            if !tick.first {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            tick.first = false;
+            let event = match current(&tick.state) {
+                Ok(snap) => Event::default()
+                    .json_data(&snap)
+                    .unwrap_or_else(|_| Event::default().data("{}")),
+                Err(err) => {
+                    Event::default().data(format!("{{\"error\":{}}}", json_string(err.error())))
+                }
+            };
+            Some((Ok(event), tick))
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+struct Tick {
+    state: AppState,
+    first: bool,
+}
+
+fn current(st: &AppState) -> Result<Snapshot, ApiError> {
+    let destinations = st.store.list().map_err(map_store)?;
+    Ok(st.board.snapshot(&destinations))
+}
+
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"status failed\"".to_string())
+}
+
+async fn add(
+    State(st): State<AppState>,
+    Json(body): Json<AddBody>,
+) -> Result<(StatusCode, Json<PublicDest>), ApiError> {
+    let dest = st
+        .store
+        .add(&body.name, &body.url, Secret::new(body.key))
+        .map_err(map_store)?;
+    Ok((StatusCode::CREATED, Json(public_dest(&dest))))
+}
+
+async fn remove(State(st): State<AppState>, Path(id): Path<u64>) -> Result<StatusCode, ApiError> {
+    st.store.remove(id).map_err(map_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_enabled(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+    Json(body): Json<EnabledBody>,
+) -> Result<StatusCode, ApiError> {
+    st.store.set_enabled(id, body.enabled).map_err(map_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_key(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+    Json(body): Json<KeyBody>,
+) -> Result<StatusCode, ApiError> {
+    st.store
+        .set_key(id, Secret::new(body.key))
+        .map_err(map_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_relay(State(st): State<AppState>, Json(body): Json<RelayBody>) -> Json<RelayBody> {
+    st.relay.set(body.relaying);
+    Json(RelayBody {
+        relaying: st.relay.get(),
+    })
+}
+
+fn public_dest(dest: &crate::model::Destination) -> PublicDest {
+    PublicDest {
+        id: dest.id,
+        name: dest.name.clone(),
+        url: redact_stream_url(&dest.url),
+        enabled: dest.enabled,
+        key_set: !dest.key.expose().is_empty(),
+    }
+}
+
+fn map_store(err: String) -> ApiError {
+    if err.starts_with("unknown destination") {
+        ApiError::NotFound(err)
+    } else if err.contains("lock poisoned") {
+        ApiError::Store(err)
+    } else {
+        ApiError::Bad(err)
+    }
+}
+
+enum ApiError {
+    Bad(String),
+    NotFound(String),
+    Store(String),
+}
+
+impl ApiError {
+    fn error(&self) -> &str {
+        match self {
+            Self::Bad(error) | Self::NotFound(error) | Self::Store(error) => error,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            ApiError::Bad(_) => StatusCode::BAD_REQUEST,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (
+            status,
+            Json(ErrorBody {
+                error: self.error().to_string(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+#[derive(Serialize)]
+struct DestList {
+    destinations: Vec<PublicDest>,
+}
+
+#[derive(Serialize)]
+struct PublicDest {
+    id: u64,
+    name: String,
+    url: String,
+    enabled: bool,
+    key_set: bool,
+}
+
+#[derive(Deserialize)]
+struct AddBody {
+    name: String,
+    url: String,
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct EnabledBody {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct KeyBody {
+    key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RelayBody {
+    relaying: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn token_compare_rejects_a_different_length_and_value() {
+        assert!(token_eq("abc", "abc"));
+        assert!(!token_eq("abc", "abd"));
+        assert!(!token_eq("abc", "abcd"));
+        assert!(!token_eq("abcd", "abc"));
+        assert!(!token_eq("token", ""));
+    }
+
+    #[test]
+    fn origin_must_match_the_host() {
+        assert!(origin_matches("http://127.0.0.1:8080", "127.0.0.1:8080"));
+        assert!(!origin_matches("https://evil.example", "127.0.0.1:8080"));
+        assert!(!origin_matches("http://127.0.0.1:9", "127.0.0.1:8080"));
+        assert!(!origin_matches("null", "127.0.0.1:8080"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static("https://evil.example"));
+        headers.insert("host", HeaderValue::from_static("127.0.0.1:8080"));
+        assert!(cross_origin(&headers));
+
+        headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:8080"));
+        assert!(!cross_origin(&headers));
+
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(cross_origin(&headers));
+    }
+}

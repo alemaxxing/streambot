@@ -1,12 +1,12 @@
 use crate::rtmp;
 use crate::session::{Fanout, MediaKind};
+use crate::status::Board;
 use bytes::Bytes;
 use kodecs_rtmp::handshake::PeerType;
 use kodecs_rtmp::sessions::{
     ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
 };
 use kodecs_rtmp::time::RtmpTimestamp;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -14,11 +14,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-struct Gate(Arc<AtomicBool>);
+struct Held {
+    gate: Arc<AtomicBool>,
+    board: Arc<Board>,
+}
 
-impl Drop for Gate {
+impl Drop for Held {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.gate.store(false, Ordering::Release);
+        self.board.set_publishing(false);
     }
 }
 
@@ -27,17 +31,17 @@ struct Conn {
     started: Instant,
     session: Option<ServerSessionAny>,
     gate: Arc<AtomicBool>,
-    held: Option<Gate>,
+    held: Option<Held>,
     joins: mpsc::Sender<Weak<Fanout>>,
     fanout: Option<Arc<Fanout>>,
+    board: Arc<Board>,
 }
 
-pub async fn serve(listen: SocketAddr, joins: mpsc::Sender<Weak<Fanout>>) -> Result<(), String> {
-    let listener = TcpListener::bind(listen)
-        .await
-        .map_err(|e| format!("bind {listen}: {e}"))?;
-    let local = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("listening {local}");
+pub async fn serve(
+    listener: TcpListener,
+    joins: mpsc::Sender<Weak<Fanout>>,
+    board: Arc<Board>,
+) -> Result<(), String> {
     let gate = Arc::new(AtomicBool::new(false));
     loop {
         let (sock, _) = listener
@@ -46,8 +50,9 @@ pub async fn serve(listen: SocketAddr, joins: mpsc::Sender<Weak<Fanout>>) -> Res
             .map_err(|e| format!("accept: {e}"))?;
         let gate = Arc::clone(&gate);
         let joins = joins.clone();
+        let board = Arc::clone(&board);
         tokio::spawn(async move {
-            if let Err(err) = connection(sock, gate, joins).await {
+            if let Err(err) = connection(sock, gate, joins, board).await {
                 eprintln!("streambot: ingest connection closed: {err}");
             }
         });
@@ -58,8 +63,10 @@ async fn connection(
     sock: TcpStream,
     gate: Arc<AtomicBool>,
     joins: mpsc::Sender<Weak<Fanout>>,
+    board: Arc<Board>,
 ) -> Result<(), String> {
     let mut sock = sock;
+    let _ = sock.set_nodelay(true);
     let remaining = rtmp::handshake(&mut sock, PeerType::Server).await?;
     let (session, initial) =
         ServerSession::new(ServerSessionConfig::new()).map_err(|e| e.to_string())?;
@@ -71,6 +78,7 @@ async fn connection(
         held: None,
         joins,
         fanout: None,
+        board,
     };
     conn.write_results(initial).await?;
     if !remaining.is_empty() {
@@ -90,6 +98,9 @@ async fn connection(
             break;
         }
         conn.pump(&buf[..n]).await?;
+        if conn.fanout.is_some() {
+            conn.board.ingest_add(n as u64);
+        }
     }
     Ok(())
 }
@@ -151,7 +162,11 @@ impl Conn {
                     self.write_results(results).await?;
                     ServerSessionAny::Completed(session)
                 } else {
-                    self.held = Some(Gate(Arc::clone(&self.gate)));
+                    self.held = Some(Held {
+                        gate: Arc::clone(&self.gate),
+                        board: Arc::clone(&self.board),
+                    });
+                    self.board.set_publishing(true);
                     let (session, results) =
                         session.accept_publish(elapsed).map_err(|e| e.to_string())?;
                     self.write_results(results).await?;

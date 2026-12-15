@@ -1,8 +1,7 @@
 use kodecs_rtmp::handshake::Initial;
 use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -12,8 +11,10 @@ enum Phase {
 }
 
 /// Complete an RTMP handshake. Bytes after the handshake belong to the chunk stream.
-pub async fn handshake(sock: &mut TcpStream, peer: PeerType) -> Result<Vec<u8>, String> {
-    let _ = sock.set_nodelay(true);
+pub async fn handshake<S>(sock: &mut S, peer: PeerType) -> Result<Vec<u8>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut phase = match peer {
         PeerType::Server => Phase::Server(Handshake::new(PeerType::Server)),
         PeerType::Client => {
@@ -62,7 +63,10 @@ pub async fn handshake(sock: &mut TcpStream, peer: PeerType) -> Result<Vec<u8>, 
     }
 }
 
-async fn write_all(sock: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+async fn write_all<S>(sock: &mut S, bytes: &[u8]) -> Result<(), String>
+where
+    S: AsyncWrite + Unpin,
+{
     tokio::time::timeout(IO_TIMEOUT, sock.write_all(bytes))
         .await
         .map_err(|_| "handshake timed out".to_string())?
