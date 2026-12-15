@@ -3,7 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090909">
 <title>streambot</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tokens.css">
+<link rel="stylesheet" href="/assets/components.css">
 <style>
   body { font: 15px/1.4 sans-serif; margin: 24px; color: #1c1c1c; background: #f4f4f1; }
   h1 { font-size: 22px; margin: 0 0 12px; }
@@ -22,28 +26,28 @@
   #note { color: #9d1c1c; min-height: 1.2em; }
 </style>
 </head>
-<body>
-<h1>streambot</h1>
-<p id="ingest">Ingest: idle</p>
-<p>Relay: <strong id="relay-state">running</strong>
-  <button type="button" id="relay-btn" data-relaying="1">Stop</button>
+<body class="sb-app">
+<h1 class="sb-brand"><span class="sb-mark" aria-hidden="true"></span>streambot</h1>
+<p id="ingest" class="sb-kicker">Ingest: idle</p>
+<p class="sb-relay">Relay: <strong id="relay-state">running</strong>
+  <button type="button" id="relay-btn" class="sb-btn" data-relaying="1">Stop</button>
 </p>
-<p id="note"></p>
-<form id="add" class="row" autocomplete="off">
-  <select id="preset" aria-label="Platform">
+<p id="note" class="sb-note"></p>
+<form id="add" class="row sb-add" autocomplete="off">
+  <select id="preset" class="sb-field" aria-label="Platform">
     <option value="custom">Custom</option>
   </select>
-  <input id="name" required placeholder="name" autocomplete="off">
-  <input id="url" required size="46" placeholder="rtmp://host:1935/app or rtmps://host/app" autocomplete="off">
-  <span id="server" hidden></span>
-  <input id="key" required type="password" placeholder="stream key" autocomplete="off">
-  <button type="submit">Add</button>
+  <input id="name" class="sb-field" required placeholder="name" autocomplete="off">
+  <input id="url" class="sb-field" required size="46" placeholder="rtmp://host:1935/app or rtmps://host/app" autocomplete="off">
+  <span id="server" class="sb-server" hidden></span>
+  <input id="key" class="sb-field" required type="password" placeholder="stream key" autocomplete="off">
+  <button type="submit" class="sb-btn sb-btn-primary">Add</button>
 </form>
-<p id="token-row" hidden>
-  <input id="token" type="password" placeholder="dashboard token" autocomplete="off">
-  <button type="button" id="save-token">Save token</button>
+<p id="token-row" class="sb-token" hidden>
+  <input id="token" class="sb-field" type="password" placeholder="dashboard token" autocomplete="off">
+  <button type="button" id="save-token" class="sb-btn">Save token</button>
 </p>
-<table>
+<table class="sb-destinations">
   <thead>
     <tr>
       <th>Name</th><th>URL</th><th>Key</th><th>State</th><th>Bitrate</th><th>Last error</th><th>Enabled</th><th></th>
