@@ -207,7 +207,8 @@ assert_playable() {
   local file=$1 label=$2
   local probe dur
   probe="$(ffprobe -v error \
-    -show_entries stream=codec_name,codec_type:format=duration \
+    -count_frames \
+    -show_entries stream=codec_name,codec_type,nb_read_frames:format=duration \
     -of default=noprint_wrappers=1 \
     "$file" 2>&1)" || fail "$label ffprobe failed: $probe"
   echo "$label ffprobe:"
