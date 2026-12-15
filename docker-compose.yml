@@ -1,0 +1,14 @@
+services:
+  streambot:
+    build: .
+    image: streambot
+    environment:
+      STREAMBOT_DASHBOARD_TOKEN: ${STREAMBOT_DASHBOARD_TOKEN:?set STREAMBOT_DASHBOARD_TOKEN}
+    ports:
+      - "127.0.0.1:1935:1935"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - streambot-data:/data
+
+volumes:
+  streambot-data:

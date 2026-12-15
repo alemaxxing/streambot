@@ -18,3 +18,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test -- --nocapture
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Build image
+        run: docker build -t streambot:ci .
+      - name: Smoke test
+        run: ./scripts/docker-smoke.sh streambot:ci
