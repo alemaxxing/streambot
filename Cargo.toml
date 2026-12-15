@@ -1,0 +1,12 @@
+[package]
+name = "streambot"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Self-hosted passthrough RTMP relay"
+
+[dependencies]
+bytes = "1"
+kodecs-rtmp = "0.4"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

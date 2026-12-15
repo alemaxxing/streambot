@@ -1,0 +1,252 @@
+use std::fmt;
+use std::net::SocketAddr;
+
+/// A stream key or other credential. `Debug` and `Display` never show the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret([redacted])")
+    }
+}
+
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Where one ingest is relayed. `url` is `rtmp://host:port/app` and does not include the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    pub id: u64,
+    pub name: String,
+    pub url: String,
+    pub key: Secret,
+    pub enabled: bool,
+}
+
+impl Destination {
+    pub fn app(&self) -> &str {
+        self.url
+            .split_once("rtmp://")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(_, app)| app)
+            .unwrap_or("")
+    }
+
+    pub async fn resolve(&self) -> Result<SocketAddr, String> {
+        let (host, port) = host_port(&self.url)?;
+        let mut addrs = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| format!("resolve {host}: {e}"))?;
+        addrs.next().ok_or_else(|| format!("no address for {host}"))
+    }
+}
+
+/// Per-destination connection. The variants are the only legal phases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Disabled,
+    Connecting,
+    Live { bitrate: u64 },
+    Backoff { attempt: u32, last_error: String },
+}
+
+impl ConnectionState {
+    pub fn begin(self) -> Result<Self, Self> {
+        match self {
+            Self::Disabled | Self::Backoff { .. } | Self::Connecting => Ok(Self::Connecting),
+            other => Err(other),
+        }
+    }
+
+    pub fn live(self, bitrate: u64) -> Result<Self, Self> {
+        match self {
+            Self::Connecting | Self::Live { .. } => Ok(Self::Live { bitrate }),
+            other => Err(other),
+        }
+    }
+
+    pub fn fail(self, attempt: u32, error: impl Into<String>) -> Result<Self, Self> {
+        match self {
+            Self::Connecting | Self::Live { .. } | Self::Backoff { .. } => Ok(Self::Backoff {
+                attempt,
+                last_error: error.into(),
+            }),
+            Self::Disabled => Err(self),
+        }
+    }
+
+    /// The ingest publish ended without a destination error.
+    pub fn publish_ended(self) -> Result<Self, Self> {
+        match self {
+            Self::Live { .. } | Self::Connecting => Ok(Self::Connecting),
+            other => Err(other),
+        }
+    }
+
+    pub fn disable(self) -> Self {
+        Self::Disabled
+    }
+}
+
+impl fmt::Display for ConnectionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("disabled"),
+            Self::Connecting => f.write_str("connecting"),
+            Self::Live { bitrate } => write!(f, "live bitrate={bitrate}"),
+            Self::Backoff {
+                attempt,
+                last_error,
+            } => write!(f, "backoff attempt={attempt} error={last_error}"),
+        }
+    }
+}
+
+/// `rtmp://host[:port]/app/key`. The first path segment is the app; the rest is the key.
+pub fn parse_destination(raw: &str) -> Result<Destination, String> {
+    let raw = raw.trim();
+    let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
+    let rest = raw
+        .strip_prefix("rtmp://")
+        .ok_or("destination must be rtmp://host[:port]/app/key")?;
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or("destination needs an app and stream key")?;
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() < 2 {
+        return Err("destination needs an app and stream key".into());
+    }
+    let app = parts[0];
+    let key = parts[1..].join("/");
+    if key.is_empty() {
+        return Err("destination needs a stream key".into());
+    }
+    let (host, port) = host_port_authority(authority)?;
+    Ok(Destination {
+        id: 1,
+        name: "primary".into(),
+        url: format!("rtmp://{host}:{port}/{app}"),
+        key: Secret::new(key),
+        enabled: true,
+    })
+}
+
+fn host_port(url: &str) -> Result<(String, u16), String> {
+    let rest = url
+        .strip_prefix("rtmp://")
+        .ok_or_else(|| format!("bad destination url {url}"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    host_port_authority(authority)
+}
+
+fn host_port_authority(authority: &str) -> Result<(String, u16), String> {
+    if authority.is_empty() {
+        return Err("destination is missing a host".into());
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once("]:")
+            .ok_or("bad bracketed destination host")?;
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| "bad destination port".to_string())?;
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| "bad destination port".to_string())?;
+            return Ok((host.to_string(), port));
+        }
+    }
+    Ok((authority.to_string(), 1935))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_redacts_debug_and_display() {
+        let secret = Secret::new("super-secret-key");
+        let rendered = format!("{secret:?} {secret}");
+        assert!(!rendered.contains("super-secret-key"));
+        assert!(rendered.contains("[redacted]"));
+        assert_eq!(secret.expose(), "super-secret-key");
+    }
+
+    #[test]
+    fn destination_splits_app_and_key() {
+        let dest = parse_destination("rtmp://127.0.0.1:1936/live/nested/topsecret").unwrap();
+        assert_eq!(dest.url, "rtmp://127.0.0.1:1936/live");
+        assert_eq!(dest.app(), "live");
+        assert_eq!(dest.key.expose(), "nested/topsecret");
+        assert!(dest.enabled);
+        let rendered = format!("{dest:?}");
+        assert!(!rendered.contains("topsecret"));
+        assert!(rendered.contains("[redacted]"));
+    }
+
+    #[test]
+    fn destination_defaults_port_and_rejects_rtmps() {
+        let dest = parse_destination("rtmp://localhost/live/key").unwrap();
+        assert_eq!(dest.url, "rtmp://localhost:1935/live");
+        assert!(parse_destination("rtmps://localhost/live/key").is_err());
+        assert!(parse_destination("rtmp://localhost/live").is_err());
+    }
+
+    #[test]
+    fn connection_state_rejects_illegal_edges() {
+        let disabled = ConnectionState::Disabled;
+        assert!(matches!(
+            disabled.clone().begin(),
+            Ok(ConnectionState::Connecting)
+        ));
+        assert!(disabled.clone().live(1).is_err());
+        assert!(disabled.fail(1, "nope").is_err());
+
+        let connecting = ConnectionState::Connecting;
+        let live = connecting.clone().live(128).unwrap();
+        assert_eq!(live, ConnectionState::Live { bitrate: 128 });
+        let updated = live.clone().live(256).unwrap();
+        assert_eq!(updated.bitrate(), Some(256));
+        let backoff = live.fail(2, "reset by peer").unwrap();
+        assert_eq!(
+            backoff,
+            ConnectionState::Backoff {
+                attempt: 2,
+                last_error: "reset by peer".into(),
+            }
+        );
+        assert!(matches!(backoff.begin(), Ok(ConnectionState::Connecting)));
+        assert!(connecting
+            .fail(1, "refused")
+            .unwrap()
+            .publish_ended()
+            .is_err());
+    }
+
+    impl ConnectionState {
+        fn bitrate(&self) -> Option<u64> {
+            match self {
+                Self::Live { bitrate } => Some(*bitrate),
+                _ => None,
+            }
+        }
+    }
+}
