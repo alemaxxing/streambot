@@ -1,12 +1,12 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use streambot::{Secret, Store};
+use streambot::{Dashboard, Secret, Store};
 
 struct Proc {
     child: Option<Child>,
@@ -254,6 +254,8 @@ fn bot_args(listen: &str, data: &Path, dests: &[String]) -> Vec<String> {
         data.display().to_string(),
         "--listen".to_string(),
         listen.to_string(),
+        "--http".to_string(),
+        "127.0.0.1:0".to_string(),
     ];
     for dest in dests {
         args.push("--dest".to_string());
@@ -819,7 +821,17 @@ fn disabling_one_saved_destination_stops_only_that_output() {
     let relay_store = Arc::clone(&store);
     let listen = format!("127.0.0.1:{ingest}").parse().unwrap();
     runtime.spawn(async move {
-        if let Err(err) = streambot::run(listen, relay_store, Vec::new()).await {
+        if let Err(err) = streambot::run(
+            listen,
+            relay_store,
+            Vec::new(),
+            Dashboard {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+            },
+        )
+        .await
+        {
             eprintln!("streambot: {err}");
         }
     });
@@ -899,4 +911,813 @@ fn wait_quiet(path: &Path, proc: &mut Proc, limit: Duration) -> u64 {
             );
         }
     }
+}
+
+fn dashboard_base(bot: &mut Proc) -> String {
+    let line = bot.read_line();
+    let url = line.trim().strip_prefix("dashboard ").unwrap_or_else(|| {
+        panic!(
+            "streambot did not print the dashboard address: {line} {}",
+            bot.stderr()
+        )
+    });
+    let port = url
+        .rsplit_once(':')
+        .unwrap_or_else(|| panic!("bad dashboard line {line}"))
+        .1;
+    format!("http://127.0.0.1:{port}")
+}
+
+fn split_url(url: &str) -> (String, String) {
+    let rest = url.trim_start_matches("http://");
+    let (host, path) = rest
+        .split_once('/')
+        .unwrap_or_else(|| panic!("bad url {url}"));
+    (host.to_string(), format!("/{path}"))
+}
+
+struct HttpResp {
+    status: u16,
+    body: String,
+    raw: String,
+}
+
+fn http_call(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> HttpResp {
+    let (host, path) = split_url(url);
+    let body = body.unwrap_or("");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: */*\r\n");
+    if let Some(token) = token {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    let addr: std::net::SocketAddr = host.parse().unwrap();
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .unwrap_or_else(|err| panic!("connect {url}: {err}"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    decode_http(&buf)
+}
+
+fn read_sse(url: &str, token: Option<&str>, limit: Duration) -> String {
+    let (host, path) = split_url(url);
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: text/event-stream\r\nConnection: close\r\n"
+    );
+    if let Some(token) = token {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    req.push_str("\r\n");
+    let addr: std::net::SocketAddr = host.parse().unwrap();
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    stream.write_all(req.as_bytes()).unwrap();
+    let start = Instant::now();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while start.elapsed() < limit {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    let decoded = decode_http(&buf);
+    format!("{}\n{}", decoded.raw, decoded.body)
+}
+
+fn decode_http(buf: &[u8]) -> HttpResp {
+    let raw = String::from_utf8_lossy(buf).to_string();
+    let Some(split) = buf.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return HttpResp {
+            status: 0,
+            body: raw.clone(),
+            raw,
+        };
+    };
+    let head = String::from_utf8_lossy(&buf[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let rest = &buf[split + 4..];
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        String::from_utf8_lossy(&decode_chunked(rest)).to_string()
+    } else {
+        String::from_utf8_lossy(rest).to_string()
+    };
+    HttpResp { status, body, raw }
+}
+
+fn decode_chunked(mut rest: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(split) = rest.windows(2).position(|window| window == b"\r\n") {
+        let size_hex = String::from_utf8_lossy(&rest[..split]);
+        let size_hex = size_hex.split(';').next().unwrap_or("").trim();
+        let Ok(n) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        rest = &rest[split + 2..];
+        if n == 0 || rest.len() < n {
+            break;
+        }
+        out.extend_from_slice(&rest[..n]);
+        if rest.len() < n + 2 {
+            break;
+        }
+        rest = &rest[n + 2..];
+    }
+    out
+}
+
+fn wait_status(
+    base: &str,
+    mut pred: impl FnMut(&serde_json::Value) -> bool,
+    limit: Duration,
+) -> serde_json::Value {
+    let start = Instant::now();
+    loop {
+        let resp = http_call("GET", &format!("{base}/api/status"), None, None, &[]);
+        if resp.status == 200 {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&resp.body) {
+                if pred(&value) {
+                    return value;
+                }
+            }
+        }
+        if start.elapsed() > limit {
+            panic!("status never matched\nstatus {} {}", resp.status, resp.body);
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn dest<'a>(snap: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    snap["destinations"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == name))
+        .unwrap_or_else(|| panic!("missing destination {name} in {snap}"))
+}
+
+fn add_dest(base: &str, name: &str, url: &str, key: &str) -> HttpResp {
+    let body = serde_json::json!({ "name": name, "url": url, "key": key }).to_string();
+    http_call(
+        "POST",
+        &format!("{base}/api/destinations"),
+        None,
+        Some(&body),
+        &[],
+    )
+}
+
+fn assert_no_keys(text: &str, keys: &[&str]) {
+    for key in keys {
+        assert!(!text.contains(key), "stream key leaked:\n{text}");
+    }
+}
+
+#[test]
+fn dashboard_relays_three_destinations_added_over_http() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dash-live");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&dir).unwrap();
+    let keys = [
+        "dash-key-one-4c91e0aa77b31f58",
+        "dash-key-two-91aa04e7c3b218d0",
+        "dash-key-three-b7e04319aa62c5f4",
+    ];
+    let names = ["one", "two", "three"];
+    let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    let files = ["sink0.flv", "sink1.flv", "sink2.flv"];
+    for file in files {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    let urls: Vec<String> = ports
+        .iter()
+        .zip(keys)
+        .map(|(port, key)| format!("rtmp://127.0.0.1:{port}/live/{key}"))
+        .collect();
+    let mut sinks: Vec<Proc> = urls
+        .iter()
+        .zip(files)
+        .map(|(url, file)| spawn_listening_sink(&dir, file, url, "40"))
+        .collect();
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let base = dashboard_base(&mut bot);
+    for (index, key) in keys.iter().enumerate() {
+        let resp = add_dest(
+            &base,
+            names[index],
+            &format!("rtmp://127.0.0.1:{}/live", ports[index]),
+            key,
+        );
+        assert_eq!(resp.status, 201, "{}", resp.body);
+        assert_no_keys(&resp.body, &keys);
+        assert_no_keys(&resp.raw, &keys);
+    }
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "16");
+    let snap = wait_status(
+        &base,
+        |snap| {
+            snap["ingest"]["publishing"] == true
+                && names.iter().all(|name| {
+                    let row = snap["destinations"]
+                        .as_array()
+                        .and_then(|rows| rows.iter().find(|row| row["name"] == *name));
+                    row.is_some_and(|row| {
+                        row["state"] == "live" && row["bitrate"].as_u64().unwrap_or(0) > 0
+                    })
+                })
+        },
+        Duration::from_secs(20),
+    );
+    assert_no_keys(&snap.to_string(), &keys);
+    let publish_status = publisher.wait_timeout(Duration::from_secs(30));
+    let mut sink_status = Vec::new();
+    for sink in &mut sinks {
+        sink_status.push(sink.wait_timeout(Duration::from_secs(20)));
+    }
+    let context = format!(
+        "streambot:\n{}\npublish:\n{}\nstatus:\n{snap}",
+        bot.stderr(),
+        publisher.stderr()
+    );
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    for (index, status) in sink_status.iter().enumerate() {
+        assert!(
+            status.success(),
+            "sink {index} failed\n{}\n{context}",
+            sinks[index].stderr()
+        );
+        assert_playable(&dir.join(files[index]), &context);
+    }
+}
+
+#[test]
+fn dashboard_backoff_when_a_sink_dies_then_live_again() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dash-backoff");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&dir).unwrap();
+    let keys = [
+        "dash-back-one-aa11c0e74b18001",
+        "dash-back-two-bb22c0e74b18002",
+        "dash-back-three-cc33c0e74b18003",
+    ];
+    let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    for file in ["b0.flv", "b1.flv", "b2.flv", "b2b.flv"] {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    let urls: Vec<String> = ports
+        .iter()
+        .zip(keys)
+        .map(|(port, key)| format!("rtmp://127.0.0.1:{port}/live/{key}"))
+        .collect();
+    let mut sinks: Vec<Proc> = urls
+        .iter()
+        .zip(["b0.flv", "b1.flv", "b2.flv"])
+        .map(|(url, file)| spawn_listening_sink(&dir, file, url, "80"))
+        .collect();
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let mut bot = bot;
+    let base = dashboard_base(&mut bot);
+    for (index, key) in keys.iter().enumerate() {
+        let resp = add_dest(
+            &base,
+            &format!("d{index}"),
+            &format!("rtmp://127.0.0.1:{}/live", ports[index]),
+            key,
+        );
+        assert_eq!(resp.status, 201, "{}", resp.body);
+    }
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "50");
+    wait_status(
+        &base,
+        |snap| {
+            ["d0", "d1", "d2"].iter().all(|name| {
+                let row = dest(snap, name);
+                row["state"] == "live" && row["bitrate"].as_u64().unwrap_or(0) > 0
+            })
+        },
+        Duration::from_secs(20),
+    );
+    sinks[2].stop();
+    let down = wait_status(
+        &base,
+        |snap| {
+            let failed = dest(snap, "d2");
+            let error = failed["last_error"].as_str().unwrap_or("");
+            failed["state"] == "backoff"
+                && !error.is_empty()
+                && dest(snap, "d0")["state"] == "live"
+                && dest(snap, "d1")["state"] == "live"
+        },
+        Duration::from_secs(15),
+    );
+    assert_no_keys(&down.to_string(), &keys);
+    let mut restarted = spawn_listening_sink(&dir, "b2b.flv", &urls[2], "40");
+    let back = wait_status(
+        &base,
+        |snap| {
+            let row = dest(snap, "d2");
+            row["state"] == "live"
+                && row["bitrate"].as_u64().unwrap_or(0) > 0
+                && dest(snap, "d0")["state"] == "live"
+                && dest(snap, "d1")["state"] == "live"
+        },
+        Duration::from_secs(20),
+    );
+    assert_no_keys(&back.to_string(), &keys);
+    wait_len(&dir.join("b2b.flv"), 20_000, Duration::from_secs(15));
+    let _ = publisher.wait_timeout(Duration::from_secs(60));
+    let _ = restarted.wait_timeout(Duration::from_secs(15));
+    assert_playable(
+        &dir.join("b2b.flv"),
+        &format!("streambot:\n{}", bot.stderr()),
+    );
+}
+
+#[test]
+fn dashboard_toggle_disables_one_destination() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dash-toggle");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&dir).unwrap();
+    let key0 = "dash-toggle-one-19aa77c310b4e001";
+    let key1 = "dash-toggle-two-19aa77c310b4e002";
+    let port0 = free_port();
+    let port1 = free_port();
+    for file in ["t0.flv", "t1.flv", "t0b.flv"] {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    let url0 = format!("rtmp://127.0.0.1:{port0}/live/{key0}");
+    let url1 = format!("rtmp://127.0.0.1:{port1}/live/{key1}");
+    let mut sink0 = spawn_listening_sink(&dir, "t0.flv", &url0, "80");
+    let mut sink1 = spawn_listening_sink(&dir, "t1.flv", &url1, "80");
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let mut bot = bot;
+    let base = dashboard_base(&mut bot);
+    let added = add_dest(
+        &base,
+        "left",
+        &format!("rtmp://127.0.0.1:{port0}/live"),
+        key0,
+    );
+    assert_eq!(added.status, 201, "{}", added.body);
+    let id = serde_json::from_str::<serde_json::Value>(&added.body).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let other = add_dest(
+        &base,
+        "right",
+        &format!("rtmp://127.0.0.1:{port1}/live"),
+        key1,
+    );
+    assert_eq!(other.status, 201, "{}", other.body);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "40");
+    wait_status(
+        &base,
+        |snap| dest(snap, "left")["state"] == "live" && dest(snap, "right")["state"] == "live",
+        Duration::from_secs(20),
+    );
+    let off = serde_json::json!({ "enabled": false }).to_string();
+    let resp = http_call(
+        "POST",
+        &format!("{base}/api/destinations/{id}/enabled"),
+        None,
+        Some(&off),
+        &[],
+    );
+    assert_eq!(resp.status, 204, "{}", resp.body);
+    let disabled = wait_status(
+        &base,
+        |snap| {
+            let left = dest(snap, "left");
+            left["state"] == "disabled"
+                && left["enabled"] == false
+                && dest(snap, "right")["state"] == "live"
+        },
+        Duration::from_secs(10),
+    );
+    assert_no_keys(&disabled.to_string(), &[key0, key1]);
+    let out0 = dir.join("t0.flv");
+    let stalled = wait_quiet(&out0, &mut sink0, Duration::from_secs(8));
+    let mid1 = file_len(&dir.join("t1.flv"));
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        file_len(&dir.join("t1.flv")) > mid1 + 8_000,
+        "the other destination stalled"
+    );
+    assert!(
+        file_len(&out0) <= stalled + 1_000,
+        "disabled destination kept growing"
+    );
+    sink0.stop();
+    let mut sink0b = spawn_listening_sink(&dir, "t0b.flv", &url0, "40");
+    let on = serde_json::json!({ "enabled": true }).to_string();
+    let resp = http_call(
+        "POST",
+        &format!("{base}/api/destinations/{id}/enabled"),
+        None,
+        Some(&on),
+        &[],
+    );
+    assert_eq!(resp.status, 204, "{}", resp.body);
+    wait_status(
+        &base,
+        |snap| dest(snap, "left")["state"] == "live" && dest(snap, "left")["enabled"] == true,
+        Duration::from_secs(20),
+    );
+    wait_len(&dir.join("t0b.flv"), 20_000, Duration::from_secs(20));
+    let _ = publisher.wait_timeout(Duration::from_secs(50));
+    let _ = sink1.wait_timeout(Duration::from_secs(15));
+    let _ = sink0b.wait_timeout(Duration::from_secs(15));
+    let context = format!("streambot:\n{}", bot.stderr());
+    assert_playable(&dir.join("t0b.flv"), &context);
+    assert_playable(&dir.join("t1.flv"), &context);
+}
+
+#[test]
+fn dashboard_stop_drops_destinations_and_keeps_ingest() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dash-stop");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&dir).unwrap();
+    let key = "dash-stop-key-77c31aa04e19b001";
+    let port = free_port();
+    let _ = fs::remove_file(dir.join("stop.flv"));
+    let _ = fs::remove_file(dir.join("stop2.flv"));
+    let url = format!("rtmp://127.0.0.1:{port}/live/{key}");
+    let mut sink = spawn_listening_sink(&dir, "stop.flv", &url, "70");
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let base = dashboard_base(&mut bot);
+    let added = add_dest(&base, "only", &format!("rtmp://127.0.0.1:{port}/live"), key);
+    assert_eq!(added.status, 201, "{}", added.body);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "36");
+    wait_status(
+        &base,
+        |snap| {
+            snap["ingest"]["publishing"] == true
+                && dest(snap, "only")["state"] == "live"
+                && dest(snap, "only")["bitrate"].as_u64().unwrap_or(0) > 0
+        },
+        Duration::from_secs(20),
+    );
+    let stop = serde_json::json!({ "relaying": false }).to_string();
+    let resp = http_call("POST", &format!("{base}/api/relay"), None, Some(&stop), &[]);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert!(resp.body.contains("\"relaying\":false"), "{}", resp.body);
+    let stopped = wait_status(
+        &base,
+        |snap| {
+            snap["relaying"] == false
+                && snap["ingest"]["publishing"] == true
+                && dest(snap, "only")["enabled"] == true
+                && dest(snap, "only")["state"] != "live"
+        },
+        Duration::from_secs(10),
+    );
+    assert_eq!(dest(&stopped, "only")["state"], "disabled");
+    let stalled = wait_quiet(&dir.join("stop.flv"), &mut sink, Duration::from_secs(8));
+    thread::sleep(Duration::from_secs(1));
+    assert!(file_len(&dir.join("stop.flv")) <= stalled + 1_000);
+    sink.stop();
+    let mut sink2 = spawn_listening_sink(&dir, "stop2.flv", &url, "30");
+    let start = serde_json::json!({ "relaying": true }).to_string();
+    let resp = http_call(
+        "POST",
+        &format!("{base}/api/relay"),
+        None,
+        Some(&start),
+        &[],
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    wait_status(
+        &base,
+        |snap| {
+            snap["relaying"] == true
+                && dest(snap, "only")["state"] == "live"
+                && dest(snap, "only")["bitrate"].as_u64().unwrap_or(0) > 0
+        },
+        Duration::from_secs(20),
+    );
+    wait_len(&dir.join("stop2.flv"), 20_000, Duration::from_secs(15));
+    let _ = publisher.wait_timeout(Duration::from_secs(45));
+    let _ = sink2.wait_timeout(Duration::from_secs(15));
+    assert_playable(
+        &dir.join("stop2.flv"),
+        &format!("streambot:\n{}", bot.stderr()),
+    );
+}
+
+#[test]
+fn dashboard_never_exposes_stream_keys() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dash-redact");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&dir).unwrap();
+    let live_key = "dash-trace-live-6b1d0e44c9aa8811";
+    let dead_key = "dash-trace-dead-a83f57c012bb2299";
+    let replaced = "dash-trace-next-91c4e0aa7781bb00";
+    let sink_port = free_port();
+    let dead_port = free_port();
+    let _ = fs::remove_file(dir.join("redact.flv"));
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/{live_key}");
+    let mut sink = spawn_listening_sink(&dir, "redact.flv", &sink_url, "30");
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[("RUST_LOG", "trace")]);
+    let base = dashboard_base(&mut bot);
+    let keys = [live_key, dead_key, replaced];
+    for (name, port, key) in [
+        ("saved-live", sink_port, live_key),
+        ("saved-dead", dead_port, dead_key),
+    ] {
+        let resp = add_dest(&base, name, &format!("rtmp://127.0.0.1:{port}/live"), key);
+        assert_eq!(resp.status, 201, "{}", resp.body);
+        assert_no_keys(&resp.raw, &keys);
+        assert_no_keys(&resp.body, &keys);
+    }
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "8");
+    let start = Instant::now();
+    loop {
+        if bot.stderr().contains("backoff") {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            panic!("no connection error was logged\n{}", bot.stderr());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let id = {
+        let list = http_call("GET", &format!("{base}/api/destinations"), None, None, &[]);
+        assert_eq!(list.status, 200, "{}", list.body);
+        assert_no_keys(&list.raw, &keys);
+        serde_json::from_str::<serde_json::Value>(&list.body).unwrap()["destinations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "saved-dead")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap()
+    };
+    let key_body = serde_json::json!({ "key": replaced }).to_string();
+    let replaced_resp = http_call(
+        "POST",
+        &format!("{base}/api/destinations/{id}/key"),
+        None,
+        Some(&key_body),
+        &[],
+    );
+    assert_eq!(replaced_resp.status, 204, "{}", replaced_resp.body);
+    assert_no_keys(&replaced_resp.raw, &keys);
+    let page = http_call("GET", &format!("{base}/"), None, None, &[]);
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("streambot"), "{}", page.body);
+    let status = http_call("GET", &format!("{base}/api/status"), None, None, &[]);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let list = http_call("GET", &format!("{base}/api/destinations"), None, None, &[]);
+    assert_eq!(list.status, 200, "{}", list.body);
+    let events = read_sse(
+        &format!("{base}/api/events"),
+        None,
+        Duration::from_millis(1500),
+    );
+    assert!(
+        events.contains("data:"),
+        "live update stream was empty\n{events}"
+    );
+    let combined = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        page.raw, status.raw, list.raw, events, page.body
+    );
+    assert_no_keys(&combined, &keys);
+    let _ = publisher.wait_timeout(Duration::from_secs(20));
+    let _ = sink.wait_timeout(Duration::from_secs(15));
+    let (stdout, stderr) = bot.finish();
+    assert_no_keys(&format!("{stdout}{stderr}"), &keys);
+    assert!(!data_dir_contains_key(&data, live_key));
+    assert!(!data_dir_contains_key(&data, dead_key));
+    assert!(!data_dir_contains_key(&data, replaced));
+}
+
+#[test]
+fn dashboard_token_required_off_loopback() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dash-token");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&data).unwrap();
+    let bin = env!("CARGO_BIN_EXE_streambot");
+    let refused = [
+        "--data-dir".to_string(),
+        data.display().to_string(),
+        "--listen".to_string(),
+        "127.0.0.1:0".to_string(),
+        "--http".to_string(),
+        "0.0.0.0:8080".to_string(),
+        "--dest".to_string(),
+        "rtmp://127.0.0.1:9/live/ignored".to_string(),
+    ];
+    let refs: Vec<&str> = refused.iter().map(String::as_str).collect();
+    let mut bot = Proc::spawn(bin, &refs, &dir);
+    let status = bot.wait_timeout(Duration::from_secs(5));
+    assert!(
+        !status.success(),
+        "non-loopback bind without a token started"
+    );
+    let start = Instant::now();
+    let err = loop {
+        let err = bot.stderr();
+        if err.contains("non-loopback") || start.elapsed() > Duration::from_secs(2) {
+            break err;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        err.contains("non-loopback") && err.contains("dashboard-token"),
+        "{err}"
+    );
+
+    let token = "dash-token-5f03aa91c0e74b18";
+    let listen = format!("127.0.0.1:{}", free_port());
+    let args = [
+        "--data-dir".to_string(),
+        data.display().to_string(),
+        "--listen".to_string(),
+        listen,
+        "--http".to_string(),
+        "0.0.0.0:0".to_string(),
+        "--dashboard-token".to_string(),
+        token.to_string(),
+        "--dest".to_string(),
+        "rtmp://127.0.0.1:9/live/not-the-dashboard-token".to_string(),
+    ];
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut bot = Proc::spawn(bin, &refs, &dir);
+    let listening = bot.read_line();
+    assert!(
+        listening.starts_with("listening "),
+        "{listening} {}",
+        bot.stderr()
+    );
+    let base = dashboard_base(&mut bot);
+    let denied = http_call("GET", &format!("{base}/api/status"), None, None, &[]);
+    assert_eq!(denied.status, 401, "{}", denied.body);
+    assert!(!denied.raw.contains(token), "{}", denied.raw);
+    let events = http_call("GET", &format!("{base}/api/events"), None, None, &[]);
+    assert_eq!(events.status, 401, "{}", events.body);
+    let page = http_call("GET", &format!("{base}/"), None, None, &[]);
+    assert_eq!(page.status, 200, "{}", page.body);
+    let wrong = http_call(
+        "GET",
+        &format!("{base}/api/status"),
+        Some("nope"),
+        None,
+        &[],
+    );
+    assert_eq!(wrong.status, 401, "{}", wrong.body);
+    let ok = http_call("GET", &format!("{base}/api/status"), Some(token), None, &[]);
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert!(!ok.raw.contains(token), "{}", ok.raw);
+    let (stdout, stderr) = bot.finish();
+    assert!(
+        !format!("{stdout}{stderr}").contains(token),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
+fn dashboard_rejects_cross_origin_writes() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dash-origin");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&dir).unwrap();
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let base = dashboard_base(&mut bot);
+    let key = "cross-origin-key-aa11bb22cc33dd44";
+    let body = serde_json::json!({
+        "name": "one",
+        "url": "rtmp://127.0.0.1:9/live",
+        "key": key
+    })
+    .to_string();
+    let evil = http_call(
+        "POST",
+        &format!("{base}/api/destinations"),
+        None,
+        Some(&body),
+        &[("Origin", "https://evil.example")],
+    );
+    assert_eq!(evil.status, 403, "{}", evil.body);
+    assert_no_keys(&evil.raw, &[key]);
+    let ok = http_call(
+        "POST",
+        &format!("{base}/api/destinations"),
+        None,
+        Some(&body),
+        &[],
+    );
+    assert_eq!(ok.status, 201, "{}", ok.body);
+    let id = serde_json::from_str::<serde_json::Value>(&ok.body).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let blocked = http_call(
+        "DELETE",
+        &format!("{base}/api/destinations/{id}"),
+        None,
+        None,
+        &[("Sec-Fetch-Site", "cross-site")],
+    );
+    assert_eq!(blocked.status, 403, "{}", blocked.body);
+    let host = base.trim_start_matches("http://");
+    let origin = format!("http://{host}");
+    let second = serde_json::json!({
+        "name": "two",
+        "url": "rtmps://live.example/app",
+        "key": key
+    })
+    .to_string();
+    let same = http_call(
+        "POST",
+        &format!("{base}/api/destinations"),
+        None,
+        Some(&second),
+        &[("Origin", origin.as_str())],
+    );
+    assert_eq!(same.status, 201, "{}", same.body);
+    assert!(
+        same.body.contains("rtmps://live.example:443/app"),
+        "{}",
+        same.body
+    );
+    assert_no_keys(&same.raw, &[key]);
+    let read = http_call(
+        "GET",
+        &format!("{base}/api/status"),
+        None,
+        None,
+        &[("Origin", "https://evil.example")],
+    );
+    assert_eq!(read.status, 200, "{}", read.body);
+    let list = http_call("GET", &format!("{base}/api/destinations"), None, None, &[]);
+    assert_eq!(list.status, 200, "{}", list.body);
+    let rows = serde_json::from_str::<serde_json::Value>(&list.body).unwrap();
+    assert_eq!(rows["destinations"].as_array().unwrap().len(), 2);
+    assert_no_keys(&list.raw, &[key]);
 }

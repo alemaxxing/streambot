@@ -51,11 +51,18 @@ impl fmt::Debug for Destination {
 
 impl Destination {
     pub fn app(&self) -> &str {
-        self.url
-            .split_once("rtmp://")
-            .and_then(|(_, rest)| rest.split_once('/'))
-            .map(|(_, app)| app)
-            .unwrap_or("")
+        let Some((_, rest)) = split_scheme(&self.url) else {
+            return "";
+        };
+        rest.split_once('/').map(|(_, app)| app).unwrap_or("")
+    }
+
+    pub(crate) fn host(&self) -> Result<String, String> {
+        host_port(&self.url).map(|(host, _)| host)
+    }
+
+    pub(crate) fn tls(&self) -> bool {
+        self.url.starts_with("rtmps://")
     }
 
     pub async fn resolve(&self) -> Result<SocketAddr, String> {
@@ -165,7 +172,7 @@ pub fn parse_destination(raw: &str) -> Result<Destination, String> {
     if key.is_empty() {
         return Err("destination needs a stream key".into());
     }
-    let (host, port) = host_port_authority(authority)?;
+    let (host, port) = host_port_authority(authority, 1935)?;
     Ok(Destination {
         id: 1,
         name: "primary".into(),
@@ -175,52 +182,69 @@ pub fn parse_destination(raw: &str) -> Result<Destination, String> {
     })
 }
 
-fn host_port(url: &str) -> Result<(String, u16), String> {
-    let rest = url
-        .strip_prefix("rtmp://")
-        .ok_or_else(|| format!("bad destination url {}", redact_stream_url(url)))?;
-    let authority = rest.split('/').next().unwrap_or("");
-    host_port_authority(authority)
+fn split_scheme(url: &str) -> Option<(&'static str, &str)> {
+    if let Some(rest) = url.strip_prefix("rtmps://") {
+        Some(("rtmps", rest))
+    } else if let Some(rest) = url.strip_prefix("rtmp://") {
+        Some(("rtmp", rest))
+    } else {
+        None
+    }
 }
 
-/// `rtmp://host[:port]/app` with the port filled in and no stream key.
+fn default_port(scheme: &str) -> u16 {
+    if scheme == "rtmps" {
+        443
+    } else {
+        1935
+    }
+}
+
+fn host_port(url: &str) -> Result<(String, u16), String> {
+    let (scheme, rest) = split_scheme(url)
+        .ok_or_else(|| format!("bad destination url {}", redact_stream_url(url)))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    host_port_authority(authority, default_port(scheme))
+}
+
+/// `rtmp://` or `rtmps://` `host[:port]/app`, with the port filled in and no stream key.
 pub(crate) fn normalize_publish_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
-    let rest = raw
-        .strip_prefix("rtmp://")
-        .ok_or("destination url must be rtmp://host[:port]/app")?;
+    let (scheme, rest) =
+        split_scheme(raw).ok_or("destination url must be rtmp:// or rtmps://host[:port]/app")?;
     let (authority, path) = rest
         .split_once('/')
-        .ok_or("destination url must be rtmp://host[:port]/app")?;
+        .ok_or("destination url must be rtmp:// or rtmps://host[:port]/app")?;
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     if parts.len() != 1 {
         return Err(
-            "destination url must be rtmp://host[:port]/app; pass the stream key separately".into(),
+            "destination url must be rtmp:// or rtmps://host[:port]/app; pass the stream key separately"
+                .into(),
         );
     }
-    let (host, port) = host_port_authority(authority)?;
-    Ok(format!("rtmp://{host}:{port}/{}", parts[0]))
+    let (host, port) = host_port_authority(authority, default_port(scheme))?;
+    Ok(format!("{scheme}://{host}:{port}/{}", parts[0]))
 }
 
 /// Hide everything after the app segment of an RTMP url. A url that already
 /// stops at the app is unchanged. Query strings are dropped.
 pub(crate) fn redact_stream_url(raw: &str) -> String {
     let base = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
-    let Some(rest) = base.strip_prefix("rtmp://") else {
+    let Some((scheme, rest)) = split_scheme(base) else {
         return base.to_string();
     };
     let Some((authority, path)) = rest.split_once('/') else {
-        return format!("rtmp://{rest}");
+        return format!("{scheme}://{rest}");
     };
     let mut parts = path.split('/').filter(|part| !part.is_empty());
     let Some(app) = parts.next() else {
-        return format!("rtmp://{authority}");
+        return format!("{scheme}://{authority}");
     };
     if parts.next().is_none() {
-        format!("rtmp://{authority}/{app}")
+        format!("{scheme}://{authority}/{app}")
     } else {
-        format!("rtmp://{authority}/{app}/[redacted]")
+        format!("{scheme}://{authority}/{app}/[redacted]")
     }
 }
 
@@ -233,7 +257,7 @@ pub(crate) fn scrub(text: &str, secret: &Secret) -> String {
     }
 }
 
-fn host_port_authority(authority: &str) -> Result<(String, u16), String> {
+fn host_port_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
     if authority.is_empty() {
         return Err("destination is missing a host".into());
     }
@@ -254,7 +278,7 @@ fn host_port_authority(authority: &str) -> Result<(String, u16), String> {
             return Ok((host.to_string(), port));
         }
     }
-    Ok((authority.to_string(), 1935))
+    Ok((authority.to_string(), default_port))
 }
 
 #[cfg(test)]
@@ -292,6 +316,25 @@ mod tests {
             !redact_stream_url("rtmp://127.0.0.1/live/topsecret?token=topsecret")
                 .contains("topsecret")
         );
+        assert_eq!(
+            redact_stream_url("rtmps://live.example/app/topsecret"),
+            "rtmps://live.example/app/[redacted]"
+        );
+        assert_eq!(
+            normalize_publish_url("rtmps://live.example/app").unwrap(),
+            "rtmps://live.example:443/app"
+        );
+        assert!(normalize_publish_url("rtmps://live.example/app/topsecret").is_err());
+        let tls = Destination {
+            id: 1,
+            name: "edge".into(),
+            url: normalize_publish_url("rtmps://live.example/app").unwrap(),
+            key: Secret::new("topsecret"),
+            enabled: true,
+        };
+        assert!(tls.tls());
+        assert_eq!(tls.host().unwrap(), "live.example");
+        assert_eq!(tls.app(), "app");
     }
 
     #[test]

@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>streambot</title>
+<style>
+  body { font: 15px/1.4 sans-serif; margin: 24px; color: #1c1c1c; background: #f4f4f1; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { border: 1px solid #ccc; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #eee; }
+  form.row, .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  form.row { margin: 12px 0; }
+  input, button { font: inherit; padding: 4px 8px; }
+  .state.live { color: #067a2e; font-weight: 700; }
+  .state.backoff { color: #9d1c1c; font-weight: 700; }
+  .state.connecting { color: #8a5a00; font-weight: 700; }
+  .state.disabled, .state.stopped { color: #555; }
+  .error { max-width: 280px; }
+  #note { color: #9d1c1c; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<h1>streambot</h1>
+<p id="ingest">Ingest: idle</p>
+<p>Relay: <strong id="relay-state">running</strong>
+  <button type="button" id="relay-btn" data-relaying="1">Stop</button>
+</p>
+<p id="note"></p>
+<form id="add" class="row" autocomplete="off">
+  <input id="name" required placeholder="name" autocomplete="off">
+  <input id="url" required size="46" placeholder="rtmp://host:1935/app or rtmps://host/app" autocomplete="off">
+  <input id="key" required type="password" placeholder="stream key" autocomplete="off">
+  <button type="submit">Add</button>
+</form>
+<p id="token-row" hidden>
+  <input id="token" type="password" placeholder="dashboard token" autocomplete="off">
+  <button type="button" id="save-token">Save token</button>
+</p>
+<table>
+  <thead>
+    <tr>
+      <th>Name</th><th>URL</th><th>Key</th><th>State</th><th>Bitrate</th><th>Last error</th><th>Enabled</th><th></th>
+    </tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+<script>
+let token = sessionStorage.getItem("streambot-token") || "";
+let rowSig = "";
+
+function formatBits(bits) {
+  if (!bits) return "0 kbps";
+  const kbps = bits / 1000;
+  if (kbps >= 1000) return (kbps / 1000).toFixed(2) + " Mbps";
+  return Math.round(kbps) + " kbps";
+}
+
+function stateText(dest, relaying) {
+  if (!dest.enabled) return "disabled";
+  if (!relaying) return "stopped";
+  return dest.state;
+}
+
+async function api(path, opts) {
+  opts = opts || {};
+  const headers = { accept: "application/json" };
+  if (opts.body) headers["content-type"] = "application/json";
+  if (token) headers.authorization = "Bearer " + token;
+  const res = await fetch(path, { method: opts.method || "GET", headers: headers, body: opts.body });
+  if (res.status === 401) {
+    document.getElementById("token-row").hidden = false;
+    throw new Error("unauthorized");
+  }
+  if (res.status === 204) return null;
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch (err) { data = null; }
+  }
+  if (!res.ok) throw new Error((data && data.error) || ("request failed (" + res.status + ")"));
+  return data;
+}
+
+function cell(text, className) {
+  const td = document.createElement("td");
+  if (className) td.className = className;
+  td.textContent = text == null ? "" : String(text);
+  return td;
+}
+
+function buildRows(status) {
+  const body = document.getElementById("rows");
+  body.replaceChildren();
+  if (!status.destinations.length) {
+    const tr = document.createElement("tr");
+    const td = cell("No destinations.", "");
+    td.colSpan = 8;
+    tr.append(td);
+    body.append(tr);
+    return;
+  }
+  status.destinations.forEach(function (dest) {
+    const tr = document.createElement("tr");
+    tr.id = "dest-" + dest.id;
+    const actions = document.createElement("td");
+    actions.className = "actions";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "toggle";
+    toggle.addEventListener("click", function () {
+      api("/api/destinations/" + dest.id + "/enabled", {
+        method: "POST",
+        body: JSON.stringify({ enabled: toggle.dataset.enabled !== "1" })
+      }).catch(showError);
+    });
+    const keyInput = document.createElement("input");
+    keyInput.type = "password";
+    keyInput.autocomplete = "off";
+    keyInput.placeholder = "new key";
+    keyInput.className = "new-key";
+    const replace = document.createElement("button");
+    replace.type = "button";
+    replace.textContent = "Replace key";
+    replace.addEventListener("click", function () {
+      const key = keyInput.value;
+      keyInput.value = "";
+      if (!key) return;
+      api("/api/destinations/" + dest.id + "/key", {
+        method: "POST",
+        body: JSON.stringify({ key: key })
+      }).catch(showError);
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", function () {
+      api("/api/destinations/" + dest.id, { method: "DELETE" }).catch(showError);
+    });
+    actions.append(toggle, keyInput, replace, remove);
+    tr.append(
+      cell(dest.name, "name"),
+      cell(dest.url, "url"),
+      cell(dest.key_set ? "set" : "missing", "key"),
+      cell("", "state"),
+      cell("", "bitrate"),
+      cell("", "error"),
+      cell("", "enabled"),
+      actions
+    );
+    body.append(tr);
+  });
+}
+
+function paint(status) {
+  const ingest = document.getElementById("ingest");
+  ingest.textContent = status.ingest.publishing
+    ? "Ingest: publishing · " + formatBits(status.ingest.bitrate)
+    : "Ingest: idle";
+  document.getElementById("relay-state").textContent = status.relaying ? "running" : "stopped";
+  const relayBtn = document.getElementById("relay-btn");
+  relayBtn.dataset.relaying = status.relaying ? "1" : "0";
+  relayBtn.textContent = status.relaying ? "Stop" : "Start";
+  const sig = status.destinations.map(function (dest) {
+    return dest.id + "\n" + dest.name + "\n" + dest.url + "\n" + dest.key_set;
+  }).join("\n---\n");
+  if (sig !== rowSig) {
+    rowSig = sig;
+    buildRows(status);
+  }
+  status.destinations.forEach(function (dest) {
+    const row = document.getElementById("dest-" + dest.id);
+    if (!row) return;
+    const label = stateText(dest, status.relaying);
+    const stateCell = row.querySelector(".state");
+    stateCell.textContent = label;
+    stateCell.className = "state " + label;
+    const liveBits = label === "live" ? dest.bitrate : 0;
+    row.querySelector(".bitrate").textContent = formatBits(liveBits);
+    row.querySelector(".error").textContent = dest.last_error || "";
+    row.querySelector(".enabled").textContent = dest.enabled ? "yes" : "no";
+    row.querySelector(".key").textContent = dest.key_set ? "set" : "missing";
+    const toggle = row.querySelector(".toggle");
+    toggle.dataset.enabled = dest.enabled ? "1" : "0";
+    toggle.textContent = dest.enabled ? "Disable" : "Enable";
+  });
+  document.getElementById("note").textContent = "";
+}
+
+function showError(err) {
+  document.getElementById("note").textContent = (err && err.message) ? err.message : "request failed";
+}
+
+function renderEvent(raw) {
+  const data = raw.split("\n").filter(function (line) {
+    return line.indexOf("data:") === 0;
+  }).map(function (line) {
+    return line.slice(5).trim();
+  }).join("\n");
+  if (!data) return;
+  paint(JSON.parse(data));
+}
+
+async function follow() {
+  const headers = { accept: "text/event-stream" };
+  if (token) headers.authorization = "Bearer " + token;
+  const res = await fetch("/api/events", { headers: headers });
+  if (res.status === 401) {
+    document.getElementById("token-row").hidden = false;
+    throw new Error("unauthorized");
+  }
+  if (!res.ok || !res.body) throw new Error("status stream failed");
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    buf += dec.decode(chunk.value, { stream: true });
+    let split = buf.indexOf("\n\n");
+    while (split >= 0) {
+      const raw = buf.slice(0, split);
+      buf = buf.slice(split + 2);
+      renderEvent(raw);
+      split = buf.indexOf("\n\n");
+    }
+  }
+}
+
+async function loop() {
+  try {
+    await follow();
+  } catch (err) {
+    showError(err);
+  }
+  setTimeout(loop, 1000);
+}
+
+document.getElementById("add").addEventListener("submit", function (ev) {
+  ev.preventDefault();
+  const name = document.getElementById("name").value;
+  const url = document.getElementById("url").value;
+  const keyEl = document.getElementById("key");
+  const key = keyEl.value;
+  keyEl.value = "";
+  api("/api/destinations", {
+    method: "POST",
+    body: JSON.stringify({ name: name, url: url, key: key })
+  }).then(function () {
+    document.getElementById("name").value = "";
+    document.getElementById("url").value = "";
+  }).catch(showError);
+});
+
+document.getElementById("relay-btn").addEventListener("click", function () {
+  const running = document.getElementById("relay-btn").dataset.relaying === "1";
+  api("/api/relay", {
+    method: "POST",
+    body: JSON.stringify({ relaying: !running })
+  }).catch(showError);
+});
+
+document.getElementById("save-token").addEventListener("click", function () {
+  token = document.getElementById("token").value.trim();
+  document.getElementById("token").value = "";
+  if (token) sessionStorage.setItem("streambot-token", token);
+  else sessionStorage.removeItem("streambot-token");
+});
+
+loop();
+</script>
+</body>
+</html>

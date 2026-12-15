@@ -1,0 +1,338 @@
+use crate::model::{redact_stream_url, ConnectionState, Destination};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+const WINDOW: Duration = Duration::from_secs(2);
+
+/// Bytes actually written, averaged over [`WINDOW`].
+#[derive(Default)]
+pub(crate) struct SlidingBytes {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl SlidingBytes {
+    pub(crate) fn add(&mut self, n: u64) {
+        self.record(Instant::now(), n);
+    }
+
+    fn record(&mut self, at: Instant, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.samples.push_back((at, n));
+        self.prune(at);
+    }
+
+    pub(crate) fn bits_per_sec(&mut self) -> u64 {
+        self.bits_per_sec_at(Instant::now())
+    }
+
+    fn bits_per_sec_at(&mut self, now: Instant) -> u64 {
+        self.prune(now);
+        let bytes = self
+            .samples
+            .iter()
+            .fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
+        bytes.saturating_mul(8) / WINDOW.as_secs().max(1)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= WINDOW)
+        {
+            self.samples.pop_front();
+        }
+    }
+}
+
+/// Process-wide start/stop. Stop drops every destination connection.
+/// Ingest keeps accepting.
+pub(crate) struct RelaySwitch {
+    tx: watch::Sender<bool>,
+}
+
+impl RelaySwitch {
+    pub(crate) fn new() -> Self {
+        let (tx, _) = watch::channel(true);
+        Self { tx }
+    }
+
+    pub(crate) fn set(&self, on: bool) {
+        let _ = self.tx.send(on);
+    }
+
+    pub(crate) fn get(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Connecting,
+    Live,
+    Backoff,
+}
+
+struct Entry {
+    gen: u64,
+    phase: Phase,
+    last_error: Option<String>,
+    meter: Arc<Mutex<SlidingBytes>>,
+}
+
+pub(crate) struct Board {
+    relay: Arc<RelaySwitch>,
+    ingest_on: AtomicBool,
+    ingest_meter: Mutex<SlidingBytes>,
+    dests: Mutex<HashMap<u64, Entry>>,
+    next_gen: AtomicU64,
+}
+
+pub(crate) struct StatusSink {
+    board: Arc<Board>,
+    id: u64,
+    gen: u64,
+    pub(crate) meter: Arc<Mutex<SlidingBytes>>,
+}
+
+impl Board {
+    pub(crate) fn new(relay: Arc<RelaySwitch>) -> Self {
+        Self {
+            relay,
+            ingest_on: AtomicBool::new(false),
+            ingest_meter: Mutex::new(SlidingBytes::default()),
+            dests: Mutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn set_publishing(&self, on: bool) {
+        let was = self.ingest_on.swap(on, Ordering::AcqRel);
+        if was && !on {
+            self.ingest_meter().clear();
+        }
+    }
+
+    pub(crate) fn ingest_add(&self, n: u64) {
+        if n == 0 || !self.ingest_on.load(Ordering::Acquire) {
+            return;
+        }
+        self.ingest_meter().add(n);
+    }
+
+    pub(crate) fn open(self: &Arc<Self>, id: u64) -> StatusSink {
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let meter = Arc::new(Mutex::new(SlidingBytes::default()));
+        self.dests().insert(
+            id,
+            Entry {
+                gen,
+                phase: Phase::Connecting,
+                last_error: None,
+                meter: Arc::clone(&meter),
+            },
+        );
+        StatusSink {
+            board: Arc::clone(self),
+            id,
+            gen,
+            meter,
+        }
+    }
+
+    fn update(
+        &self,
+        id: u64,
+        gen: u64,
+        phase: Phase,
+        last_error: Option<String>,
+        clear_meter: bool,
+    ) {
+        let mut dests = self.dests();
+        let Some(entry) = dests.get_mut(&id) else {
+            return;
+        };
+        if entry.gen != gen {
+            return;
+        }
+        entry.phase = phase;
+        entry.last_error = last_error;
+        if clear_meter {
+            entry
+                .meter
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clear();
+        }
+    }
+
+    fn clear(&self, id: u64, gen: u64) {
+        let mut dests = self.dests();
+        if dests.get(&id).is_some_and(|entry| entry.gen == gen) {
+            dests.remove(&id);
+        }
+    }
+
+    pub(crate) fn snapshot(&self, destinations: &[Destination]) -> Snapshot {
+        let relaying = self.relay.get();
+        let publishing = self.ingest_on.load(Ordering::Acquire);
+        let ingest_bitrate = if publishing {
+            self.ingest_meter().bits_per_sec()
+        } else {
+            0
+        };
+        let dests = self.dests();
+        let destinations = destinations
+            .iter()
+            .map(|dest| dest_snap(dest, relaying, dests.get(&dest.id)))
+            .collect();
+        Snapshot {
+            relaying,
+            ingest: IngestSnap {
+                publishing,
+                bitrate: ingest_bitrate,
+            },
+            destinations,
+        }
+    }
+
+    fn dests(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Entry>> {
+        self.dests.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn ingest_meter(&self) -> std::sync::MutexGuard<'_, SlidingBytes> {
+        self.ingest_meter
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+impl StatusSink {
+    pub(crate) fn set(&self, state: &ConnectionState) {
+        let (phase, last_error, clear_meter) = match state {
+            ConnectionState::Disabled => return,
+            ConnectionState::Connecting => (Phase::Connecting, None, true),
+            ConnectionState::Live { .. } => (Phase::Live, None, false),
+            ConnectionState::Backoff { last_error, .. } => {
+                (Phase::Backoff, Some(last_error.clone()), true)
+            }
+        };
+        self.board
+            .update(self.id, self.gen, phase, last_error, clear_meter);
+    }
+}
+
+impl Drop for StatusSink {
+    fn drop(&mut self) {
+        self.board.clear(self.id, self.gen);
+    }
+}
+
+fn dest_snap(dest: &Destination, relaying: bool, entry: Option<&Entry>) -> DestSnap {
+    let (state, bitrate, last_error) = if !dest.enabled || !relaying {
+        ("disabled", 0, None)
+    } else {
+        match entry {
+            None => ("connecting", 0, None),
+            Some(entry) => match entry.phase {
+                Phase::Connecting => ("connecting", 0, None),
+                Phase::Live => {
+                    let bitrate = entry
+                        .meter
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .bits_per_sec();
+                    ("live", bitrate, None)
+                }
+                Phase::Backoff => ("backoff", 0, entry.last_error.clone()),
+            },
+        }
+    };
+    DestSnap {
+        id: dest.id,
+        name: dest.name.clone(),
+        url: redact_stream_url(&dest.url),
+        enabled: dest.enabled,
+        key_set: !dest.key.expose().is_empty(),
+        state,
+        bitrate,
+        last_error,
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Snapshot {
+    pub relaying: bool,
+    pub ingest: IngestSnap,
+    pub destinations: Vec<DestSnap>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct IngestSnap {
+    pub publishing: bool,
+    pub bitrate: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct DestSnap {
+    pub id: u64,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub key_set: bool,
+    pub state: &'static str,
+    pub bitrate: u64,
+    pub last_error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Secret;
+
+    #[test]
+    fn sliding_window_averages_bytes_over_two_seconds() {
+        let mut meter = SlidingBytes::default();
+        let t0 = Instant::now();
+        meter.record(t0, 1000);
+        meter.record(t0 + Duration::from_millis(500), 500);
+        assert_eq!(
+            meter.bits_per_sec_at(t0 + Duration::from_secs(1)),
+            1500 * 8 / 2
+        );
+        assert_eq!(meter.bits_per_sec_at(t0 + Duration::from_secs(3)), 0);
+    }
+
+    #[test]
+    fn snapshot_never_contains_the_stream_key() {
+        let relay = Arc::new(RelaySwitch::new());
+        let board = Board::new(Arc::clone(&relay));
+        let key = "snapshot-secret-key-77aa19";
+        let dest = Destination {
+            id: 7,
+            name: "one".into(),
+            url: format!("rtmp://127.0.0.1:9/live/{key}"),
+            key: Secret::new(key),
+            enabled: true,
+        };
+        let json = serde_json::to_string(&board.snapshot(&[dest])).unwrap();
+        assert!(!json.contains(key), "{json}");
+        assert!(json.contains("[redacted]"));
+        assert!(json.contains("\"key_set\":true"));
+        assert!(json.contains("\"relaying\":true"));
+    }
+}
