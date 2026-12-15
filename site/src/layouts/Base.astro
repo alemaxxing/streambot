@@ -1,0 +1,50 @@
+---
+import { Font } from "astro:assets";
+import "../styles/global.css";
+import favicon from "../../../src/assets/logos/option-3-favicon.svg?url";
+import { description as defaultDescription, title as defaultTitle } from "../data/facts";
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const { title = defaultTitle, description = defaultDescription } = Astro.props;
+const canonical = new URL("/", Astro.site);
+const image = new URL("/og.png", Astro.site);
+const imageAlt = "Stream Bot, free self-hosted multistreaming software";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#090909" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href={favicon} type="image/svg+xml" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Stream Bot" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={image} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content={imageAlt} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={image} />
+    <meta name="twitter:image:alt" content={imageAlt} />
+    <meta name="twitter:creator" content="@iamavalex" />
+    <Font cssVariable="--font-geist" preload={[{ weight: 400 }, { weight: 500 }]} />
+    <Font cssVariable="--font-geist-mono" />
+    <slot name="head" />
+  </head>
+  <body>
+    <slot />
+  </body>
+</html>
