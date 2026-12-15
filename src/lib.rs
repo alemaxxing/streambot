@@ -1,6 +1,7 @@
 mod http;
 mod ingest;
 mod model;
+mod presets;
 mod relay;
 mod rtmp;
 mod session;

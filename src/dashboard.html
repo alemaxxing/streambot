@@ -12,7 +12,8 @@
   th { background: #eee; }
   form.row, .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   form.row { margin: 12px 0; }
-  input, button { font: inherit; padding: 4px 8px; }
+  input, button, select { font: inherit; padding: 4px 8px; }
+  #server { font-family: ui-monospace, monospace; font-size: 13px; }
   .state.live { color: #067a2e; font-weight: 700; }
   .state.backoff { color: #9d1c1c; font-weight: 700; }
   .state.connecting { color: #8a5a00; font-weight: 700; }
@@ -29,8 +30,12 @@
 </p>
 <p id="note"></p>
 <form id="add" class="row" autocomplete="off">
+  <select id="preset" aria-label="Platform">
+    <option value="custom">Custom</option>
+  </select>
   <input id="name" required placeholder="name" autocomplete="off">
   <input id="url" required size="46" placeholder="rtmp://host:1935/app or rtmps://host/app" autocomplete="off">
+  <span id="server" hidden></span>
   <input id="key" required type="password" placeholder="stream key" autocomplete="off">
   <button type="submit">Add</button>
 </form>
@@ -49,6 +54,8 @@
 <script>
 let token = sessionStorage.getItem("streambot-token") || "";
 let rowSig = "";
+let presets = [];
+let filledName = "";
 
 function formatBits(bits) {
   if (!bits) return "0 kbps";
@@ -237,19 +244,85 @@ async function loop() {
   setTimeout(loop, 1000);
 }
 
+function selectedPreset() {
+  const id = document.getElementById("preset").value;
+  for (let i = 0; i < presets.length; i++) {
+    if (presets[i].id === id) return presets[i];
+  }
+  return { id: "custom", name: "Custom", url: null, server_label: "Server URL", key_label: "Stream key" };
+}
+
+function applyPreset() {
+  const preset = selectedPreset();
+  const url = document.getElementById("url");
+  const server = document.getElementById("server");
+  const name = document.getElementById("name");
+  document.getElementById("key").placeholder = preset.key_label || "stream key";
+  if (preset.url) {
+    url.hidden = true;
+    url.required = false;
+    url.value = "";
+    server.hidden = false;
+    server.textContent = preset.url;
+  } else {
+    url.hidden = false;
+    url.required = true;
+    url.placeholder = preset.server_label || "rtmp://host:1935/app or rtmps://host/app";
+    server.hidden = true;
+    server.textContent = "";
+  }
+  if (preset.id === "custom") {
+    if (name.value === filledName) name.value = "";
+    filledName = "";
+  } else if (name.value === "" || name.value === filledName) {
+    name.value = preset.name;
+    filledName = preset.name;
+  }
+}
+
+async function loadPresets() {
+  const select = document.getElementById("preset");
+  const previous = select.value || "custom";
+  try {
+    const data = await api("/api/presets");
+    presets = (data && data.presets) || [];
+  } catch (err) {
+    showError(err);
+    return;
+  }
+  select.replaceChildren();
+  presets.forEach(function (preset) {
+    const opt = document.createElement("option");
+    opt.value = preset.id;
+    opt.textContent = preset.name;
+    select.append(opt);
+  });
+  if (presets.some(function (preset) { return preset.id === previous; })) {
+    select.value = previous;
+  } else {
+    select.value = "custom";
+  }
+  applyPreset();
+}
+
+document.getElementById("preset").addEventListener("change", applyPreset);
+
 document.getElementById("add").addEventListener("submit", function (ev) {
   ev.preventDefault();
+  const preset = selectedPreset();
   const name = document.getElementById("name").value;
-  const url = document.getElementById("url").value;
   const keyEl = document.getElementById("key");
   const key = keyEl.value;
   keyEl.value = "";
+  const body = { name: name, key: key, preset: preset.id };
+  if (!preset.url) body.url = document.getElementById("url").value;
   api("/api/destinations", {
     method: "POST",
-    body: JSON.stringify({ name: name, url: url, key: key })
+    body: JSON.stringify(body)
   }).then(function () {
     document.getElementById("name").value = "";
     document.getElementById("url").value = "";
+    filledName = "";
   }).catch(showError);
 });
 
@@ -266,8 +339,10 @@ document.getElementById("save-token").addEventListener("click", function () {
   document.getElementById("token").value = "";
   if (token) sessionStorage.setItem("streambot-token", token);
   else sessionStorage.removeItem("streambot-token");
+  loadPresets();
 });
 
+loadPresets();
 loop();
 </script>
 </body>
