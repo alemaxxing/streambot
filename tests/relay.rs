@@ -1,11 +1,12 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use streambot::{Secret, Store};
 
 struct Proc {
     child: Option<Child>,
@@ -16,12 +17,21 @@ struct Proc {
 
 impl Proc {
     fn spawn(program: &str, args: &[&str], dir: &Path) -> Self {
-        let mut child = Command::new(program)
+        Self::spawn_env(program, args, dir, &[])
+    }
+
+    fn spawn_env(program: &str, args: &[&str], dir: &Path, env: &[(&str, &str)]) -> Self {
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command
             .spawn()
             .unwrap_or_else(|err| panic!("spawn {program}: {err}"));
         let stderr = Arc::new(Mutex::new(String::new()));
@@ -90,6 +100,20 @@ impl Proc {
 
     fn stderr(&self) -> String {
         self.stderr.lock().expect("stderr").clone()
+    }
+
+    /// Stop the process and return stdout that was not already read, plus stderr.
+    fn finish(&mut self) -> (String, String) {
+        self.stop();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let stderr = self.stderr();
+        let mut stdout = String::new();
+        if let Some(mut pipe) = self.stdout.take() {
+            let _ = pipe.read_to_string(&mut stdout);
+        }
+        (stdout, stderr)
     }
 }
 
@@ -224,22 +248,81 @@ fn spawn_publisher(dir: &Path, url: &str, seconds: &str) -> Proc {
     )
 }
 
-fn spawn_bot(dir: &Path, listen: &str, dests: &[String]) -> Proc {
-    let mut args = vec!["--listen".to_string(), listen.to_string()];
+fn bot_args(listen: &str, data: &Path, dests: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "--data-dir".to_string(),
+        data.display().to_string(),
+        "--listen".to_string(),
+        listen.to_string(),
+    ];
     for dest in dests {
         args.push("--dest".to_string());
         args.push(dest.clone());
     }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let bin = env!("CARGO_BIN_EXE_streambot");
-    let mut bot = Proc::spawn(bin, &refs, dir);
+    args
+}
+
+fn expect_listening(bot: &mut Proc) -> String {
     let listening = bot.read_line();
     assert!(
         listening.starts_with("listening "),
         "streambot did not bind: {listening} {}",
         bot.stderr()
     );
+    listening
+}
+
+fn spawn_bot(dir: &Path, listen: &str, dests: &[String]) -> Proc {
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    spawn_saved(dir, listen, &data, dests, &[])
+}
+
+fn spawn_saved(
+    dir: &Path,
+    listen: &str,
+    data: &Path,
+    dests: &[String],
+    env: &[(&str, &str)],
+) -> Proc {
+    let args = bot_args(listen, data, dests);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let bin = env!("CARGO_BIN_EXE_streambot");
+    let mut bot = Proc::spawn_env(bin, &refs, dir, env);
+    let _ = expect_listening(&mut bot);
     bot
+}
+
+fn bytes_contain(path: &Path, needle: &str) -> bool {
+    fs::read(path)
+        .map(|bytes| {
+            bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        })
+        .unwrap_or(false)
+}
+
+fn data_dir_contains_key(dir: &Path, key: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| bytes_contain(&entry.path(), key))
+}
+
+fn wait_tcp(port: u16) {
+    let start = Instant::now();
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!("streambot did not listen on {port}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn assert_playable(path: &Path, context: &str) {
@@ -536,4 +619,284 @@ fn reconnects_a_killed_sink_without_stalling_the_others() {
     assert_playable(&restarted, &context);
     assert_timestamps_continuous(&out0);
     assert_timestamps_continuous(&out1);
+}
+
+#[test]
+fn cli_destinations_are_not_written() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ephemeral");
+    fs::create_dir_all(&dir).unwrap();
+    let data = dir.join("data");
+    let key = "ephemeral-key-must-not-be-stored-91c4e0aa";
+    let listen = format!("127.0.0.1:{}", free_port());
+    let dest = format!("rtmp://127.0.0.1:9/live/{key}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[dest], &[]);
+    bot.stop();
+    let store = Store::open(&data).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    assert!(
+        !data_dir_contains_key(&data, key),
+        "ephemeral stream key was written under {}",
+        data.display()
+    );
+}
+
+#[test]
+fn persisted_destination_relays_after_restart() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("persist");
+    fs::create_dir_all(&dir).unwrap();
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    let key = "persist-key-e14c9a20b7d3f618aa01";
+    let sink_port = free_port();
+    let url = format!("rtmp://127.0.0.1:{sink_port}/live");
+    {
+        let store = Store::open(&data).unwrap();
+        store.add("saved", &url, Secret::new(key)).unwrap();
+    }
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut warmup = spawn_saved(&dir, &listen, &data, &[], &[]);
+    warmup.stop();
+    {
+        let store = Store::open(&data).unwrap();
+        let saved = store.list().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].key.expose(), key);
+        assert_eq!(saved[0].url, url);
+    }
+    assert!(
+        !bytes_contain(&data.join("destinations.json"), key),
+        "plaintext stream key is in destinations.json"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(data.join("master.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let _ = fs::remove_file(dir.join("sink.flv"));
+    let sink_url = format!("{url}/{key}");
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "30");
+    let bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "8");
+    let publish_status = publisher.wait_timeout(Duration::from_secs(40));
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let context = format!(
+        "streambot:\n{}\npublish:\n{}\nsink:\n{}",
+        bot.stderr(),
+        publisher.stderr(),
+        sink.stderr()
+    );
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(sink_status.success(), "ffmpeg sink failed\n{context}");
+    assert_playable(&dir.join("sink.flv"), &context);
+    let (stdout, stderr) = {
+        let mut bot = bot;
+        bot.finish()
+    };
+    let logs = format!("{stdout}{stderr}");
+    assert!(
+        !logs.contains(key),
+        "stream key leaked in streambot logs\n{logs}"
+    );
+}
+
+#[test]
+fn stream_keys_never_appear_in_trace_logs() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("redact-logs");
+    fs::create_dir_all(&dir).unwrap();
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    let live_key = "trace-live-key-6b1d0e44c9aa8811";
+    let dead_key = "trace-dead-key-a83f57c012bb2299";
+    let sink_port = free_port();
+    let dead_port = free_port();
+    {
+        let store = Store::open(&data).unwrap();
+        store
+            .add(
+                "saved-live",
+                &format!("rtmp://127.0.0.1:{sink_port}/live"),
+                Secret::new(live_key),
+            )
+            .unwrap();
+        store
+            .add(
+                "saved-dead",
+                &format!("rtmp://127.0.0.1:{dead_port}/live"),
+                Secret::new(dead_key),
+            )
+            .unwrap();
+    }
+    let _ = fs::remove_file(dir.join("sink.flv"));
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/{live_key}");
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "30");
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[("RUST_LOG", "trace")]);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "6");
+    let start = Instant::now();
+    loop {
+        let log = bot.stderr();
+        if log.contains("backoff") {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            panic!("no connection error was logged\n{log}");
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let publish_status = publisher.wait_timeout(Duration::from_secs(40));
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let (stdout, stderr) = bot.finish();
+    let logs = format!("{stdout}{stderr}");
+    assert!(
+        !logs.contains(live_key) && !logs.contains(dead_key),
+        "stream key leaked in streambot logs\n{logs}"
+    );
+    assert!(
+        logs.contains(&format!("rtmp://127.0.0.1:{dead_port}/live")),
+        "dead destination url was not logged\n{logs}"
+    );
+    assert!(!logs.contains(&format!("/{dead_key}")) && !logs.contains(&format!("/{live_key}")));
+    let context = format!("streambot:\n{logs}\npublish:\n{}", publisher.stderr());
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(
+        sink_status.success(),
+        "ffmpeg sink failed\n{}",
+        sink.stderr()
+    );
+    assert_playable(&dir.join("sink.flv"), &context);
+    assert!(!data_dir_contains_key(&data, live_key));
+    assert!(!data_dir_contains_key(&data, dead_key));
+}
+
+#[test]
+fn disabling_one_saved_destination_stops_only_that_output() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("toggle");
+    fs::create_dir_all(&dir).unwrap();
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    let key0 = "toggle-key-one-1f6a8c3d90be4511aa";
+    let key1 = "toggle-key-two-90be45aa771c2288bb";
+    let port0 = free_port();
+    let port1 = free_port();
+    let ingest = free_port();
+    let store = Arc::new(Store::open(&data).unwrap());
+    let first = store
+        .add(
+            "one",
+            &format!("rtmp://127.0.0.1:{port0}/live"),
+            Secret::new(key0),
+        )
+        .unwrap();
+    let _second = store
+        .add(
+            "two",
+            &format!("rtmp://127.0.0.1:{port1}/live"),
+            Secret::new(key1),
+        )
+        .unwrap();
+
+    for file in ["sink0.flv", "sink1.flv", "sink0-back.flv"] {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    let url0 = format!("rtmp://127.0.0.1:{port0}/live/{key0}");
+    let url1 = format!("rtmp://127.0.0.1:{port1}/live/{key1}");
+    let mut sink0 = spawn_listening_sink(&dir, "sink0.flv", &url0, "90");
+    let mut sink1 = spawn_listening_sink(&dir, "sink1.flv", &url1, "90");
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let relay_store = Arc::clone(&store);
+    let listen = format!("127.0.0.1:{ingest}").parse().unwrap();
+    runtime.spawn(async move {
+        if let Err(err) = streambot::run(listen, relay_store, Vec::new()).await {
+            eprintln!("streambot: {err}");
+        }
+    });
+    wait_tcp(ingest);
+
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "45");
+    let out0 = dir.join("sink0.flv");
+    let out1 = dir.join("sink1.flv");
+    wait_len(&out0, 20_000, Duration::from_secs(20));
+    wait_len(&out1, 20_000, Duration::from_secs(5));
+
+    store.set_enabled(first.id, false).unwrap();
+    let stalled = wait_quiet(&out0, &mut sink0, Duration::from_secs(8));
+    let mid1 = file_len(&out1);
+    thread::sleep(Duration::from_secs(2));
+    let after0 = file_len(&out0);
+    let later1 = file_len(&out1);
+    assert!(
+        later1 > mid1 + 8_000,
+        "destination two stalled while one was disabled ({mid1} -> {later1})"
+    );
+    assert!(
+        after0 <= stalled + 1_000,
+        "disabled destination kept growing ({stalled} -> {after0})"
+    );
+
+    sink0.stop();
+    let restarted = dir.join("sink0-back.flv");
+    let mut sink0b = spawn_listening_sink(&dir, "sink0-back.flv", &url0, "40");
+    store.set_enabled(first.id, true).unwrap();
+    wait_len(&restarted, 20_000, Duration::from_secs(20));
+    assert!(
+        file_len(&out1) > later1,
+        "destination two stalled after one was enabled again"
+    );
+
+    let publish_status = publisher.wait_timeout(Duration::from_secs(55));
+    let sink1_status = sink1.wait_timeout(Duration::from_secs(20));
+    let sink0_status = sink0b.wait_timeout(Duration::from_secs(20));
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    let context = format!(
+        "publish:\n{}\nsink1:\n{}\nsink0:\n{}",
+        publisher.stderr(),
+        sink1.stderr(),
+        sink0b.stderr()
+    );
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(sink1_status.success(), "sink 1 failed\n{context}");
+    assert!(sink0_status.success(), "re-enabled sink failed\n{context}");
+    assert_playable(&out1, &context);
+    assert_playable(&restarted, &context);
+    assert!(store.list().unwrap().iter().all(|dest| dest.enabled));
+}
+
+fn wait_quiet(path: &Path, proc: &mut Proc, limit: Duration) -> u64 {
+    let start = Instant::now();
+    let mut last = file_len(path);
+    let mut stable_since = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(200));
+        let len = file_len(path);
+        if len != last {
+            last = len;
+            stable_since = Instant::now();
+        }
+        let settled = stable_since.elapsed() > Duration::from_millis(800);
+        if settled && (proc.try_exited() || start.elapsed() > Duration::from_secs(2)) {
+            return file_len(path);
+        }
+        if start.elapsed() > limit {
+            panic!(
+                "{} kept changing ({} bytes, sink exited: {})",
+                path.display(),
+                file_len(path),
+                proc.try_exited()
+            );
+        }
+    }
 }

@@ -1,12 +1,14 @@
-use crate::model::{ConnectionState, Destination};
+use crate::model::{redact_stream_url, scrub, ConnectionState, Destination};
 use crate::rtmp;
 use crate::session::{is_video_keyframe, Fanout, MediaKind, MediaPacket};
+use crate::store::Store;
 use kodecs_rtmp::handshake::PeerType;
 use kodecs_rtmp::sessions::{
     ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult,
     PublishMode,
 };
 use kodecs_rtmp::time::RtmpTimestamp;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::time::{Duration, Instant};
@@ -14,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::sync::{mpsc, Mutex};
+use tokio::task::AbortHandle;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -23,26 +26,134 @@ pub(crate) fn backoff_delay(attempt: u32) -> Duration {
     Duration::from_secs(1u64 << shift)
 }
 
-pub async fn run(destinations: Vec<Destination>, mut joins: mpsc::Receiver<Weak<Fanout>>) {
+pub(crate) async fn run(
+    store: Arc<Store>,
+    ephemeral: Vec<Destination>,
+    mut joins: mpsc::Receiver<Weak<Fanout>>,
+) {
+    let mut changes = store.subscribe();
     while let Some(weak) = joins.recv().await {
         let Some(fanout) = weak.upgrade() else {
             continue;
         };
-        let mut tasks = Vec::with_capacity(destinations.len());
-        for dest in destinations.clone() {
-            let packets = fanout.subscribe();
-            let weak = Weak::clone(&weak);
-            tasks.push(tokio::spawn(
-                async move { drive(dest, weak, packets).await },
-            ));
+        let finished = fanout.finished();
+        let mut live = Live::default();
+        if let Err(err) = live.sync(&store, &ephemeral, &weak) {
+            eprintln!("streambot: {err}");
         }
         drop(fanout);
-        for task in tasks {
-            if let Err(err) = task.await {
-                eprintln!("streambot: destination task stopped: {err}");
+        loop {
+            tokio::select! {
+                biased;
+                _ = finished.wait() => break,
+                changed = changes.recv() => {
+                    match changed {
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if weak.upgrade().is_none() {
+                                break;
+                            }
+                            if let Err(err) = live.sync(&store, &ephemeral, &weak) {
+                                eprintln!("streambot: {err}");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+struct Running {
+    dest: Destination,
+    abort: AbortHandle,
+}
+
+#[derive(Default)]
+struct Live {
+    stored: HashMap<u64, Running>,
+    ephemeral: Vec<AbortHandle>,
+}
+
+impl Live {
+    fn sync(
+        &mut self,
+        store: &Store,
+        ephemeral: &[Destination],
+        weak: &Weak<Fanout>,
+    ) -> Result<(), String> {
+        if self.ephemeral.is_empty() {
+            for dest in ephemeral {
+                let Some(abort) = spawn_dest(dest.clone(), weak) else {
+                    for started in self.ephemeral.drain(..) {
+                        started.abort();
+                    }
+                    return Ok(());
+                };
+                self.ephemeral.push(abort);
+            }
+        }
+        let desired = store.list()?;
+        let stale: Vec<u64> = self
+            .stored
+            .iter()
+            .filter_map(
+                |(id, running)| match desired.iter().find(|dest| dest.id == *id) {
+                    Some(next) if next.enabled && next == &running.dest => None,
+                    _ => Some(*id),
+                },
+            )
+            .collect();
+        for id in stale {
+            let Some(running) = self.stored.remove(&id) else {
+                continue;
+            };
+            match desired.iter().find(|dest| dest.id == id) {
+                None => note(&running.dest, "removed"),
+                Some(next) if !next.enabled => {
+                    note(&running.dest, &ConnectionState::Disabled.to_string());
+                }
+                Some(_) => {}
+            }
+            running.abort.abort();
+        }
+        for dest in desired {
+            if !dest.enabled || self.stored.contains_key(&dest.id) {
+                continue;
+            }
+            if let Some(abort) = spawn_dest(dest.clone(), weak) {
+                self.stored.insert(dest.id, Running { dest, abort });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn note(dest: &Destination, rest: &str) {
+    let line = format!("streambot: destination {} {rest}", dest.name);
+    eprintln!("{}", scrub(&line, &dest.key));
+}
+
+fn spawn_dest(dest: Destination, weak: &Weak<Fanout>) -> Option<AbortHandle> {
+    let fanout = weak.upgrade()?;
+    let packets = fanout.subscribe();
+    drop(fanout);
+    let weak = Weak::clone(weak);
+    let name = dest.name.clone();
+    let key = dest.key.clone();
+    let handle = tokio::spawn(async move {
+        drive(dest, weak, packets).await;
+    });
+    let abort = handle.abort_handle();
+    tokio::spawn(async move {
+        if let Err(err) = handle.await {
+            if !err.is_cancelled() {
+                let text = scrub(&err.to_string(), &key);
+                eprintln!("streambot: destination {name} task stopped: {text}");
+            }
+        }
+    });
+    Some(abort)
 }
 
 async fn drive(
@@ -79,6 +190,7 @@ async fn drive(
                 break;
             }
             Err(error) => {
+                let error = scrub(&error, &dest.key);
                 if weak.upgrade().is_none() {
                     break;
                 }
@@ -98,7 +210,7 @@ async fn drive(
 }
 
 fn log_state(dest: &Destination, state: &ConnectionState) {
-    eprintln!("streambot: destination {} {state}", dest.name);
+    note(dest, &state.to_string());
 }
 
 async fn forward(
@@ -111,10 +223,11 @@ async fn forward(
         return Ok(());
     }
     let addr = dest.resolve().await?;
+    let target = redact_stream_url(&dest.url);
     let mut sock = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
         .await
-        .map_err(|_| format!("connect to {} timed out", dest.url))?
-        .map_err(|e| format!("connect to {}: {e}", dest.url))?;
+        .map_err(|_| format!("connect to {target} timed out"))?
+        .map_err(|e| format!("connect to {target}: {e}"))?;
     let remaining = rtmp::handshake(&mut sock, PeerType::Client).await?;
     let started = Instant::now();
     let mut config = ClientSessionConfig::new();
@@ -168,10 +281,7 @@ async fn forward(
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !need_keyframe {
-                            eprintln!(
-                                "streambot: destination {} dropping to the next keyframe",
-                                dest.name
-                            );
+                            note(dest, "dropping to the next keyframe");
                         }
                         need_keyframe = true;
                     }
@@ -366,6 +476,18 @@ impl ByteMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_scrub_the_stream_key() {
+        let dest =
+            crate::model::parse_destination("rtmp://127.0.0.1/live/super-secret-key").unwrap();
+        let err = scrub(
+            "connect to rtmp://127.0.0.1:1935/live/super-secret-key timed out",
+            &dest.key,
+        );
+        assert!(!err.contains("super-secret-key"));
+        assert!(err.contains("[redacted]"));
+    }
 
     #[test]
     fn backoff_caps_at_eight_seconds() {
