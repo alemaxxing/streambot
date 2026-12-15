@@ -73,7 +73,7 @@ const ld = JSON.stringify(jsonLd(originOf(Astro.site))).replace(/</g, "\\u003c")
           <StarLink stars={stars} variant="primary" />
           <a class="btn btn-secondary" href="#quickstart">Quickstart</a>
         </div>
-        <p class="meta-line">No transcoding. MIT OR Apache-2.0. Price 0.</p>
+        <p class="meta-line">OBS and ffmpeg pass through unchanged. MIT OR Apache-2.0. Price 0.</p>
       </section>
 
       <section class="section" id="how" aria-labelledby="how-title">
@@ -112,7 +112,8 @@ const ld = JSON.stringify(jsonLd(originOf(Astro.site))).replace(/</g, "\\u003c")
         </div>
         <p class="block-note">
           streambot accepts one publisher. A second publisher is rejected until the first disconnects.
-          The bytes out are the bytes you sent.
+          An OBS or ffmpeg ingest goes out unchanged. From the browser, video stays H264 and audio is
+          encoded to AAC.
         </p>
       </section>
 
@@ -141,7 +142,7 @@ const ld = JSON.stringify(jsonLd(originOf(Astro.site))).replace(/</g, "\\u003c")
         <h2 id="features-title">Features</h2>
         <p class="answer">
           Stream Bot is open source multistream software for OBS. It relays the stream you publish. It
-          does not mix, and it does not encode.
+          does not mix.
         </p>
         <div class="cards">
           {
@@ -153,10 +154,6 @@ const ld = JSON.stringify(jsonLd(originOf(Astro.site))).replace(/</g, "\\u003c")
             ))
           }
         </div>
-        <p class="block-note">
-          Browser capture of a camera, screen, window, tab, or an area is coming soon. Today you
-          publish with OBS or ffmpeg.
-        </p>
       </section>
 
       <section class="section" id="quickstart" aria-labelledby="quickstart-title">
@@ -185,6 +182,10 @@ const ld = JSON.stringify(jsonLd(originOf(Astro.site))).replace(/</g, "\\u003c")
         <h3>OBS</h3>
         <p class="block-note">
           Open Settings, then Stream. Set Service to Custom, Server to <code>rtmp://127.0.0.1:1935/live</code>, and Stream Key to <code>live</code>. Use that server when OBS is on the same machine. Click Start Streaming. Open the dashboard at <code>http://127.0.0.1:8080</code>.
+        </p>
+        <h3>Browser</h3>
+        <p class="block-note">
+          Open the dashboard at <code>http://127.0.0.1:8080</code> or <code>http://localhost:8080</code>. Pick a camera, or share a screen, window, or tab. The Docker image binds UDP 5004 for that source. Publish <code>5004/udp</code> on <code>127.0.0.1</code> when the browser is outside the container.
         </p>
       </section>
 

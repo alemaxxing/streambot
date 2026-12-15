@@ -7,7 +7,7 @@ export const licenseApache = `${repoUrl}/blob/dev/LICENSE-APACHE`;
 export const title = "Stream Bot: free self-hosted multistreaming software";
 
 export const description =
-  "Stream Bot (streambot) is free multistreaming software you run yourself. Send one OBS or ffmpeg stream to YouTube and Twitch at the same time. No transcoding.";
+  "Stream Bot (streambot) is free multistreaming software you run yourself. Send one OBS or ffmpeg stream to YouTube and Twitch at the same time.";
 
 export const commands = {
   dockerBuild: "docker build -t streambot .",
@@ -59,8 +59,12 @@ export const platforms = [
 
 export const features = [
   {
-    title: "No transcoding",
-    body: "Stream Bot forwards the ingest. It does not decode or re-encode. Your encoder picks the codec, the bitrate, and the resolution.",
+    title: "Passthrough from OBS",
+    body: "An OBS or ffmpeg ingest is forwarded as sent. Stream Bot does not decode or re-encode that stream. Your encoder picks the codec, the bitrate, and the resolution.",
+  },
+  {
+    title: "Browser camera and screen",
+    body: "The dashboard can capture a camera, or a screen, window, or tab. Video stays H264. Audio arrives as Opus and is encoded to AAC.",
   },
   {
     title: "Per-destination toggle",
@@ -107,7 +111,7 @@ export const comparison = [
   },
   {
     topic: "Transcoding",
-    self: "None. The stream is forwarded unchanged.",
+    self: "An OBS or ffmpeg ingest is forwarded unchanged. Browser video stays H264. Browser audio is encoded from Opus to AAC.",
     hosted: "Often available. Some services can also forward without re-encoding.",
   },
   {
@@ -122,7 +126,7 @@ export const comparison = [
   },
   {
     topic: "Browser publishing",
-    self: "Coming soon. Today, publish with OBS or ffmpeg.",
+    self: "Yes. A camera, or a screen, window, or tab, from the dashboard on localhost.",
     hosted: "Often included.",
   },
 ] as const;
@@ -142,7 +146,7 @@ export const faq = [
   },
   {
     q: "Does Stream Bot transcode?",
-    a: "No. Stream Bot does not decode or re-encode audio or video. The codecs, bitrate, and resolution are whatever your encoder sends.",
+    a: "An OBS or ffmpeg ingest is not transcoded. The codecs, bitrate, and resolution are whatever your encoder sends. A browser source keeps H264 video, and Stream Bot encodes the Opus audio to AAC.",
   },
   {
     q: "Which platforms can I send to?",
@@ -170,11 +174,11 @@ export const faq = [
   },
   {
     q: "Can I go live from the browser?",
-    a: "Not yet. Browser capture of a camera, screen, window, tab, or an area is coming soon. Today you publish with OBS or ffmpeg.",
+    a: "Yes. Open the dashboard at http://127.0.0.1:8080 or http://localhost:8080, then pick a camera or share a screen, window, or tab. Video stays H264, and Stream Bot encodes the Opus audio to AAC. Only those loopback names count as a secure page.",
   },
   {
     q: "What do I need to expose on a network?",
-    a: "Port 1935 is the RTMP ingest. Port 8080 is the dashboard. If the dashboard is reachable beyond localhost, set STREAMBOT_DASHBOARD_TOKEN. The Docker image binds the dashboard on 0.0.0.0 and will not start without that token.",
+    a: "Port 1935 is the RTMP ingest and port 8080 is the dashboard. The Docker image also binds UDP 5004 for a browser source. A dashboard off loopback requires STREAMBOT_DASHBOARD_TOKEN, and the image will not start if that token is empty.",
   },
 ] as const;
 
@@ -266,7 +270,7 @@ export function llmsTxt(origin: string): string {
 
 > Stream Bot (streambot) is free, self-hosted multistreaming software. It relays one RTMP ingest, unchanged, to each RTMP or RTMPS destination you enable.
 
-Stream Bot is one Rust binary and one Docker image. There is no transcoding and no account. The price is 0. The license is MIT OR Apache-2.0. Stream keys are encrypted at rest with XChaCha20-Poly1305 and shown as [redacted] in logs. Browser capture is coming soon.
+Stream Bot is one Rust binary and one Docker image. There is no account. The price is 0. The license is MIT OR Apache-2.0. An OBS or ffmpeg ingest is forwarded unchanged. A browser source keeps H264 video and encodes Opus audio to AAC. Stream keys are encrypted at rest with XChaCha20-Poly1305 and shown as [redacted] in logs.
 
 ## Links
 
@@ -292,7 +296,7 @@ Stream Bot is one Rust binary and one Docker image. There is no transcoding and 
 - Per-destination enable and disable
 - Reconnect backoff: 1s, 2s, 4s, 8s, while publishing and the relay is running
 - master.key: 32 random bytes, mode 0600, encrypts saved stream keys
-- Browser capture (camera, screen, window, tab, area): coming soon
+- Browser source: camera, or a screen, window, or tab, on http://127.0.0.1:8080 or http://localhost:8080. Video H264 is passed through. Opus audio is encoded to AAC. The Docker image binds UDP 5004 for that source.
 
 ## Commands
 

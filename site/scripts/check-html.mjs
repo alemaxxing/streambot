@@ -133,7 +133,10 @@ for (const file of [llms, llmsFull]) {
     fail("llms text missing both names");
   }
 }
-if (!llmsFull.includes("coming soon")) fail("llms-full missing coming soon");
+if (!llmsFull.includes("encoded to AAC") && !llmsFull.includes("encodes Opus audio to AAC")) {
+  fail("llms-full missing the browser audio fact");
+}
+if (!html.includes("encoded to AAC")) fail("HTML missing the browser audio fact");
 if (!robots.includes("User-agent: *") || !robots.includes("Allow: /")) fail("robots default allow");
 for (const bot of ["GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended"]) {
   if (!robots.includes(`User-agent: ${bot}`)) fail(`robots missing ${bot}`);
