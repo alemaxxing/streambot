@@ -806,7 +806,8 @@ body.sb-app .state.live { color: var(--live); }
 body.sb-app .state.backoff,
 body.sb-app td.error { color: var(--danger); }
 body.sb-app .state.connecting,
-body.sb-app .state.waiting { color: var(--text-dim); }
+body.sb-app .state.waiting,
+body.sb-app .state.waiting_for_source { color: var(--text-dim); }
 body.sb-app .state.disabled,
 body.sb-app .state.stopped { color: var(--text-faint); }
 

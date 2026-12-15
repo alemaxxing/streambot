@@ -1,0 +1,139 @@
+const { chromium } = require("playwright");
+
+const url = process.argv[2];
+const mode = process.argv[3] || "camera";
+const holdMs = Number(process.argv[4] || "9000");
+
+function fail(message, code) {
+  console.error(message);
+  process.exit(code);
+}
+
+(async () => {
+  const browser = await chromium.launch({
+    headless: true,
+    args: [
+      "--use-fake-device-for-media-stream",
+      "--use-fake-ui-for-media-stream",
+      "--disable-features=WebRtcHideLocalIpsWithMdns",
+      "--auto-select-desktop-capture-source=Entire screen",
+      "--allow-http-screen-capture",
+      "--autoplay-policy=no-user-gesture-required",
+    ],
+  });
+  const page = await browser.newPage();
+  page.on("console", (msg) => console.log("page:", msg.type(), msg.text()));
+  page.on("pageerror", (err) => console.log("pageerror:", err.message));
+  await page.goto(url, { waitUntil: "domcontentloaded" });
+  const button = mode === "screen" ? "#screen-btn" : mode === "area" ? "#area-btn" : "#cam-btn";
+  await page.click(button);
+  const preview = await page
+    .waitForFunction(() => !document.getElementById("live-start").disabled, null, {
+      timeout: 15000,
+    })
+    .then(() => true)
+    .catch(async () => {
+      const note = await page.locator("#live-note").textContent();
+      console.error("preview failed:", note || "(no note)");
+      return false;
+    });
+  if (!preview) {
+    await browser.close();
+    fail("no preview", mode === "camera" ? 1 : 2);
+  }
+  if (mode === "area") {
+    const ready = await page
+      .waitForSelector(".sb-area-root", { timeout: 15000 })
+      .then(() => true)
+      .catch(async () => {
+        const note = await page.locator("#live-note").textContent();
+        console.error("area picker missing:", note || "(no note)");
+        return false;
+      });
+    if (!ready) {
+      await browser.close();
+      fail("area picker was not ready", 2);
+    }
+    const dragged = await page
+      .waitForFunction(() => {
+        const video = document.getElementById("preview");
+        const overlay = document.querySelector(".sb-area-root");
+        if (!overlay || !video || video.videoWidth < 2) return null;
+        const box = overlay.getBoundingClientRect();
+        if (box.width < 2 || box.height < 2) return null;
+        return {
+          x1: box.left + box.width * 0.4,
+          y1: box.top + box.height * 0.4,
+          x2: box.left + box.width * 0.8,
+          y2: box.top + box.height * 0.8,
+          videoWidth: video.videoWidth,
+          videoHeight: video.videoHeight,
+        };
+      }, null, { timeout: 10000 })
+      .then((handle) => handle.jsonValue())
+      .catch(() => null);
+    if (!dragged) {
+      await browser.close();
+      fail("area preview had no dimensions", 2);
+    }
+    await page.evaluate(({ x1, y1, x2, y2 }) => {
+      const overlay = document.querySelector(".sb-area-root");
+      function fire(type, x, y) {
+        overlay.dispatchEvent(new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          clientX: x,
+          clientY: y,
+          button: 0,
+          buttons: type === "pointerup" ? 0 : 1,
+          pointerId: 1,
+          pointerType: "mouse",
+        }));
+      }
+      fire("pointerdown", x1, y1);
+      fire("pointermove", x2, y2);
+      fire("pointerup", x2, y2);
+    }, dragged);
+    const chosen = await page.evaluate(() => window.__areaRect);
+    console.log("area source", dragged.videoWidth + "x" + dragged.videoHeight);
+    console.log("area rect", JSON.stringify(chosen));
+    if (!chosen || chosen.width < 2 || chosen.height < 2) {
+      await browser.close();
+      fail("area rect was not chosen", 2);
+    }
+    if (chosen.width >= dragged.videoWidth && chosen.height >= dragged.videoHeight) {
+      await browser.close();
+      fail("area rect covers the whole frame", 2);
+    }
+  }
+  await page.click("#live-start");
+  const up = await page
+    .waitForFunction(() => window.__streambotLive === "up", null, { timeout: 20000 })
+    .then(() => true)
+    .catch(async () => {
+      const note = await page.locator("#live-note").textContent();
+      console.error("start failed:", note || "(no note)");
+      return false;
+    });
+  if (!up) {
+    await browser.close();
+    fail("whip did not start", mode === "camera" ? 1 : 2);
+  }
+  if (mode === "area") {
+    const size = await page.evaluate(() => window.__areaSize);
+    if (!size || !size.width || !size.height) {
+      await browser.close();
+      fail("cropped track has no size", 2);
+    }
+    console.log("area-size width=" + size.width + " height=" + size.height);
+  }
+  await page.waitForTimeout(holdMs);
+  await page.click("#live-stop");
+  await page.waitForFunction(() => window.__streambotLive === "down", null, {
+    timeout: 10000,
+  });
+  await browser.close();
+})().catch((err) => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});

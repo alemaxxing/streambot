@@ -337,6 +337,8 @@ where
     let writer = Arc::new(Mutex::new(writer));
     let mut buf = vec![0u8; 16 * 1024];
     let mut need_keyframe = true;
+    let mut asked = true;
+    ask_keyframe(weak);
     loop {
         tokio::select! {
             biased;
@@ -355,18 +357,25 @@ where
                 match incoming {
                     Ok(packet) => {
                         if need_keyframe && !starts_at_keyframe(&packet) {
+                            if !asked {
+                                ask_keyframe(weak);
+                                asked = true;
+                            }
                             continue;
                         }
                         let mut writer = writer.lock().await;
                         if need_keyframe {
                             send_prelude(&mut *writer, &mut session, weak, meter).await?;
                             need_keyframe = false;
+                            asked = false;
                         }
                         write_media(&mut *writer, &mut session, &packet, meter).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !need_keyframe {
                             note(dest, "dropping to the next keyframe");
+                            ask_keyframe(weak);
+                            asked = true;
                         }
                         need_keyframe = true;
                     }
@@ -374,6 +383,12 @@ where
                 }
             }
         }
+    }
+}
+
+fn ask_keyframe(weak: &Weak<Fanout>) {
+    if let Some(fanout) = weak.upgrade() {
+        fanout.request_keyframe();
     }
 }
 

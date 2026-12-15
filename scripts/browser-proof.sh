@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# Open the dashboard in headless Chromium, publish the fake camera to three
+# local RTMP sinks, and check that each file is playable H264 + AAC for more
+# than five seconds. Then stop the browser source and check the destinations
+# return to waiting_for_source. An area crop of a shared screen is published
+# to three more sinks and checked at the cropped resolution. A full-frame
+# screen capture is attempted afterwards.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+WORK="$(mktemp -d /tmp/streambot-browser-proof.XXXXXX)"
+LOGS="$WORK/logs"
+mkdir -p "$LOGS"
+
+BOT_PID=""
+NODE_PID=""
+SINK_PIDS=()
+
+fail() {
+  echo "FAIL: $*" >&2
+  local f
+  for f in "$WORK"/bot.err "$WORK"/bot.out "$LOGS"/*.log; do
+    [[ -f "$f" ]] || continue
+    echo "===== $f =====" >&2
+    tail -n 40 "$f" >&2 || true
+  done
+  echo "work dir: $WORK" >&2
+  exit 1
+}
+
+cleanup() {
+  if [[ -n "${NODE_PID}" ]]; then
+    kill "$NODE_PID" 2>/dev/null || true
+    wait "$NODE_PID" 2>/dev/null || true
+    NODE_PID=""
+  fi
+  local pid
+  for pid in "${SINK_PIDS[@]:-}"; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  SINK_PIDS=()
+  if [[ -n "${BOT_PID}" ]]; then
+    kill "$BOT_PID" 2>/dev/null || true
+    wait "$BOT_PID" 2>/dev/null || true
+    BOT_PID=""
+  fi
+}
+trap cleanup EXIT
+
+for cmd in cargo ffmpeg ffprobe curl jq python3 node npm; do
+  command -v "$cmd" >/dev/null || fail "missing $cmd"
+done
+
+if [[ -z "${BIN:-}" ]]; then
+  if [[ ! -x "$ROOT/target/release/streambot" ]]; then
+    cargo build --release
+  fi
+  BIN="$ROOT/target/release/streambot"
+fi
+
+PLAY="${PLAYWRIGHT_DIR:-$ROOT/target/browser-proof-npm}"
+if [[ ! -d "$PLAY/node_modules/playwright" ]]; then
+  mkdir -p "$PLAY"
+  npm install --prefix "$PLAY" playwright
+fi
+if sudo -n true >/dev/null 2>&1; then
+  sudo env "PATH=$PATH" npx --prefix "$PLAY" playwright install-deps chromium
+fi
+npx --prefix "$PLAY" playwright install chromium
+
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+port_listening() {
+  python3 - "$1" <<'PY'
+import sys
+port = int(sys.argv[1])
+needle = f":{port:04X}"
+for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        lines = open(name, encoding="ascii").read().splitlines()
+    except FileNotFoundError:
+        continue
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) > 3 and parts[1].upper().endswith(needle) and parts[3] == "0A":
+            sys.exit(0)
+sys.exit(1)
+PY
+}
+
+file_len() {
+  stat -c %s "$1" 2>/dev/null || echo 0
+}
+
+start_sink() {
+  local name=$1 port=$2 key=$3 file=$4
+  local log="$LOGS/sink-${name}.log"
+  local try pid
+  for try in 1 2 3 4 5 6 7 8; do
+    ffmpeg -nostdin -hide_banner -loglevel warning \
+      -timeout 180 \
+      -listen 1 \
+      -tcp_nodelay 1 \
+      -i "rtmp://127.0.0.1:${port}/live/${key}" \
+      -c copy \
+      -flush_packets 1 \
+      -y "$file" >"$log" 2>&1 &
+    pid=$!
+    sleep 0.3
+    if kill -0 "$pid" 2>/dev/null && port_listening "$port"; then
+      SINK_PIDS+=("$pid")
+      return 0
+    fi
+    wait "$pid" 2>/dev/null || true
+  done
+  cat "$log" >&2 || true
+  fail "sink ${name} did not listen on ${port}"
+}
+
+stop_sinks() {
+  local pid
+  for pid in "${SINK_PIDS[@]:-}"; do
+    [[ -n "$pid" ]] || continue
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  SINK_PIDS=()
+}
+
+wait_sinks() {
+  local limit=$1
+  local start=$SECONDS pid
+  while (( SECONDS - start < limit )); do
+    local alive=0
+    for pid in "${SINK_PIDS[@]:-}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive=1
+      fi
+    done
+    if (( alive == 0 )); then
+      SINK_PIDS=()
+      return 0
+    fi
+    sleep 0.2
+  done
+  stop_sinks
+}
+
+KEYS=(
+  "browser-key-one-4c91e0aa77b31f58"
+  "browser-key-two-91aa04e7c3b218d0"
+  "browser-key-three-b7e04319aa62c5f4"
+)
+NAMES=(one two three)
+INGEST="$(free_port)"
+HTTP="$(free_port)"
+DATA="$WORK/data"
+mkdir -p "$DATA"
+
+start_bot() {
+  "$BIN" \
+    --listen "127.0.0.1:${INGEST}" \
+    --http "127.0.0.1:${HTTP}" \
+    --data-dir "$DATA" \
+    >"$WORK/bot.out" 2>"$WORK/bot.err" &
+  BOT_PID=$!
+  local i
+  for i in $(seq 1 50); do
+    if curl -sf "http://127.0.0.1:${HTTP}/api/status" -o "$WORK/status.json"; then
+      return 0
+    fi
+    if ! kill -0 "$BOT_PID" 2>/dev/null; then
+      fail "streambot exited before the dashboard answered"
+    fi
+    sleep 0.1
+  done
+  fail "dashboard did not answer on ${HTTP}"
+}
+
+add_dest() {
+  local name=$1 port=$2 key=$3
+  curl -sf -X POST "http://127.0.0.1:${HTTP}/api/destinations" \
+    -H "content-type: application/json" \
+    -d "{\"name\":\"${name}\",\"url\":\"rtmp://127.0.0.1:${port}/live\",\"key\":\"${key}\"}" \
+    -o "$WORK/add.json"
+}
+
+wait_status() {
+  local filter=$1 limit=$2
+  local start=$SECONDS
+  while (( SECONDS - start < limit )); do
+    curl -sf "http://127.0.0.1:${HTTP}/api/status" -o "$WORK/status.json" || true
+    if jq -e "$filter" "$WORK/status.json" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "status never matched: $filter" >&2
+  cat "$WORK/status.json" >&2 || true
+  return 1
+}
+
+assert_playable() {
+  local file=$1 label=$2
+  local probe dur
+  probe="$(ffprobe -v error \
+    -count_frames \
+    -show_entries stream=codec_name,codec_type,width,height,nb_read_frames:format=duration \
+    -of default=noprint_wrappers=1 \
+    "$file" 2>&1)" || fail "$label ffprobe failed: $probe"
+  echo "$label ffprobe:"
+  echo "$probe" | tee "$LOGS/${label}.probe"
+  grep -q 'codec_name=h264' <<<"$probe" || fail "$label has no h264"
+  grep -q 'codec_type=video' <<<"$probe" || fail "$label has no video"
+  grep -q 'codec_name=aac' <<<"$probe" || fail "$label has no aac"
+  grep -q 'codec_type=audio' <<<"$probe" || fail "$label has no audio"
+  dur="$(awk -F= '/^duration=/{print $2; exit}' <<<"$probe")"
+  if [[ -z "$dur" || "$dur" == "N/A" ]]; then
+    dur="$(ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$file" \
+      | awk -F, 'NF && $1 != "N/A" {last=$1} END {if (last == "") print 0; else print last}')"
+    echo "$label duration taken from the last video pts: ${dur}"
+  fi
+  python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) > 5 else 1)' "$dur" \
+    || fail "$label duration ${dur}s is not more than 5 seconds"
+  ffmpeg -nostdin -v error -i "$file" -f null - >"$LOGS/decode-${label}.log" 2>&1 \
+    || fail "$label is not playable ($(cat "$LOGS/decode-${label}.log"))"
+  echo "$label duration=${dur}s playable"
+}
+
+grep_keys() {
+  local file=$1
+  local key
+  for key in "${KEYS[@]}"; do
+    if grep -q "$key" "$file"; then
+      fail "stream key leaked in $file"
+    fi
+  done
+}
+
+PORTS=()
+FILES=()
+for i in 0 1 2; do
+  PORTS+=("$(free_port)")
+  FILES+=("$WORK/sink${i}.flv")
+  start_sink "$i" "${PORTS[$i]}" "${KEYS[$i]}" "${FILES[$i]}"
+done
+
+start_bot
+for i in 0 1 2; do
+  add_dest "${NAMES[$i]}" "${PORTS[$i]}" "${KEYS[$i]}"
+done
+wait_status '(.ingest.publishing | not) and (.destinations | length == 3 and all(.state == "waiting_for_source"))' 5 \
+  || fail "destinations were not waiting for a source"
+echo "idle status:"
+jq '{ingest, destinations: [.destinations[] | {name, state}]}' "$WORK/status.json"
+
+NODE_PATH="$PLAY/node_modules" \
+  node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" camera 9000 \
+  >"$LOGS/camera.log" 2>&1 || {
+    cat "$LOGS/camera.log" >&2 || true
+    fail "camera publish failed"
+  }
+cat "$LOGS/camera.log"
+
+wait_sinks 20
+for i in 0 1 2; do
+  assert_playable "${FILES[$i]}" "sink${i}"
+done
+
+wait_status '(.ingest.publishing | not) and (.destinations | length == 3 and all(.state == "waiting_for_source"))' 8 \
+  || fail "destinations did not return to waiting after the browser stopped"
+echo "stopped status:"
+jq '{ingest, destinations: [.destinations[] | {name, state}]}' "$WORK/status.json"
+
+grep_keys "$WORK/bot.err"
+grep_keys "$WORK/bot.out"
+grep_keys "$WORK/status.json"
+if [[ -f "$DATA/destinations.json" ]]; then
+  for key in "${KEYS[@]}"; do
+    if grep -q "$key" "$DATA/destinations.json"; then
+      fail "plaintext stream key in destinations.json"
+    fi
+  done
+fi
+
+echo "camera proof ok"
+
+# Area crop of the shared screen. The rectangle is chosen in the page, and
+# each sink must come back as H264+AAC at that cropped size.
+stop_sinks
+AREA_KEYS=(
+  "browser-area-one-6d10aa91c4e280b7"
+  "browser-area-two-18e0c4b79a31d055"
+  "browser-area-three-c90e17ab42d6183f"
+)
+AREA_PORTS=()
+AREA_FILES=()
+for i in 0 1 2; do
+  AREA_PORTS+=("$(free_port)")
+  AREA_FILES+=("$WORK/area${i}.flv")
+  start_sink "area${i}" "${AREA_PORTS[$i]}" "${AREA_KEYS[$i]}" "${AREA_FILES[$i]}"
+  add_dest "area${i}" "${AREA_PORTS[$i]}" "${AREA_KEYS[$i]}"
+done
+
+NODE_PATH="$PLAY/node_modules" \
+  node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" area 9000 \
+  >"$LOGS/area.log" 2>&1 || {
+    cat "$LOGS/area.log" >&2 || true
+    fail "area publish failed"
+  }
+cat "$LOGS/area.log"
+AREA_W="$(awk '/^area-size /{print $2}' "$LOGS/area.log" | cut -d= -f2)"
+AREA_H="$(awk '/^area-size /{print $3}' "$LOGS/area.log" | cut -d= -f2)"
+if [[ -z "$AREA_W" || -z "$AREA_H" ]]; then
+  fail "area publish did not report a cropped size"
+fi
+echo "expected area ${AREA_W}x${AREA_H}"
+
+wait_sinks 20
+for i in 0 1 2; do
+  assert_playable "${AREA_FILES[$i]}" "area${i}"
+  got_w="$(awk -F= '/^width=/{print $2; exit}' "$LOGS/area${i}.probe")"
+  got_h="$(awk -F= '/^height=/{print $2; exit}' "$LOGS/area${i}.probe")"
+  if [[ "$got_w" != "$AREA_W" || "$got_h" != "$AREA_H" ]]; then
+    fail "area${i} is ${got_w}x${got_h}, expected ${AREA_W}x${AREA_H}"
+  fi
+  frames="$(awk -F= '/^codec_type=video/{v=1} v && /^nb_read_frames=/{print $2; exit}' "$LOGS/area${i}.probe")"
+  python3 -c 'import sys; raise SystemExit(0 if int(sys.argv[1]) > 0 else 1)' "$frames" \
+    || fail "area${i} has no video frames"
+  echo "area${i} ${got_w}x${got_h} frames=${frames}"
+done
+
+for key in "${AREA_KEYS[@]}"; do
+  if grep -q "$key" "$WORK/bot.err" "$WORK/bot.out"; then
+    fail "area stream key leaked"
+  fi
+done
+
+echo "area proof ok"
+
+# Screen capture is best-effort. Headless Chromium often has no desktop to share.
+stop_sinks
+SCREEN_PORT="$(free_port)"
+SCREEN_KEY="browser-screen-key-aa11c0e74b18001"
+SCREEN_FILE="$WORK/screen.flv"
+start_sink screen "$SCREEN_PORT" "$SCREEN_KEY" "$SCREEN_FILE"
+curl -sf -X POST "http://127.0.0.1:${HTTP}/api/destinations" \
+  -H "content-type: application/json" \
+  -d "{\"name\":\"screen\",\"url\":\"rtmp://127.0.0.1:${SCREEN_PORT}/live\",\"key\":\"${SCREEN_KEY}\"}" \
+  -o "$WORK/add-screen.json"
+set +e
+NODE_PATH="$PLAY/node_modules" \
+  node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" screen 4000 \
+  >"$LOGS/screen.log" 2>&1
+screen_status=$?
+set -e
+cat "$LOGS/screen.log" || true
+if [[ "$screen_status" -eq 0 ]]; then
+  wait_sinks 15
+  if ffprobe -v error -show_entries stream=codec_name -of default=noprint_wrappers=1 "$SCREEN_FILE" \
+    | grep -q h264; then
+    echo "screen capture produced h264"
+  else
+    echo "screen capture connected but the file had no h264; see $SCREEN_FILE"
+  fi
+else
+  echo "screen capture was not feasible in this Chromium (exit ${screen_status}). Headless has no desktop surface unless --auto-select-desktop-capture-source selects one, and getDisplayMedia still fails when the browser has nothing to share."
+fi
+if grep -q "$SCREEN_KEY" "$WORK/bot.err" "$WORK/bot.out" "$DATA/destinations.json"; then
+  fail "screen stream key leaked"
+fi
+
+echo "browser proof ok"

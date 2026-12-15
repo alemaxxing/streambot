@@ -46,3 +46,18 @@ jobs:
         run: npm ci
       - name: Area capture tests
         run: npm run test:area
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Build
+        run: cargo build --release
+      - name: Browser proof
+        run: ./scripts/browser-proof.sh

@@ -2,6 +2,7 @@ use crate::model::{redact_stream_url, scrub, Secret};
 use crate::presets;
 use crate::status::{Board, RelaySwitch, Snapshot};
 use crate::store::Store;
+use crate::whip::{WhipError, WhipHub};
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -22,6 +23,7 @@ struct AppState {
     board: Arc<Board>,
     relay: Arc<RelaySwitch>,
     token: Option<Arc<str>>,
+    whip: Arc<WhipHub>,
 }
 
 pub(crate) fn router(
@@ -29,12 +31,14 @@ pub(crate) fn router(
     board: Arc<Board>,
     relay: Arc<RelaySwitch>,
     token: Option<String>,
+    whip: Arc<WhipHub>,
 ) -> Router {
     let state = AppState {
         store,
         board,
         relay,
         token: token.map(Arc::<str>::from),
+        whip,
     };
     Router::new()
         .route("/", get(index))
@@ -51,6 +55,7 @@ pub(crate) fn router(
         .route("/api/destinations/{id}/enabled", post(set_enabled))
         .route("/api/destinations/{id}/key", post(set_key))
         .route("/api/relay", post(set_relay))
+        .route("/api/whip", post(whip_offer).delete(whip_stop))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
 }
@@ -396,6 +401,53 @@ async fn set_key(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn whip_offer(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let offer = match std::str::from_utf8(&body) {
+        Ok(offer) if offer.contains("v=0") => offer,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: "expected an SDP offer".into(),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let host = header_str(&headers, header::HOST.as_str());
+    match st.whip.start(offer, host).await {
+        Ok(answer) => (
+            StatusCode::CREATED,
+            [
+                (header::CONTENT_TYPE, "application/sdp"),
+                (header::LOCATION, "/api/whip"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            answer,
+        )
+            .into_response(),
+        Err(WhipError::Busy) => (
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                error: "a publisher is already connected".into(),
+            }),
+        )
+            .into_response(),
+        Err(WhipError::Bad(error)) => {
+            eprintln!("streambot: whip rejected: {error}");
+            (StatusCode::BAD_REQUEST, Json(ErrorBody { error })).into_response()
+        }
+    }
+}
+
+async fn whip_stop(State(st): State<AppState>) -> StatusCode {
+    if st.whip.stop().await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
 async fn set_relay(State(st): State<AppState>, Json(body): Json<RelayBody>) -> Json<RelayBody> {
     st.relay.set(body.relaying);
     Json(RelayBody {
@@ -634,7 +686,12 @@ mod tests {
         let store = Arc::new(crate::store::Store::open(&dir).unwrap());
         let relay = Arc::new(crate::status::RelaySwitch::new());
         let board = Arc::new(crate::status::Board::new(Arc::clone(&relay)));
-        let app = router(store, board, relay, None);
+        let slot = crate::source::SourceSlot::new();
+        let (joins, _rx) = tokio::sync::mpsc::channel(1);
+        let whip_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let whip =
+            crate::whip::WhipHub::new(whip_sock, slot, joins, Arc::clone(&board), None).unwrap();
+        let app = router(store, board, relay, None, whip);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

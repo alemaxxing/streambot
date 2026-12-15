@@ -21,7 +21,11 @@
   .state.live { color: #067a2e; font-weight: 700; }
   .state.backoff { color: #9d1c1c; font-weight: 700; }
   .state.connecting { color: #8a5a00; font-weight: 700; }
+  .state.waiting_for_source { color: #3d4d8a; font-weight: 700; }
   .state.disabled, .state.stopped { color: #555; }
+  h2 { font-size: 18px; margin: 20px 0 8px; }
+  .hint { max-width: 46em; }
+  video { display: block; width: 320px; max-width: 100%; background: #111; margin: 8px 0; }
   .error { max-width: 280px; }
   #note { color: #9d1c1c; min-height: 1.2em; }
 </style>
@@ -33,6 +37,20 @@
   <button type="button" id="relay-btn" class="sb-btn" data-relaying="1">Stop</button>
 </p>
 <p id="note" class="sb-note"></p>
+<h2>Go live from your browser</h2>
+<p class="hint">Pick a camera, share a screen, or choose Area and drag a rectangle of that share. Share screen and Area use the browser's own picker. System or tab audio is included when the browser offers it. Camera and screen capture need a secure page. http://127.0.0.1 and http://localhost count. A plain http address that is not loopback does not.</p>
+<div class="actions sb-sources">
+  <button type="button" id="cam-btn" class="sb-btn">Camera</button>
+  <button type="button" id="screen-btn" class="sb-btn">Share screen</button>
+  <button type="button" id="area-btn" class="sb-btn">Area</button>
+  <label>Camera <select id="cam-device" class="sb-field" aria-label="Camera"></select></label>
+  <label>Mic <select id="mic-device" class="sb-field" aria-label="Microphone"></select></label>
+  <label><input type="checkbox" id="mic-on" checked> Mic</label>
+  <button type="button" id="live-start" class="sb-btn sb-btn-primary" disabled>Start</button>
+  <button type="button" id="live-stop" class="sb-btn" disabled>Stop</button>
+</div>
+<video id="preview" autoplay muted playsinline></video>
+<p id="live-note" class="sb-note"></p>
 <form id="add" class="row sb-add" autocomplete="off">
   <select id="preset" class="sb-field" aria-label="Platform">
     <option value="custom">Custom</option>
@@ -71,6 +89,7 @@ function formatBits(bits) {
 function stateText(dest, relaying) {
   if (!dest.enabled) return "disabled";
   if (!relaying) return "stopped";
+  if (dest.state === "waiting_for_source") return "waiting for source";
   return dest.state;
 }
 
@@ -166,8 +185,9 @@ function buildRows(status) {
 
 function paint(status) {
   const ingest = document.getElementById("ingest");
+  const kind = status.ingest.source ? status.ingest.source + " · " : "";
   ingest.textContent = status.ingest.publishing
-    ? "Ingest: publishing · " + formatBits(status.ingest.bitrate)
+    ? "Ingest: " + kind + "publishing · " + formatBits(status.ingest.bitrate)
     : "Ingest: idle";
   document.getElementById("relay-state").textContent = status.relaying ? "running" : "stopped";
   const relayBtn = document.getElementById("relay-btn");
@@ -186,7 +206,10 @@ function paint(status) {
     const label = stateText(dest, status.relaying);
     const stateCell = row.querySelector(".state");
     stateCell.textContent = label;
-    stateCell.className = "state " + label;
+    let css = dest.state || "";
+    if (!dest.enabled) css = "disabled";
+    else if (!status.relaying) css = "stopped";
+    stateCell.className = "state " + css;
     const liveBits = label === "live" ? dest.bitrate : 0;
     row.querySelector(".bitrate").textContent = formatBits(liveBits);
     row.querySelector(".error").textContent = dest.last_error || "";
@@ -345,6 +368,377 @@ document.getElementById("save-token").addEventListener("click", function () {
   else sessionStorage.removeItem("streambot-token");
   loadPresets();
 });
+
+let live = { stream: null, ctx: null, mic: null, pc: null, area: false, cropped: null };
+let areaPicker = null;
+window.__streambotLive = "down";
+
+function liveNote(text) {
+  document.getElementById("live-note").textContent = text || "";
+}
+
+function deviceConstraint(id) {
+  const value = document.getElementById(id).value;
+  if (!value) return true;
+  return { deviceId: { exact: value } };
+}
+
+function fillSelect(id, devices, keep) {
+  const select = document.getElementById(id);
+  const previous = keep || select.value;
+  select.replaceChildren();
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = devices.length ? "Default" : "No device";
+  select.append(blank);
+  devices.forEach(function (device, index) {
+    const opt = document.createElement("option");
+    opt.value = device.deviceId;
+    opt.textContent = device.label || ("Device " + (index + 1));
+    select.append(opt);
+  });
+  if (previous && Array.prototype.some.call(select.options, function (opt) { return opt.value === previous; })) {
+    select.value = previous;
+  }
+}
+
+async function fillDevices() {
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  fillSelect("cam-device", devices.filter(function (device) { return device.kind === "videoinput"; }));
+  fillSelect("mic-device", devices.filter(function (device) { return device.kind === "audioinput"; }));
+}
+
+function selectSource(id) {
+  ["cam-btn", "screen-btn", "area-btn"].forEach(function (item) {
+    const button = document.getElementById(item);
+    const on = item === id;
+    button.classList.toggle("is-selected", on);
+    button.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+}
+
+function stopCrop() {
+  if (!live.cropped) return;
+  live.cropped.getVideoTracks().forEach(function (track) { track.stop(); });
+  live.cropped = null;
+}
+
+function clearAreaPicker() {
+  if (areaPicker) {
+    areaPicker.destroy();
+    areaPicker = null;
+  }
+  live.area = false;
+}
+
+function stopPreview() {
+  clearAreaPicker();
+  stopCrop();
+  if (live.stream) {
+    live.stream.getTracks().forEach(function (track) { track.stop(); });
+  }
+  if (live.mic) live.mic.stop();
+  if (live.ctx) live.ctx.close();
+  live.stream = null;
+  live.mic = null;
+  live.ctx = null;
+  document.getElementById("preview").srcObject = null;
+  document.getElementById("live-start").disabled = true;
+}
+
+async function stopBroadcast() {
+  const pc = live.pc;
+  const wasUp = window.__streambotLive === "up";
+  live.pc = null;
+  stopCrop();
+  if (pc) pc.close();
+  if (wasUp) {
+    const headers = {};
+    if (token) headers.authorization = "Bearer " + token;
+    try {
+      await fetch("/api/whip", { method: "DELETE", headers: headers });
+    } catch (err) {
+      liveNote(err.message);
+    }
+  }
+  document.getElementById("live-stop").disabled = true;
+  document.getElementById("live-start").disabled = !live.stream;
+  window.__streambotLive = "down";
+}
+
+function setPreview(stream) {
+  live.stream = stream;
+  document.getElementById("preview").srcObject = stream;
+  document.getElementById("live-start").disabled = !stream.getVideoTracks().length;
+  const gone = function () {
+    if (live.stream === stream) {
+      document.getElementById("live-start").disabled = true;
+    }
+  };
+  stream.getVideoTracks().forEach(function (track) {
+    track.addEventListener("ended", gone);
+  });
+}
+
+function mixAudio(tracks) {
+  const ctx = new AudioContext();
+  const dest = ctx.createMediaStreamDestination();
+  tracks.forEach(function (track) {
+    ctx.createMediaStreamSource(new MediaStream([track])).connect(dest);
+  });
+  live.ctx = ctx;
+  return dest.stream.getAudioTracks()[0];
+}
+
+async function openMic() {
+  const mic = await navigator.mediaDevices.getUserMedia({
+    audio: deviceConstraint("mic-device"),
+    video: false
+  });
+  const track = mic.getAudioTracks()[0];
+  if (track) live.mic = track;
+  return track;
+}
+
+async function useCamera() {
+  if (!window.isSecureContext) {
+    throw new Error("open this page on http://127.0.0.1 or http://localhost");
+  }
+  await stopBroadcast();
+  stopPreview();
+  const audio = document.getElementById("mic-on").checked ? deviceConstraint("mic-device") : false;
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: deviceConstraint("cam-device"),
+    audio: audio
+  });
+  if (stream.getAudioTracks()[0]) live.mic = stream.getAudioTracks()[0];
+  setPreview(stream);
+  selectSource("cam-btn");
+  await fillDevices();
+  liveNote("");
+}
+
+async function captureDisplay() {
+  if (!window.isSecureContext) {
+    throw new Error("open this page on http://127.0.0.1 or http://localhost");
+  }
+  try {
+    return await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+  } catch (err) {
+    const name = err && err.name;
+    if (name === "NotSupportedError" || name === "NotAllowedError" || name === "AbortError") {
+      return navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+    }
+    throw err;
+  }
+}
+
+async function previewDisplay(display) {
+  const video = display.getVideoTracks()[0];
+  const sys = display.getAudioTracks()[0] || null;
+  const pieces = [];
+  if (sys) pieces.push(sys);
+  if (document.getElementById("mic-on").checked) {
+    try {
+      const mic = await openMic();
+      if (mic) pieces.push(mic);
+    } catch (err) {
+      liveNote(err.message || "microphone was not available");
+    }
+  }
+  const stream = new MediaStream();
+  if (video) stream.addTrack(video);
+  if (pieces.length === 1) stream.addTrack(pieces[0]);
+  if (pieces.length > 1) stream.addTrack(mixAudio(pieces));
+  setPreview(stream);
+}
+
+async function useScreen() {
+  await stopBroadcast();
+  stopPreview();
+  await previewDisplay(await captureDisplay());
+  selectSource("screen-btn");
+  liveNote("");
+}
+
+async function useArea() {
+  await stopBroadcast();
+  stopPreview();
+  await previewDisplay(await captureDisplay());
+  const mod = await import("/area-capture.js");
+  const preview = document.getElementById("preview");
+  areaPicker = mod.attachAreaPicker(preview, {
+    onChange: function (rect) { window.__areaRect = rect; }
+  });
+  live.area = true;
+  window.__areaRect = null;
+  selectSource("area-btn");
+  liveNote("Drag a rectangle on the preview, then Start.");
+}
+
+function h264Rank(codec) {
+  const line = codec.sdpFmtpLine || "";
+  if (line.indexOf("42e01f") >= 0) return 0;
+  if (line.indexOf("42001f") >= 0) return 1;
+  if (line.indexOf("4d001f") >= 0) return 2;
+  if (line.indexOf("640c1f") >= 0) return 3;
+  return 4;
+}
+
+function preferH264(pc) {
+  if (!window.RTCRtpSender || !RTCRtpSender.getCapabilities) return;
+  const caps = RTCRtpSender.getCapabilities("video");
+  if (!caps) return;
+  const h264 = caps.codecs.filter(function (codec) {
+    return codec.mimeType.toLowerCase() === "video/h264";
+  });
+  h264.sort(function (a, b) { return h264Rank(a) - h264Rank(b); });
+  if (!h264.length) return;
+  pc.getTransceivers().forEach(function (transceiver) {
+    const track = transceiver.sender && transceiver.sender.track;
+    if (track && track.kind === "video" && transceiver.setCodecPreferences) {
+      transceiver.setCodecPreferences(h264);
+    }
+  });
+}
+
+function waitIce(pc) {
+  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise(function (resolve) {
+    const timer = setTimeout(resolve, 2500);
+    pc.addEventListener("icegatheringstatechange", function done() {
+      if (pc.iceGatheringState === "complete") {
+        clearTimeout(timer);
+        pc.removeEventListener("icegatheringstatechange", done);
+        resolve();
+      }
+    });
+  });
+}
+
+async function goLive() {
+  const stream = live.stream;
+  if (!stream) throw new Error("pick a camera or a screen first");
+  let video = stream.getVideoTracks()[0];
+  if (!video) throw new Error("no video");
+  await stopBroadcast();
+  let audio = stream.getAudioTracks().filter(function (track) { return track.readyState === "live"; })[0] || null;
+  if (document.getElementById("mic-on").checked && !live.mic) {
+    try {
+      const mic = await openMic();
+      if (mic && audio && audio !== mic) audio = mixAudio([audio, mic]);
+      else if (mic) audio = mic;
+    } catch (err) {
+      liveNote(err.message || "microphone was not available");
+    }
+  }
+  if (live.mic) live.mic.enabled = document.getElementById("mic-on").checked;
+  if (live.area) {
+    const mod = await import("/area-capture.js");
+    const rect = areaPicker ? areaPicker.rect() : null;
+    const source = new MediaStream();
+    source.addTrack(video);
+    if (audio) source.addTrack(audio);
+    stopCrop();
+    const cropped = await mod.cropStream(source, rect, { fps: 30 });
+    live.cropped = cropped;
+    video = cropped.getVideoTracks()[0];
+    const croppedAudio = cropped.getAudioTracks()[0];
+    if (croppedAudio) audio = croppedAudio;
+    const settings = video && video.getSettings ? video.getSettings() : {};
+    window.__areaSize = { width: settings.width || 0, height: settings.height || 0 };
+    window.__areaRect = rect;
+  }
+  if (!video) throw new Error("no video");
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  live.pc = pc;
+  const outbound = live.cropped || stream;
+  pc.addTrack(video, outbound);
+  if (audio) pc.addTrack(audio, live.cropped ? outbound : new MediaStream([audio]));
+  preferH264(pc);
+  const sender = pc.getSenders().filter(function (item) {
+    return item.track && item.track.kind === "video";
+  })[0];
+  if (sender) {
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = 2500000;
+      await sender.setParameters(params);
+    } catch (err) {
+      // The browser applies a default bitrate when this call is rejected.
+    }
+  }
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await waitIce(pc);
+  const headers = { "content-type": "application/sdp", accept: "application/sdp" };
+  if (token) headers.authorization = "Bearer " + token;
+  const res = await fetch("/api/whip", {
+    method: "POST",
+    headers: headers,
+    body: pc.localDescription.sdp
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    pc.close();
+    live.pc = null;
+    let message = "request failed (" + res.status + ")";
+    try {
+      const data = JSON.parse(text);
+      if (data.error) message = data.error;
+    } catch (err) {
+      if (text) message = text;
+    }
+    throw new Error(message);
+  }
+  await pc.setRemoteDescription({ type: "answer", sdp: text });
+  document.getElementById("live-start").disabled = true;
+  document.getElementById("live-stop").disabled = false;
+  window.__streambotLive = "up";
+  liveNote("");
+}
+
+document.getElementById("cam-btn").addEventListener("click", function () {
+  useCamera().catch(function (err) {
+    window.__streambotLive = "error";
+    liveNote(err.message || "camera failed");
+  });
+});
+
+document.getElementById("screen-btn").addEventListener("click", function () {
+  useScreen().catch(function (err) {
+    window.__screenError = err.message || String(err);
+    window.__streambotLive = "error";
+    liveNote(window.__screenError);
+  });
+});
+
+document.getElementById("area-btn").addEventListener("click", function () {
+  useArea().catch(function (err) {
+    window.__streambotLive = "error";
+    liveNote(err.message || "area capture failed");
+  });
+});
+
+document.getElementById("mic-on").addEventListener("change", function () {
+  if (live.mic) live.mic.enabled = document.getElementById("mic-on").checked;
+});
+
+document.getElementById("live-start").addEventListener("click", function () {
+  goLive().catch(function (err) {
+    window.__streambotLive = "error";
+    liveNote(err.message || "start failed");
+  });
+});
+
+document.getElementById("live-stop").addEventListener("click", function () {
+  stopBroadcast().catch(function (err) { liveNote(err.message); });
+});
+
+if (!window.isSecureContext) {
+  liveNote("This page is not a secure context. Open http://127.0.0.1 or http://localhost.");
+}
 
 loadPresets();
 loop();

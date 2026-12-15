@@ -425,11 +425,12 @@ export function attachAreaPicker(preview, options) {
   }
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "sb-area-full";
+  button.className = "sb-btn sb-btn-secondary sb-btn-sm sb-area-full";
   button.textContent = "Full frame";
   overlay.append(selection, button);
   document.body.appendChild(overlay);
 
+  let committed = null;
   let current = null;
   let drag = null;
 
@@ -460,7 +461,8 @@ export function attachAreaPicker(preview, options) {
   const apply = (rect, metrics, notify) => {
     const full = evenSourceRect(null, metrics.videoWidth, metrics.videoHeight);
     const next = rect && rect.width >= 2 && rect.height >= 2 && !sameRect(rect, full) ? rect : null;
-    const changed = !sameRect(current, next);
+    const changed = !sameRect(committed, next);
+    committed = next;
     current = next;
     render();
     if (notify && changed) onChange(current);
@@ -681,9 +683,9 @@ function ensureStyle() {
   style.textContent = [
     ".sb-area-root{position:fixed;z-index:30;box-sizing:border-box;overflow:hidden;touch-action:none;user-select:none;cursor:crosshair}",
     ".sb-area-root *{box-sizing:border-box}",
-    ".sb-area-sel{position:absolute;z-index:1;border:1px solid #fff;outline:1px solid #111;box-shadow:0 0 0 9999px rgba(0,0,0,.45);touch-action:none}",
-    ".sb-area-handle{position:absolute;width:12px;height:12px;background:#fff;border:1px solid #111;transform:translate(-50%,-50%);touch-action:none}",
-    ".sb-area-full{position:absolute;z-index:2;top:6px;left:6px;font:13px sans-serif;padding:2px 8px;cursor:pointer}",
+    ".sb-area-sel{position:absolute;z-index:1;border:1px solid var(--text,#fff);outline:1px solid var(--bg,#111);box-shadow:0 0 0 9999px rgba(0,0,0,.45);touch-action:none}",
+    ".sb-area-handle{position:absolute;width:12px;height:12px;background:var(--text,#fff);border:1px solid var(--bg,#111);transform:translate(-50%,-50%);touch-action:none}",
+    ".sb-area-full{position:absolute;z-index:2;top:6px;left:6px}",
   ].join("");
   document.head.appendChild(style);
 }
