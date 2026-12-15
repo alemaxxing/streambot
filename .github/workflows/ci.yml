@@ -29,3 +29,20 @@ jobs:
         run: docker build -t streambot:ci .
       - name: Smoke test
         run: ./scripts/docker-smoke.sh streambot:ci
+
+  area-capture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Chrome
+        run: |
+          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get update
+          sudo apt-get install -y /tmp/chrome.deb
+      - name: Install test runner
+        run: npm ci
+      - name: Area capture tests
+        run: npm run test:area

@@ -37,6 +37,7 @@ pub(crate) fn router(
     };
     Router::new()
         .route("/", get(index))
+        .route("/area-capture.js", get(area_capture_js))
         .route("/api/status", get(status))
         .route("/api/events", get(events))
         .route("/api/presets", get(presets_index))
@@ -146,6 +147,16 @@ async fn index() -> impl IntoResponse {
             (header::CACHE_CONTROL, "no-store"),
         ],
         include_str!("dashboard.html"),
+    )
+}
+
+async fn area_capture_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("area-capture.js"),
     )
 }
 
@@ -411,6 +422,9 @@ struct RelayBody {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn token_compare_rejects_a_different_length_and_value() {
@@ -476,5 +490,67 @@ mod tests {
             preset: None,
         };
         assert_eq!(publish_url(&custom).unwrap(), "rtmp://127.0.0.1/live");
+    }
+
+    #[tokio::test]
+    async fn area_capture_route_serves_the_module() {
+        let dir = std::env::temp_dir().join(format!(
+            "streambot-area-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _clean = CleanDir(dir.clone());
+        let store = Arc::new(crate::store::Store::open(&dir).unwrap());
+        let relay = Arc::new(crate::status::RelaySwitch::new());
+        let board = Arc::new(crate::status::Board::new(Arc::clone(&relay)));
+        let app = router(store, board, relay, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut last = String::new();
+            for _ in 0..50 {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(mut stream) => {
+                        let req = format!(
+                            "GET /area-capture.js HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                        );
+                        stream.write_all(req.as_bytes()).await.unwrap();
+                        let mut buf = Vec::new();
+                        stream.read_to_end(&mut buf).await.unwrap();
+                        return String::from_utf8(buf).unwrap();
+                    }
+                    Err(err) => {
+                        last = err.to_string();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            panic!("area-capture.js did not accept a connection: {last}");
+        })
+        .await
+        .unwrap();
+        server.abort();
+        let head = response.split("\r\n\r\n").next().unwrap_or("");
+        assert!(response.starts_with("HTTP/1.1 200"), "status line: {head}");
+        assert!(
+            head.to_ascii_lowercase().contains("text/javascript"),
+            "headers: {head}"
+        );
+        assert!(response.contains("function cropStream"));
+        assert!(response.contains("function attachAreaPicker"));
+    }
+
+    struct CleanDir(std::path::PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }

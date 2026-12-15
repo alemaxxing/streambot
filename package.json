@@ -1,0 +1,11 @@
+{
+  "name": "streambot",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:area": "node --test tests/area-capture.test.mjs tests/area-capture.browser.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "26.2.0"
+  }
+}
