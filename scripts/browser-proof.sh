@@ -65,7 +65,7 @@ if [[ ! -d "$PLAY/node_modules/playwright" ]]; then
   npm install --prefix "$PLAY" playwright
 fi
 if sudo -n true >/dev/null 2>&1; then
-  sudo npx --prefix "$PLAY" playwright install-deps chromium
+  sudo env "PATH=$PATH" npx --prefix "$PLAY" playwright install-deps chromium
 fi
 npx --prefix "$PLAY" playwright install chromium
 
