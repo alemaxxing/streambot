@@ -78,3 +78,10 @@ jobs:
       - name: Install, build, and check
         working-directory: site
         run: npm ci && npm run build && npm run check
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check docs against the source
+        run: python3 scripts/check-docs.py

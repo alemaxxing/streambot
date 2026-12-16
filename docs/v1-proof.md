@@ -2,6 +2,8 @@
 
 Recorded 2026-12-15 on this machine, from `dev` at `dc42c4f`. `scripts/v1-proof.sh` runs steps 1–4 and the process half of step 6 against `cargo build --release`. The Docker section is the README walk (steps 5 and 7) and the container half of step 6.
 
+The status objects in the log below have no `ingest.source` and no `ingest.warnings`. The current snapshot includes both. `source` is `rtmp`, `browser`, or `null`. `warnings` is an array of strings. See [HTTP API](http-api.md).
+
 ## Results
 
 | Step | Result | Evidence |
