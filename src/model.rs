@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 /// A stream key or other credential. `Debug` and `Display` never show the value.
 #[derive(Clone, PartialEq, Eq)]
@@ -67,8 +68,10 @@ impl Destination {
 
     pub async fn resolve(&self) -> Result<SocketAddr, String> {
         let (host, port) = host_port(&self.url)?;
-        let mut addrs = tokio::net::lookup_host((host.as_str(), port))
+        let lookup = tokio::net::lookup_host((host.as_str(), port));
+        let mut addrs = tokio::time::timeout(Duration::from_secs(10), lookup)
             .await
+            .map_err(|_| format!("resolve {host} timed out"))?
             .map_err(|e| format!("resolve {host}: {e}"))?;
         addrs.next().ok_or_else(|| format!("no address for {host}"))
     }

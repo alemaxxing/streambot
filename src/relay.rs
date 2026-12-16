@@ -31,9 +31,9 @@ type SourceWatch = watch::Receiver<Option<Weak<Fanout>>>;
 
 type Meter = Arc<StdMutex<SlidingBytes>>;
 
-/// 1s, 2s, 4s, then 8s. `attempt` starts at 1.
+/// 1s, then 2s. A long outage is probed every 2s. `attempt` starts at 1.
 pub(crate) fn backoff_delay(attempt: u32) -> Duration {
-    let shift = attempt.saturating_sub(1).min(3);
+    let shift = attempt.saturating_sub(1).min(1);
     Duration::from_secs(1u64 << shift)
 }
 
@@ -134,7 +134,12 @@ impl Live {
             if self.ephemeral.iter().any(|running| running.dest == *dest) {
                 continue;
             }
-            let Some(running) = spawn_dest(dest.clone(), source.clone(), sources, None) else {
+            let Some(running) = spawn_dest(
+                dest.clone(),
+                source.clone(),
+                sources,
+                Some(Arc::clone(board)),
+            ) else {
                 continue;
             };
             self.ephemeral.push(running);
@@ -300,6 +305,17 @@ fn log_state(dest: &Destination, state: &ConnectionState, sink: &Option<StatusSi
     }
 }
 
+async fn dial(dest: &Destination) -> Result<TcpStream, String> {
+    let target = redact_stream_url(&dest.url);
+    let addr = dest.resolve().await?;
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("connect to {target} timed out"))?
+        .map_err(|e| format!("connect to {target}: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
 async fn forward(
     dest: &Destination,
     weak: &mut Weak<Fanout>,
@@ -311,19 +327,45 @@ async fn forward(
     if weak.upgrade().is_none() {
         return Ok(());
     }
-    let Some(first_key) = wait_for_keyframe(weak, packets).await? else {
-        return Ok(());
+    // Resolve and connect while waiting for the first keyframe. Media stays
+    // held until that keyframe, and a fast failure (bad name, refused port)
+    // is not stuck behind the keyframe wait. The join lives in its own block
+    // so the keyframe borrow ends before `pump` reads the same receiver.
+    let (mut tcp, first_key) = {
+        let dial = dial(dest);
+        tokio::pin!(dial);
+        let key_wait = wait_for_keyframe(weak, packets);
+        tokio::pin!(key_wait);
+        let mut tcp = None;
+        let mut first_key = None;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut dial, if tcp.is_none() => {
+                    tcp = Some(result?);
+                }
+                result = &mut key_wait, if first_key.is_none() => {
+                    first_key = Some(result?);
+                }
+            }
+            if matches!(first_key, Some(None)) {
+                return Ok(());
+            }
+            if tcp.is_some() && matches!(first_key, Some(Some(_))) {
+                break;
+            }
+        }
+        (
+            tcp.expect("dial finished"),
+            first_key
+                .expect("keyframe wait finished")
+                .expect("keyframe"),
+        )
     };
-    let addr = dest.resolve().await?;
-    let target = redact_stream_url(&dest.url);
-    let mut tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("connect to {target} timed out"))?
-        .map_err(|e| format!("connect to {target}: {e}"))?;
-    let _ = tcp.set_nodelay(true);
     let meter = sink.as_ref().map(|sink| &sink.meter);
     if dest.tls() {
         let host = dest.host()?;
+        let target = redact_stream_url(&dest.url);
         let mut tls = crate::tls::connect(&host, tcp)
             .await
             .map_err(|err| format!("connect to {target}: {err}"))?;
@@ -1213,12 +1255,10 @@ mod tests {
     }
 
     #[test]
-    fn backoff_caps_at_eight_seconds() {
+    fn backoff_probes_every_two_seconds_after_the_first() {
         assert_eq!(backoff_delay(1), Duration::from_secs(1));
         assert_eq!(backoff_delay(2), Duration::from_secs(2));
-        assert_eq!(backoff_delay(3), Duration::from_secs(4));
-        assert_eq!(backoff_delay(4), Duration::from_secs(8));
-        assert_eq!(backoff_delay(5), Duration::from_secs(8));
-        assert_eq!(backoff_delay(30), Duration::from_secs(8));
+        assert_eq!(backoff_delay(3), Duration::from_secs(2));
+        assert_eq!(backoff_delay(30), Duration::from_secs(2));
     }
 }
