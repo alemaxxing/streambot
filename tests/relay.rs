@@ -1285,8 +1285,8 @@ fn stream_keys_never_appear_in_trace_logs() {
         "stream key leaked in streambot logs\n{logs}"
     );
     assert!(
-        logs.contains(&format!("rtmp://127.0.0.1:{dead_port}/live")),
-        "dead destination url was not logged\n{logs}"
+        logs.contains("Can't reach the server. Check the URL and port."),
+        "dead destination error was not logged\n{logs}"
     );
     assert!(!logs.contains(&format!("/{dead_key}")) && !logs.contains(&format!("/{live_key}")));
     let context = format!("streambot:\n{logs}\npublish:\n{}", publisher.stderr());
@@ -2710,7 +2710,7 @@ fn a_missing_name_is_reported_without_waiting_for_a_keyframe() {
         if connecting.is_none() && log.contains("destination dest-1 connecting") {
             connecting = Some(Instant::now());
         }
-        if log.contains("Name or service not known") {
+        if log.contains("Can't find streambot-") {
             reported = Some(Instant::now());
             break;
         }
@@ -2753,7 +2753,7 @@ fn a_blackhole_hits_backoff_at_the_connect_timeout() {
         if connecting.is_none() && log.contains("destination dest-1 connecting") {
             connecting = Some(Instant::now());
         }
-        if timed_out.is_none() && log.contains("connect to rtmp://192.0.2.1:1935/live timed out") {
+        if timed_out.is_none() && log.contains("The server didn't answer") {
             timed_out = Some(Instant::now());
             break;
         }

@@ -1,4 +1,6 @@
-use crate::model::{redact_stream_url, scrub, ConnectionState, Destination};
+use crate::model::{
+    explain_destination_error, redact_stream_url, scrub, ConnectionState, Destination,
+};
 use crate::rtmp;
 use crate::session::{is_video_keyframe, is_video_sequence, Fanout, MediaKind, MediaPacket};
 use crate::status::{Board, SlidingBytes, StatusSink};
@@ -279,7 +281,7 @@ async fn drive(
                 break;
             }
             Err(error) => {
-                let error = scrub(&error, &dest.key);
+                let error = scrub(&explain_destination_error(&error), &dest.key);
                 if weak.upgrade().is_none() {
                     break;
                 }
@@ -310,8 +312,8 @@ async fn dial(dest: &Destination) -> Result<TcpStream, String> {
     let addr = dest.resolve().await?;
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
         .await
-        .map_err(|_| format!("connect to {target} timed out"))?
-        .map_err(|e| format!("connect to {target}: {e}"))?;
+        .map_err(|_| explain_destination_error(&format!("connect to {target} timed out")))?
+        .map_err(|e| explain_destination_error(&format!("connect to {target}: {e}")))?;
     let _ = tcp.set_nodelay(true);
     Ok(tcp)
 }
@@ -368,7 +370,7 @@ async fn forward(
         let target = redact_stream_url(&dest.url);
         let mut tls = crate::tls::connect(&host, tcp)
             .await
-            .map_err(|err| format!("connect to {target}: {err}"))?;
+            .map_err(|err| explain_destination_error(&format!("connect to {target}: {err}")))?;
         let (session, started) = open_session(&mut tls, dest, meter).await?;
         let (reader, writer) = tokio::io::split(tls);
         pump(
@@ -395,7 +397,9 @@ async fn open_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let remaining = rtmp::handshake(sock, PeerType::Client).await?;
+    let remaining = rtmp::handshake(sock, PeerType::Client)
+        .await
+        .map_err(|err| explain_destination_error(&err))?;
     let started = Instant::now();
     let mut config = ClientSessionConfig::new();
     config.tc_url = Some(dest.url.clone());
@@ -494,9 +498,9 @@ where
         tokio::select! {
             biased;
             read = reader.read(&mut buf) => {
-                let n = read.map_err(|e| format!("destination read: {e}"))?;
+                let n = read.map_err(|e| explain_destination_error(&format!("destination read: {e}")))?;
                 if n == 0 {
-                    return Err("destination closed".into());
+                    return Err(explain_destination_error("destination closed"));
                 }
                 let mut writer = writer.lock().await;
                 session = apply_input(&mut *writer, session, started, &buf[..n], meter).await?;
@@ -1063,10 +1067,12 @@ where
         }
         let read = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf))
             .await
-            .map_err(|_| "timed out waiting for the destination".to_string())?;
-        let n = read.map_err(|e| format!("destination read: {e}"))?;
+            .map_err(|_| explain_destination_error("timed out waiting for the destination"))?;
+        let n = read.map_err(|e| explain_destination_error(&format!("destination read: {e}")))?;
         if n == 0 {
-            return Err("destination closed before publish".into());
+            return Err(explain_destination_error(
+                "destination closed before publish",
+            ));
         }
         session = apply_input(sock, session, started, &buf[..n], meter).await?;
     }
@@ -1130,11 +1136,19 @@ where
             ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestRejected {
                 code,
                 ..
-            }) => return Err(format!("connect rejected ({code})")),
+            }) => {
+                return Err(explain_destination_error(&format!(
+                    "connect rejected ({code})"
+                )))
+            }
             ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected {
                 code,
                 ..
-            }) => return Err(format!("publish rejected ({code})")),
+            }) => {
+                return Err(explain_destination_error(&format!(
+                    "publish rejected ({code})"
+                )))
+            }
             ClientSessionResult::RaisedEvent(_)
             | ClientSessionResult::UnhandleableMessageReceived(_) => {}
         }
