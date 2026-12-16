@@ -1,4 +1,5 @@
 use crate::timeouts::IO;
+use serde::{Serialize, Serializer};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +40,105 @@ impl fmt::Debug for Secret {
 impl fmt::Display for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[redacted]")
+    }
+}
+
+/// Who is allowed to push into the fan-out. One of these is active at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    Rtmp,
+    Browser,
+}
+
+/// Id of a destination saved in the store.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StoredId(u64);
+
+impl StoredId {
+    pub fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for StoredId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Id of a destination passed with `--dest` or `STREAMBOT_DEST`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CliId(u64);
+
+impl CliId {
+    pub(crate) fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+impl fmt::Display for CliId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cli-{}", self.0)
+    }
+}
+
+/// Key for one destination on the status board.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DestId {
+    Stored(StoredId),
+    Cli(CliId),
+}
+
+impl DestId {
+    pub(crate) fn stored(raw: u64) -> Self {
+        Self::Stored(StoredId::new(raw))
+    }
+
+    pub(crate) fn cli(raw: u64) -> Self {
+        Self::Cli(CliId::new(raw))
+    }
+
+    pub(crate) fn as_stored(self) -> Option<StoredId> {
+        match self {
+            Self::Stored(id) => Some(id),
+            Self::Cli(_) => None,
+        }
+    }
+
+    pub(crate) fn as_cli(self) -> Option<CliId> {
+        match self {
+            Self::Cli(id) => Some(id),
+            Self::Stored(_) => None,
+        }
+    }
+
+    /// `1` is a saved id. `cli-1` is a command-line id.
+    pub(crate) fn parse_api(raw: &str) -> Result<Self, ()> {
+        if let Some(rest) = raw.strip_prefix("cli-") {
+            return Ok(Self::cli(parse_api_number(rest)?));
+        }
+        Ok(Self::stored(parse_api_number(raw)?))
+    }
+}
+
+fn parse_api_number(raw: &str) -> Result<u64, ()> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    raw.parse().map_err(|_| ())
+}
+
+impl Serialize for DestId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Stored(id) => serializer.serialize_u64(id.raw()),
+            Self::Cli(id) => serializer.serialize_str(&id.to_string()),
+        }
     }
 }
 
@@ -156,7 +256,7 @@ impl fmt::Debug for PublishUrl {
 /// Where one ingest is relayed. The URL is a [`PublishUrl`] and does not include the key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Destination {
-    id: u64,
+    id: DestId,
     name: String,
     url: PublishUrl,
     key: Secret,
@@ -177,7 +277,7 @@ impl fmt::Debug for Destination {
 
 impl Destination {
     pub(crate) fn try_new(
-        id: u64,
+        id: DestId,
         name: &str,
         url: PublishUrl,
         key: Secret,
@@ -196,12 +296,16 @@ impl Destination {
         })
     }
 
-    fn with_id(self, id: u64, name: &str) -> Result<Self, String> {
+    fn with_id(self, id: DestId, name: &str) -> Result<Self, String> {
         Self::try_new(id, name, self.url, self.key, self.enabled)
     }
 
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> DestId {
         self.id
+    }
+
+    pub fn stored_id(&self) -> Option<StoredId> {
+        self.id.as_stored()
     }
 
     pub fn name(&self) -> &str {
@@ -331,7 +435,8 @@ pub fn parse_destinations<'a>(
     let mut destinations = Vec::new();
     let mut legacy = false;
     for raw in raws {
-        let id = destinations.len() as u64 + 1;
+        let n = destinations.len() as u64 + 1;
+        let id = DestId::cli(n);
         let destination = if let Some((name, server)) = split_named(raw) {
             let url = PublishUrl::parse(server)?;
             let var = dest_key_var(name)?;
@@ -340,7 +445,7 @@ pub fn parse_destinations<'a>(
             Destination::try_new(id, name, url, Secret::new(key), true)?
         } else {
             legacy = true;
-            parse_destination(raw)?.with_id(id, &format!("dest-{id}"))?
+            parse_destination(raw)?.with_id(id, &format!("dest-{n}"))?
         };
         destinations.push(destination);
     }
@@ -356,7 +461,7 @@ pub fn parse_destinations<'a>(
 /// `rtmp://` or `rtmps://` `host[:port]/app/key`. The first path segment is the app.
 pub fn parse_destination(raw: &str) -> Result<Destination, String> {
     let (url, key) = split_keyed_url(raw)?;
-    Destination::try_new(1, "primary", url, Secret::new(key), true)
+    Destination::try_new(DestId::cli(1), "primary", url, Secret::new(key), true)
 }
 
 fn split_named(raw: &str) -> Option<(&str, &str)> {
@@ -694,7 +799,7 @@ mod tests {
         assert_eq!(keyed, "Put the server in Server and the key in Stream key.");
         assert!(!keyed.contains("topsecret"));
         let tls = Destination::try_new(
-            1,
+            DestId::stored(1),
             "edge",
             PublishUrl::parse("rtmps://live.example/app").unwrap(),
             Secret::new("topsecret"),
@@ -715,12 +820,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dests.len(), 2);
-        assert_eq!(dests[0].id(), 1);
+        assert_eq!(dests[0].id(), DestId::cli(1));
         assert_eq!(dests[0].name(), "dest-1");
         assert_eq!(dests[0].key().expose(), "one");
-        assert_eq!(dests[1].id(), 2);
+        assert_eq!(dests[1].id(), DestId::cli(2));
         assert_eq!(dests[1].url(), "rtmp://127.0.0.1:2/live");
         assert!(parse_destinations(std::iter::empty(), |_| None).is_err());
+        assert!(dests[0].stored_id().is_none());
+    }
+
+    #[test]
+    fn stored_and_cli_ids_serialize_as_different_json() {
+        let stored = DestId::stored(1);
+        let cli = DestId::cli(1);
+        assert_ne!(stored, cli);
+        assert_eq!(stored.as_stored().unwrap().raw(), 1);
+        assert!(cli.as_stored().is_none());
+        assert_eq!(serde_json::to_string(&stored).unwrap(), "1");
+        assert_eq!(serde_json::to_string(&cli).unwrap(), "\"cli-1\"");
+        assert_eq!(DestId::parse_api("1").unwrap(), stored);
+        assert_eq!(DestId::parse_api("cli-1").unwrap(), cli);
+        assert!(DestId::parse_api("cli-").is_err());
+        assert!(DestId::parse_api("nope").is_err());
     }
 
     #[test]

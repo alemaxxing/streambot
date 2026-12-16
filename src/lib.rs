@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
-pub use model::{parse_destinations, Destination, Secret};
+pub use model::{parse_destinations, CliId, DestId, Destination, Secret, StoredId};
 pub use store::{default_data_dir, Store};
 
 /// HTTP dashboard bind. A non-loopback address requires `token`.
@@ -102,6 +102,7 @@ pub async fn run(
         whip,
         listen_info,
         hosts,
+        ephemeral.clone(),
     );
     let dashboard_task = tokio::spawn(async move {
         if let Err(err) = axum::serve(

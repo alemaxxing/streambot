@@ -40,7 +40,7 @@ This origin check runs after the host check and before the token check. `GET` do
 
 A request that does not match a route returns 404 with an empty body. A known route with the wrong method returns 405.
 
-Validation errors from Stream Bot return JSON `{"error":"MESSAGE"}`. The status is 400 for a bad request, 404 when the destination id is unknown (`unknown destination ID`), and 500 when the store lock is poisoned. A body that is not JSON returns 400 and a plain text body that starts with `Failed to parse the request body as JSON`. A JSON object that is missing a required field returns 422 and a plain text body that starts with `Failed to deserialize the JSON body into the target type`. An id in the path that is not an integer returns 400 and a plain text body that starts with `Invalid URL:`.
+Validation errors from Stream Bot return JSON `{"error":"MESSAGE"}`. The status is 400 for a bad request, 404 when the destination id is unknown (`unknown destination ID`), and 500 when the store lock is poisoned. A body that is not JSON returns 400 and a plain text body that starts with `Failed to parse the request body as JSON`. A JSON object that is missing a required field returns 422 and a plain text body that starts with `Failed to deserialize the JSON body into the target type`. A path id `cli-N` returns 409 and JSON `{"error":"command-line destinations cannot be changed"}`. Any other id that is not an integer returns 400 and a plain text body that starts with `Invalid URL:`.
 
 Extra JSON fields are ignored.
 
@@ -124,11 +124,11 @@ curl -sS http://127.0.0.1:8080/api/status \
 | `audio is not AAC` | An audio tag's format is not AAC. |
 | `audio sample rate is not 44.1 or 48 kHz` | An AAC sequence header names another sample rate. |
 
-`destinations` is the saved list only. CLI destinations from `--dest` and `STREAMBOT_DEST` are not rows here. Each row is:
+`destinations` lists saved destinations, then command-line destinations from `--dest` and `STREAMBOT_DEST`. Each row is:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `id` | number | Saved id. The first saved destination is 1. |
+| `id` | number or string | A saved id is a number. The first saved destination is 1. A command-line id is `cli-` plus its number, for example `cli-1`. |
 | `name` | string | The name you set. |
 | `url` | string | Server URL with the port filled in. The stream key is not included. |
 | `enabled` | bool | The stored enabled flag. This stays as you set it when the relay is stopped. |
@@ -146,6 +146,8 @@ curl -sS http://127.0.0.1:8080/api/status \
 | `connecting` | A publisher is up and this destination is dialing, or it is waiting for the first keyframe. |
 | `live` | Bytes are being written. |
 | `backoff` | The last dial failed and the relay is waiting to try again. |
+
+Delete, enable, and key replacement accept a saved number. A `cli-N` id returns 409. The dashboard omits those buttons on a command-line row.
 
 `listen` is the RTMP address to paste into OBS. `host` is the bound address, or `127.0.0.1` when the bind is `0.0.0.0` or `::`. `port` is the bound port. `url` is `rtmp://` plus that host, the port, and `/live`. `key_required` is true when `--ingest-key` or `STREAMBOT_INGEST_KEY` is set. `key` is `live` when no ingest key is set. When an ingest key is set, `key` is omitted. The value is not in this object and not in `GET /api/events`.
 
@@ -250,7 +252,7 @@ The stored `url` is `rtmps://a.rtmps.youtube.com:443/live2`.
 
 ### DELETE /api/destinations/{id}
 
-Deletes that saved destination. Returns 204 with an empty body. An unknown id returns 404.
+Deletes that saved destination. Returns 204 with an empty body. An unknown id returns 404. A command-line id such as `cli-1` returns 409 `command-line destinations cannot be changed`.
 
 ```bash
 curl -sS -X DELETE http://127.0.0.1:8080/api/destinations/1
@@ -258,7 +260,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/api/destinations/1
 
 ### POST /api/destinations/{id}/enabled
 
-Body: `{"enabled":true}` or `{"enabled":false}`. Returns 204. The relay applies the change without a restart. An unknown id returns 404.
+Body: `{"enabled":true}` or `{"enabled":false}`. Returns 204. The relay applies the change without a restart. An unknown id returns 404. A command-line id returns 409 `command-line destinations cannot be changed`.
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/api/destinations/1/enabled \
@@ -268,7 +270,7 @@ curl -sS -X POST http://127.0.0.1:8080/api/destinations/1/enabled \
 
 ### POST /api/destinations/{id}/key
 
-Body: `{"key":"NEW"}`. Returns 204. An empty key returns 400 `stream key is empty`. An unknown id returns 404. The new key is encrypted and the previous ciphertext is replaced.
+Body: `{"key":"NEW"}`. Returns 204. An empty key returns 400 `stream key is empty`. An unknown id returns 404. A command-line id returns 409 `command-line destinations cannot be changed`. The new key is encrypted and the previous ciphertext is replaced.
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/api/destinations/1/key \
