@@ -56,6 +56,7 @@
         <button type="button" id="relay-btn" class="sb-btn sb-btn-ghost sb-btn-sm" data-relaying="1">Pause</button>
       </p>
     </div>
+    <p id="dest-empty" class="sb-dest-empty" hidden>No destinations yet. Add one below to start.</p>
     <form id="add" class="row sb-add" autocomplete="off">
       <label class="sb-field-label">Platform
         <select id="preset" class="sb-field" aria-label="Platform">
@@ -76,16 +77,7 @@
         <button type="submit" class="sb-btn sb-btn-secondary">Add</button>
       </div>
     </form>
-    <div class="sb-dest-scroll">
-    <table class="sb-destinations">
-      <thead>
-        <tr>
-          <th>Name</th><th>URL</th><th>Key</th><th>State</th><th>Bitrate</th><th>Last error</th><th>Enabled</th><th></th>
-        </tr>
-      </thead>
-      <tbody id="rows"></tbody>
-    </table>
-    </div>
+    <ul id="rows" class="sb-dests"></ul>
   </section>
 
   <div class="sb-go">
@@ -141,73 +133,71 @@ async function api(path, opts) {
   return data;
 }
 
-function cell(text, className) {
-  const td = document.createElement("td");
-  if (className) td.className = className;
-  td.textContent = text == null ? "" : String(text);
-  return td;
+function serverHost(url) {
+  const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(url || "");
+  return match ? match[1] : (url || "");
+}
+
+function pillClass(dest, relaying) {
+  if (!dest.enabled) return "sb-pill sb-pill-disabled";
+  if (!relaying) return "sb-pill sb-pill-stopped";
+  if (dest.state === "waiting_for_source") return "sb-pill sb-pill-waiting";
+  if (dest.state === "backoff") return "sb-pill sb-pill-error";
+  if (dest.state === "live") return "sb-pill sb-pill-live";
+  if (dest.state === "connecting") return "sb-pill sb-pill-connecting";
+  return "sb-pill";
 }
 
 function buildRows(status) {
-  const body = document.getElementById("rows");
-  body.replaceChildren();
-  if (!status.destinations.length) {
-    const tr = document.createElement("tr");
-    const td = cell("No destinations.", "");
-    td.colSpan = 8;
-    tr.append(td);
-    body.append(tr);
-    return;
-  }
+  const list = document.getElementById("rows");
+  const empty = document.getElementById("dest-empty");
+  list.replaceChildren();
+  const none = status.destinations.length === 0;
+  empty.hidden = !none;
+  list.hidden = none;
   status.destinations.forEach(function (dest) {
-    const tr = document.createElement("tr");
-    tr.id = "dest-" + dest.id;
-    const actions = document.createElement("td");
-    actions.className = "actions";
+    const row = document.createElement("li");
+    row.className = "sb-dest";
+    row.id = "dest-" + dest.id;
+    const pill = document.createElement("span");
+    pill.className = "sb-pill";
+    const main = document.createElement("div");
+    main.className = "sb-dest-main";
+    const name = document.createElement("span");
+    name.className = "sb-dest-name";
+    name.textContent = dest.name;
+    const host = document.createElement("span");
+    host.className = "sb-dest-url";
+    host.textContent = serverHost(dest.url);
+    host.title = dest.url || "";
+    main.append(name, host);
+    const rate = document.createElement("span");
+    rate.className = "sb-bitrate";
+    const actions = document.createElement("div");
+    actions.className = "sb-dest-actions";
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "toggle";
+    toggle.id = "dest-" + dest.id + "-toggle";
     toggle.addEventListener("click", function () {
       api("/api/destinations/" + dest.id + "/enabled", {
         method: "POST",
         body: JSON.stringify({ enabled: toggle.dataset.enabled !== "1" })
       }).catch(showError);
     });
-    const keyInput = document.createElement("input");
-    keyInput.type = "password";
-    keyInput.autocomplete = "off";
-    keyInput.placeholder = "new key";
-    keyInput.className = "new-key";
-    const replace = document.createElement("button");
-    replace.type = "button";
-    replace.textContent = "Replace key";
-    replace.addEventListener("click", function () {
-      const key = keyInput.value;
-      keyInput.value = "";
-      if (!key) return;
-      api("/api/destinations/" + dest.id + "/key", {
-        method: "POST",
-        body: JSON.stringify({ key: key })
-      }).catch(showError);
-    });
     const remove = document.createElement("button");
     remove.type = "button";
+    remove.className = "remove";
+    remove.id = "dest-" + dest.id + "-remove";
     remove.textContent = "Remove";
     remove.addEventListener("click", function () {
       api("/api/destinations/" + dest.id, { method: "DELETE" }).catch(showError);
     });
-    actions.append(toggle, keyInput, replace, remove);
-    tr.append(
-      cell(dest.name, "name"),
-      cell(dest.url, "url"),
-      cell(dest.key_set ? "set" : "missing", "key"),
-      cell("", "state"),
-      cell("", "bitrate"),
-      cell("", "error"),
-      cell("", "enabled"),
-      actions
-    );
-    body.append(tr);
+    actions.append(toggle, remove);
+    const error = document.createElement("p");
+    error.className = "sb-dest-error";
+    row.append(pill, main, rate, actions, error);
+    list.append(row);
   });
 }
 
@@ -234,22 +224,20 @@ function paint(status) {
     const row = document.getElementById("dest-" + dest.id);
     if (!row) return;
     const label = stateText(dest, status.relaying);
-    const stateCell = row.querySelector(".state");
-    stateCell.textContent = label;
-    let css = dest.state || "";
-    if (!dest.enabled) css = "disabled";
-    else if (!status.relaying) css = "stopped";
-    stateCell.className = "state " + css;
+    row.classList.toggle("is-disabled", !dest.enabled);
+    const pill = row.querySelector(".sb-pill");
+    pill.textContent = label;
+    pill.className = pillClass(dest, status.relaying);
     const sending = !!dest.enabled && !!status.relaying && dest.state === "live";
-    const rate = row.querySelector(".bitrate");
+    const rate = row.querySelector(".sb-bitrate");
     rate.textContent = sending ? formatLiveBitrate(dest.bitrate) : "\u2014";
     rate.classList.toggle("is-live", sending);
-    row.querySelector(".error").textContent = dest.last_error || "";
-    row.querySelector(".enabled").textContent = dest.enabled ? "yes" : "no";
-    row.querySelector(".key").textContent = dest.key_set ? "set" : "missing";
+    row.querySelector(".sb-dest-error").textContent = dest.last_error || "";
     const toggle = row.querySelector(".toggle");
     toggle.dataset.enabled = dest.enabled ? "1" : "0";
     toggle.textContent = dest.enabled ? "Disable" : "Enable";
+    toggle.setAttribute("aria-label", (dest.enabled ? "Turn off " : "Turn on ") + dest.name);
+    row.querySelector(".remove").setAttribute("aria-label", "Remove " + dest.name);
   });
 }
 

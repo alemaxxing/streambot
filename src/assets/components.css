@@ -312,8 +312,6 @@ body.sb-app input::placeholder {
 .sb-mono,
 .sb-bitrate,
 .sb-dest-url,
-body.sb-app td.url,
-body.sb-app td.bitrate,
 body.sb-app #server {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -396,7 +394,7 @@ body.sb-app #server {
 
 .sb-dest {
   display: grid;
-  grid-template-columns: 112px minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   gap: var(--space-3) var(--space-4);
   align-items: center;
   padding: 14px 0;
@@ -412,21 +410,46 @@ body.sb-app #server {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow: hidden;
 }
 
 .sb-dest-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 500;
 }
 
 .sb-dest-url {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
   color: var(--text-dim);
   font-size: 12px;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sb-dest-error {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
   color: var(--danger);
   font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.sb-dest-error:empty {
+  display: none;
+}
+
+.sb-dest-empty {
+  margin: var(--space-4) 0 0;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
 }
 
 .sb-dest.is-disabled .sb-dest-name,
@@ -447,6 +470,7 @@ body.sb-app #server {
 
 .sb-dest-actions {
   display: flex;
+  flex-wrap: nowrap;
   justify-content: flex-end;
   gap: 6px;
 }
@@ -482,10 +506,39 @@ body.sb-app #server {
   background: var(--danger-bg);
 }
 
-.sb-pill-disabled,
+.sb-pill-connecting {
+  color: var(--text-dim);
+  border-color: var(--line-strong);
+  background: transparent;
+}
+
+.sb-pill-waiting {
+  color: var(--text-dim);
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background: transparent;
+}
+
+.sb-pill-disabled {
+  color: var(--text-faint);
+  border-color: var(--line);
+  background: transparent;
+}
+
 .sb-pill-stopped {
   color: var(--text-faint);
   border-color: var(--line);
+  background: var(--bg-hover);
+}
+
+.sb-dest .sb-pill {
+  height: auto;
+  min-height: 22px;
+  min-width: 8.5rem;
+  padding: 2px 8px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  white-space: nowrap;
 }
 
 .sb-empty {
@@ -584,6 +637,7 @@ body.sb-app #server {
   .sb-bitrate { grid-column: 2; grid-row: 1; align-self: center; }
   .sb-dest-main { grid-column: 1 / -1; grid-row: 2; }
   .sb-dest-actions { grid-column: 1 / -1; grid-row: 3; }
+  .sb-dest-error { grid-column: 1 / -1; grid-row: 4; }
 }
 
 @media (forced-colors: active) {
@@ -846,120 +900,27 @@ body.sb-app #note:not(:empty) {
   font-size: var(--text-sm);
 }
 
-body.sb-app .sb-dest-scroll {
-  max-width: 100%;
-  overflow-x: auto;
-}
-
-body.sb-app table.sb-destinations {
-  width: 100%;
-  min-width: 640px;
-  border-collapse: separate;
-  border-spacing: 0;
-  background: transparent;
-  border: 0;
-  border-top: 1px solid var(--line);
-}
-
-body.sb-app table.sb-destinations th,
-body.sb-app table.sb-destinations td {
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  padding: 12px 10px;
-  text-align: left;
-  vertical-align: middle;
-  background: transparent;
-  color: var(--text);
-}
-
-body.sb-app table.sb-destinations tr:last-child td {
-  border-bottom: 0;
-}
-
-body.sb-app table.sb-destinations th {
-  color: var(--text-faint);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-body.sb-app td.url,
-body.sb-app td.error,
-body.sb-app td.bitrate,
 body.sb-app #server {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
+  color: var(--text-dim);
   overflow-wrap: anywhere;
 }
 
-body.sb-app #server,
-body.sb-app td.url {
-  color: var(--text-dim);
-}
-
-body.sb-app table.sb-destinations td.error {
-  color: var(--danger);
-}
-
-body.sb-app table.sb-destinations td.bitrate {
-  color: var(--text-faint);
-}
-
-body.sb-app table.sb-destinations td.bitrate.is-live {
-  color: var(--text);
-}
-
-body.sb-app td.state {
-  width: 1%;
-  white-space: nowrap;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--text-dim);
-}
-
-body.sb-app .state.live { color: var(--live); }
-body.sb-app .state.backoff { color: var(--danger); }
-body.sb-app .state.connecting,
-body.sb-app .state.waiting,
-body.sb-app .state.waiting_for_source { color: var(--text-dim); }
-body.sb-app .state.disabled,
-body.sb-app .state.stopped { color: var(--text-faint); }
-
-body.sb-app td[colspan] {
-  color: var(--text-dim);
-  text-align: center;
-  padding: 28px 16px;
-}
-
-body.sb-app .actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  justify-content: flex-end;
-}
-
-body.sb-app .actions button {
+body.sb-app .sb-dest-actions button {
   height: 30px;
   padding: 0 10px;
   font-size: var(--text-xs);
 }
 
-body.sb-app .actions input {
-  width: 108px;
-  flex: 0 1 108px;
-  min-height: 30px;
-}
-
-body.sb-app .actions button:last-child {
+body.sb-app .sb-dest-actions .remove {
   color: var(--danger);
   border-color: transparent;
   background: transparent;
 }
 
-body.sb-app .actions button:last-child:hover {
+body.sb-app .sb-dest-actions .remove:hover {
   background: var(--danger-bg);
 }
 
@@ -998,10 +959,5 @@ body.sb-app .sb-go:has(#live-stop:not(:disabled)) #live-start {
 
   body.sb-app .sb-go .sb-btn {
     width: 100%;
-  }
-
-  body.sb-app table.sb-destinations {
-    display: block;
-    overflow-x: auto;
   }
 }
