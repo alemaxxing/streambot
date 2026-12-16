@@ -1,7 +1,7 @@
 use crate::status::Board;
 use std::sync::{Arc, Mutex};
 
-pub use crate::model::SourceKind;
+pub(crate) use crate::model::SourceKind;
 
 struct Inner {
     kind: Option<SourceKind>,
@@ -9,30 +9,30 @@ struct Inner {
 }
 
 /// The single active ingest. The first [`SourceSlot::claim`] wins.
-pub struct SourceSlot {
+pub(crate) struct SourceSlot {
     inner: Mutex<Inner>,
 }
 
 /// Held by the publisher that won [`SourceSlot::claim`]. Drop frees the slot.
-pub struct Claim {
+pub(crate) struct Claim {
     slot: Arc<SourceSlot>,
     board: Arc<Board>,
     gen: u64,
 }
 
 impl SourceSlot {
-    pub fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner { kind: None, gen: 0 }),
         })
     }
 
-    pub fn kind(&self) -> Option<SourceKind> {
+    pub(crate) fn kind(&self) -> Option<SourceKind> {
         self.lock().kind
     }
 
     /// `None` when a source is already active. The caller rejects that attempt.
-    pub fn claim(self: &Arc<Self>, kind: SourceKind, board: &Arc<Board>) -> Option<Claim> {
+    pub(crate) fn claim(self: &Arc<Self>, kind: SourceKind, board: &Arc<Board>) -> Option<Claim> {
         let mut inner = self.lock();
         if inner.kind.is_some() {
             return None;

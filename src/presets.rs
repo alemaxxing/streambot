@@ -23,7 +23,7 @@ pub(crate) fn get(id: &str) -> Option<&'static Preset> {
 }
 
 /// The server that will be stored, with the default port filled in.
-pub(crate) fn normalized_url(preset: &Preset) -> Result<Option<String>, String> {
+pub(crate) fn normalized_url(preset: &Preset) -> Result<Option<String>, crate::model::ParseError> {
     preset.url.map(normalize_publish_url).transpose()
 }
 

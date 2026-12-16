@@ -60,7 +60,7 @@ Browser media uses the UDP port from `STREAMBOT_WHIP_UDP`. Signaling is `POST /a
 
 ## RTMPS
 
-Outbound RTMPS verifies the server certificate against the built-in public roots. `STREAMBOT_TLS_CA` adds PEM certificates from a file you choose. Verification is not optional. The file is read on the first RTMPS connection and reused until restart. Stream Bot does not send a client certificate.
+Outbound RTMPS verifies the server certificate against the built-in public roots. `STREAMBOT_TLS_CA` adds PEM certificates from a file you choose. Verification is not optional. The file is read at startup and reused until restart. A bad file aborts startup. Stream Bot does not send a client certificate.
 
 The operating system CA bundle, and the `ca-certificates` package in the image, are not that trust store.
 

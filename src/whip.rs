@@ -16,8 +16,11 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-pub enum WhipError {
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WhipError {
+    #[error("a publisher is already connected")]
     Busy,
+    #[error("{0}")]
     Bad(String),
 }
 
@@ -27,7 +30,7 @@ struct Running {
     task: JoinHandle<()>,
 }
 
-pub struct WhipHub {
+pub(crate) struct WhipHub {
     sock: Arc<UdpSocket>,
     port: u16,
     slot: Arc<SourceSlot>,
@@ -39,7 +42,7 @@ pub struct WhipHub {
 }
 
 impl WhipHub {
-    pub fn new(
+    pub(crate) fn new(
         sock: UdpSocket,
         slot: Arc<SourceSlot>,
         joins: mpsc::Sender<Weak<Fanout>>,
@@ -62,7 +65,7 @@ impl WhipHub {
         }))
     }
 
-    pub async fn start(
+    pub(crate) async fn start(
         self: &Arc<Self>,
         offer_sdp: &str,
         host: Option<&str>,
@@ -167,7 +170,7 @@ impl WhipHub {
         Ok(answer_for_chrome(&sdp))
     }
 
-    pub async fn stop(&self) -> bool {
+    pub(crate) async fn stop(&self) -> bool {
         let running = { self.lock().take() };
         let Some(running) = running else {
             return false;
@@ -227,7 +230,7 @@ fn build_rtc() -> Rtc {
 }
 
 /// Drop candidates whose address is not an IP. mDNS `.local` names are the usual case.
-pub fn usable_offer(sdp: &str) -> String {
+pub(crate) fn usable_offer(sdp: &str) -> String {
     let mut out = String::with_capacity(sdp.len());
     for line in sdp.split('\n') {
         let line = line.trim_end_matches('\r');
@@ -255,7 +258,7 @@ fn keep_line(line: &str) -> bool {
         .is_some()
 }
 
-pub fn candidate_ip(host: Option<&str>, advertise: Option<IpAddr>) -> IpAddr {
+pub(crate) fn candidate_ip(host: Option<&str>, advertise: Option<IpAddr>) -> IpAddr {
     if let Some(ip) = advertise {
         return ip;
     }
@@ -269,7 +272,7 @@ pub fn candidate_ip(host: Option<&str>, advertise: Option<IpAddr>) -> IpAddr {
 /// non-loopback Host, is used alone. A loopback page (127.0.0.1 or localhost)
 /// also advertises the machine's other interfaces: real Chrome does not gather
 /// 127.0.0.1, so a loopback-only answer never forms a candidate pair.
-pub fn host_candidates(host: Option<&str>, advertise: Option<IpAddr>) -> Vec<IpAddr> {
+pub(crate) fn host_candidates(host: Option<&str>, advertise: Option<IpAddr>) -> Vec<IpAddr> {
     if let Some(ip) = advertise {
         return vec![ip];
     }

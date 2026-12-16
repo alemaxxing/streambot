@@ -6,18 +6,18 @@ use tokio::sync::{broadcast, Notify};
 /// How many media packets a destination may have unread before it has lagged.
 /// Push never waits on a destination. A lagged destination drops to the next
 /// keyframe instead of stalling ingest or any other destination.
-pub const DEST_BUFFER: usize = 256;
+pub(crate) const DEST_BUFFER: usize = 256;
 
 /// One media message from the ingest, already a raw RTMP/FLV payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MediaPacket {
-    pub kind: MediaKind,
-    pub timestamp: u32,
-    pub payload: Bytes,
+pub(crate) struct MediaPacket {
+    pub(crate) kind: MediaKind,
+    pub(crate) timestamp: u32,
+    pub(crate) payload: Bytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaKind {
+pub(crate) enum MediaKind {
     Video,
     Audio,
     Script,
@@ -25,14 +25,14 @@ pub enum MediaKind {
 
 /// Codec sequence headers and the latest script-data tag for a publish.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Headers {
-    pub script: Option<MediaPacket>,
-    pub video_sequence: Option<MediaPacket>,
-    pub audio_sequence: Option<MediaPacket>,
+pub(crate) struct Headers {
+    pub(crate) script: Option<MediaPacket>,
+    pub(crate) video_sequence: Option<MediaPacket>,
+    pub(crate) audio_sequence: Option<MediaPacket>,
 }
 
 impl Headers {
-    pub fn note(&mut self, packet: &MediaPacket) {
+    pub(crate) fn note(&mut self, packet: &MediaPacket) {
         match packet.kind {
             MediaKind::Script => self.script = Some(packet.clone()),
             MediaKind::Video if is_video_sequence(&packet.payload) => {
@@ -46,7 +46,7 @@ impl Headers {
     }
 
     /// Metadata, then video sequence header, then audio sequence header.
-    pub fn prelude(&self) -> Vec<MediaPacket> {
+    pub(crate) fn prelude(&self) -> Vec<MediaPacket> {
         let mut packets = Vec::new();
         if let Some(packet) = &self.script {
             packets.push(packet.clone());
@@ -61,30 +61,30 @@ impl Headers {
     }
 }
 
-pub fn is_video_sequence(data: &[u8]) -> bool {
+pub(crate) fn is_video_sequence(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] & 0x0f == 7 && data[1] == 0
 }
 
-pub fn is_audio_sequence(data: &[u8]) -> bool {
+pub(crate) fn is_audio_sequence(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] >> 4 == 10 && data[1] == 0
 }
 
 /// An AVC keyframe that a destination can start (or restart) playback on.
 /// Sequence headers use the keyframe frame-type too, and those ride in the prelude.
-pub fn is_video_keyframe(data: &[u8]) -> bool {
+pub(crate) fn is_video_keyframe(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] >> 4 == 1 && data[0] & 0x0f == 7 && data[1] == 1
 }
 
 /// Fanout for one ingest publish. Each destination subscribes on its own.
-pub struct Fanout {
+pub(crate) struct Fanout {
     tx: broadcast::Sender<MediaPacket>,
-    pub headers: Mutex<Headers>,
+    pub(crate) headers: Mutex<Headers>,
     need_key: AtomicBool,
     key_notify: Arc<Notify>,
 }
 
 impl Fanout {
-    pub fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let (tx, _) = broadcast::channel(DEST_BUFFER);
         Arc::new(Self {
             tx,
@@ -96,24 +96,24 @@ impl Fanout {
 
     /// A destination is waiting on a keyframe. The browser source sends PLI.
     /// An RTMP publisher ignores this and keeps its own GOP.
-    pub fn request_keyframe(&self) {
+    pub(crate) fn request_keyframe(&self) {
         self.need_key.store(true, Ordering::Release);
         self.key_notify.notify_waiters();
     }
 
-    pub fn take_keyframe_request(&self) -> bool {
+    pub(crate) fn take_keyframe_request(&self) -> bool {
         self.need_key.swap(false, Ordering::AcqRel)
     }
 
-    pub fn keyframe_notify(&self) -> Arc<Notify> {
+    pub(crate) fn keyframe_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.key_notify)
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<MediaPacket> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<MediaPacket> {
         self.tx.subscribe()
     }
 
-    pub fn push(&self, packet: MediaPacket) {
+    pub(crate) fn push(&self, packet: MediaPacket) {
         self.headers.lock().expect("headers").note(&packet);
         let _ = self.tx.send(packet);
     }

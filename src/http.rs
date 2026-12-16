@@ -1,4 +1,4 @@
-use crate::model::{redact_stream_url, scrub, DestId, Destination, Secret, StoredId};
+use crate::model::{redact_stream_url, DestId, Destination, Secret, StoredId};
 use crate::presets;
 use crate::status::{Board, RelaySwitch, Snapshot};
 use crate::store::Store;
@@ -223,6 +223,17 @@ pub(crate) struct HostAllow {
     bound: String,
     names: Vec<String>,
     pinned: Vec<(String, u16)>,
+}
+
+pub(crate) fn validate_allowed_hosts(extra: &str) -> Result<(), String> {
+    for entry in extra.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        split_configured_host(entry)?;
+    }
+    Ok(())
 }
 
 impl HostAllow {
@@ -574,19 +585,17 @@ async fn add(
 ) -> Result<(StatusCode, Json<PublicDest>), ApiError> {
     let url = match publish_url(&body) {
         Ok(url) => url,
-        Err(err) => {
-            return Err(map_store(scrub(&err, &Secret::new(body.key.as_str()))));
-        }
+        Err(err) => return Err(map_input(err, &Secret::new(&body.key))),
     };
     let key = Secret::new(body.key);
-    let dest = match st.store.add(&body.name, &url, key.clone()) {
+    let dest = match st.store.add(&body.name, &url, key) {
         Ok(dest) => dest,
-        Err(err) => return Err(map_store(scrub(&err, &key))),
+        Err(err) => return Err(map_store(err)),
     };
     Ok((StatusCode::CREATED, Json(public_dest(&dest))))
 }
 
-fn publish_url(body: &AddBody) -> Result<String, String> {
+fn publish_url(body: &AddBody) -> Result<String, InputError> {
     let id = body
         .preset
         .as_deref()
@@ -595,19 +604,39 @@ fn publish_url(body: &AddBody) -> Result<String, String> {
     let Some(id) = id else {
         return required_url(body, "destination url");
     };
-    let preset = presets::get(id).ok_or_else(|| format!("unknown preset {id}"))?;
+    let preset = presets::get(id).ok_or_else(|| InputError::UnknownPreset(id.to_string()))?;
     match preset.url {
         Some(url) => Ok(url.to_string()),
         None => required_url(body, preset.server_label.unwrap_or("destination url")),
     }
 }
 
-fn required_url(body: &AddBody, label: &str) -> Result<String, String> {
+fn required_url(body: &AddBody, label: &str) -> Result<String, InputError> {
     let url = body.url.as_deref().unwrap_or("").trim();
     if url.is_empty() {
-        Err(format!("{label} is empty"))
+        Err(InputError::Empty(label.to_string()))
     } else {
         Ok(url.to_string())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum InputError {
+    #[error("unknown preset {0}")]
+    UnknownPreset(String),
+    #[error("{0} is empty")]
+    Empty(String),
+}
+
+impl InputError {
+    fn redact(self, key: &Secret) -> String {
+        let exposed = key.expose();
+        let text = self.to_string();
+        if exposed.is_empty() {
+            text
+        } else {
+            text.replace(exposed, "[redacted]")
+        }
     }
 }
 
@@ -716,22 +745,33 @@ fn public_dest(dest: &Destination) -> PublicDest {
     }
 }
 
-fn map_store(err: String) -> ApiError {
-    if err.starts_with("unknown destination") {
-        ApiError::NotFound(err)
-    } else if err.contains("lock poisoned") {
-        ApiError::Store(err)
-    } else {
-        ApiError::Bad(err)
+fn map_input(err: InputError, key: &Secret) -> ApiError {
+    ApiError::Bad(err.redact(key))
+}
+
+fn map_store(err: crate::store::Error) -> ApiError {
+    match err {
+        crate::store::Error::Unknown(id) => ApiError::NotFound(format!("unknown destination {id}")),
+        crate::store::Error::LockPoisoned => {
+            ApiError::Store("destination store lock poisoned".into())
+        }
+        other => ApiError::Bad(other.to_string()),
     }
 }
 
+#[derive(Debug, thiserror::Error)]
 enum ApiError {
+    #[error("{0}")]
     Bad(String),
+    #[error("{0}")]
     Conflict(String),
+    #[error("Invalid URL: destination id must be a number")]
     BadPath,
+    #[error("{0}")]
     Forbidden(String),
+    #[error("{0}")]
     NotFound(String),
+    #[error("{0}")]
     Store(String),
 }
 
@@ -853,10 +893,66 @@ struct RelayBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{ParseError, StoredId};
+    use crate::store::Error as StoreError;
     use axum::http::HeaderValue;
+    use axum::response::IntoResponse;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn error_variants_map_to_status_and_sentence() {
+        let rows = [
+            (
+                map_store(StoreError::Unknown(StoredId::new(9))),
+                StatusCode::NOT_FOUND,
+                "unknown destination 9",
+            ),
+            (
+                map_store(StoreError::LockPoisoned),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "destination store lock poisoned",
+            ),
+            (
+                map_store(StoreError::EmptyKey),
+                StatusCode::BAD_REQUEST,
+                "stream key is empty",
+            ),
+            (
+                map_store(StoreError::Parse(ParseError::Userinfo)),
+                StatusCode::BAD_REQUEST,
+                "Remove the user:password@ part from the server URL. Put the key in Stream key.",
+            ),
+            (
+                ApiError::BadPath,
+                StatusCode::BAD_REQUEST,
+                "Invalid URL: destination id must be a number",
+            ),
+            (
+                ApiError::Conflict(CLI_DEST_DENIED.into()),
+                StatusCode::CONFLICT,
+                "command-line destinations cannot be changed",
+            ),
+            (
+                ApiError::Forbidden("ingest key is only shown on loopback".into()),
+                StatusCode::FORBIDDEN,
+                "ingest key is only shown on loopback",
+            ),
+            (
+                map_input(
+                    InputError::UnknownPreset("pasted-key".into()),
+                    &Secret::new("pasted-key"),
+                ),
+                StatusCode::BAD_REQUEST,
+                "unknown preset [redacted]",
+            ),
+        ];
+        for (err, status, sentence) in rows {
+            assert_eq!(err.error(), sentence);
+            assert_eq!(err.into_response().status(), status);
+        }
+    }
 
     #[test]
     fn design_assets_are_linked_and_embedded() {
@@ -1009,7 +1105,7 @@ mod tests {
             key: "pasted-key".into(),
             preset: Some(" kick ".into()),
         };
-        let err = publish_url(&kick).unwrap_err();
+        let err = publish_url(&kick).unwrap_err().to_string();
         assert!(err.contains("Stream URL"), "{err}");
         assert!(!err.contains("pasted-key"), "{err}");
         assert!(publish_url(&AddBody {
@@ -1019,6 +1115,7 @@ mod tests {
             preset: Some("nope".into()),
         })
         .unwrap_err()
+        .to_string()
         .contains("unknown preset"));
         let custom = AddBody {
             name: "c".into(),

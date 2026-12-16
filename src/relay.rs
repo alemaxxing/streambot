@@ -1,18 +1,9 @@
-use crate::model::{
-    explain_destination_error, redact_stream_url, scrub, CliId, ConnectionState, Destination,
-    StoredId,
-};
+use crate::model::{redact_stream_url, scrub, CliId, Destination, Phase, StoredId};
 use crate::rtmp;
 use crate::session::{is_video_keyframe, is_video_sequence, Fanout, MediaKind, MediaPacket};
 use crate::status::{Board, SlidingBytes, StatusSink};
 use crate::store::Store;
 use crate::timeouts::{self, IO, WRITE, WRITE_STALL};
-use kodecs_rtmp::handshake::PeerType;
-use kodecs_rtmp::sessions::{
-    ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult,
-    PublishMode,
-};
-use kodecs_rtmp::time::RtmpTimestamp;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +23,103 @@ const DEFAULT_FRAME: u32 = 33;
 
 type SourceWatch = watch::Receiver<Option<Weak<Fanout>>>;
 
+/// A destination failure. `Display` is the sentence the dashboard shows.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PublishError {
+    #[error("Can't find {0}. Check the server URL.")]
+    Dns(String),
+    #[error("The server didn't answer. Check the server URL and port.")]
+    Silent,
+    #[error("Can't reach the server. Check the URL and port.")]
+    Refused,
+    #[error("The server stopped accepting the stream. Stream Bot is retrying.")]
+    Stopped,
+    #[error("The destination rejected the stream key. Check the key. Stream Bot keeps retrying.")]
+    Rejected,
+    #[error("The server refused the connection. Stream Bot is retrying.")]
+    ConnectRejected,
+    #[error("The server closed the secure connection. Check the key and server.")]
+    ClosedSecure,
+    #[error("destination write timed out")]
+    WriteTimeout,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for PublishError {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
+}
+
+impl From<&str> for PublishError {
+    fn from(text: &str) -> Self {
+        Self::Other(text.to_string())
+    }
+}
+
+impl From<crate::model::ResolveError> for PublishError {
+    fn from(err: crate::model::ResolveError) -> Self {
+        match err {
+            crate::model::ResolveError::Dns(host) => Self::Dns(host),
+        }
+    }
+}
+
+impl PublishError {
+    fn redact(self, key: &crate::model::Secret) -> Self {
+        match self {
+            Self::Dns(host) => Self::Dns(scrub(&host, key)),
+            Self::Other(text) => Self::Other(scrub(&text, key)),
+            other => other,
+        }
+    }
+
+    fn from_io(err: &std::io::Error, other: String) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::ConnectionRefused => Self::Refused,
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof => Self::Stopped,
+            std::io::ErrorKind::TimedOut => Self::Silent,
+            _ => Self::Other(other),
+        }
+    }
+
+    fn from_tls(target: &str, err: crate::tls::Error) -> Self {
+        match err {
+            crate::tls::Error::Timeout => Self::Silent,
+            crate::tls::Error::Handshake(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Self::ClosedSecure
+            }
+            crate::tls::Error::Handshake(io) => {
+                let other = format!("connect to {target}: tls handshake: {io}");
+                Self::from_io(&io, other)
+            }
+            other => Self::Other(format!("connect to {target}: {other}")),
+        }
+    }
+
+    fn from_handshake(err: crate::rtmp::HandshakeError) -> Self {
+        match err {
+            crate::rtmp::HandshakeError::Timeout => Self::Silent,
+            crate::rtmp::HandshakeError::PeerClosed => Self::Stopped,
+            crate::rtmp::HandshakeError::Read(io) => {
+                let other = format!("handshake read: {io}");
+                Self::from_io(&io, other)
+            }
+            crate::rtmp::HandshakeError::Write(io) => {
+                let other = format!("handshake write: {io}");
+                Self::from_io(&io, other)
+            }
+            crate::rtmp::HandshakeError::Protocol(text) => {
+                Self::Other(format!("handshake: {text}"))
+            }
+        }
+    }
+}
+
 type Meter = Arc<StdMutex<SlidingBytes>>;
 
 /// 1s, then 2s. A long outage is probed every 2s. `attempt` starts at 1.
@@ -46,10 +134,12 @@ pub(crate) async fn run(
     mut joins: mpsc::Receiver<Weak<Fanout>>,
     board: Arc<Board>,
     mut relayed: tokio::sync::watch::Receiver<bool>,
+    tls: crate::tls::Tls,
+    panic_dest: Option<String>,
 ) {
     let mut changes = store.subscribe();
     let (source_tx, source_rx) = watch::channel(None::<Weak<Fanout>>);
-    let mut live = Live::new(*relayed.borrow());
+    let mut live = Live::new(*relayed.borrow(), tls, panic_dest);
     loop {
         let relaying = *relayed.borrow();
         let current = source_rx.borrow().clone();
@@ -92,14 +182,18 @@ struct Live {
     stored: HashMap<StoredId, Running>,
     ephemeral: HashMap<CliId, Running>,
     relaying: bool,
+    tls: crate::tls::Tls,
+    panic_dest: Option<String>,
 }
 
 impl Live {
-    fn new(relaying: bool) -> Self {
+    fn new(relaying: bool, tls: crate::tls::Tls, panic_dest: Option<String>) -> Self {
         Self {
             stored: HashMap::new(),
             ephemeral: HashMap::new(),
             relaying,
+            tls,
+            panic_dest,
         }
     }
 
@@ -120,7 +214,7 @@ impl Live {
         sources: &SourceWatch,
         board: &Arc<Board>,
         relaying: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), PublishError> {
         if self.relaying != relaying {
             self.relaying = relaying;
             eprintln!(
@@ -145,13 +239,15 @@ impl Live {
                 source.clone(),
                 sources,
                 Some(Arc::clone(board)),
+                self.tls.clone(),
+                self.panic_dest.clone(),
             ) else {
                 continue;
             };
             self.ephemeral.insert(id, running);
         }
         self.stored.retain(|_, running| running.alive());
-        let desired = store.list()?;
+        let desired = store.list().map_err(|err| err.to_string())?;
         let stale: Vec<StoredId> = self
             .stored
             .iter()
@@ -169,7 +265,7 @@ impl Live {
             match desired.iter().find(|dest| dest.stored_id() == Some(id)) {
                 None => note(&running.dest, "removed"),
                 Some(next) if !next.enabled() => {
-                    note(&running.dest, &ConnectionState::Disabled.to_string());
+                    note(&running.dest, &Phase::Disabled.to_string());
                 }
                 Some(_) => {}
             }
@@ -187,6 +283,8 @@ impl Live {
                 source.clone(),
                 sources,
                 Some(Arc::clone(board)),
+                self.tls.clone(),
+                self.panic_dest.clone(),
             ) {
                 self.stored.insert(id, running);
             }
@@ -217,6 +315,8 @@ fn spawn_dest(
     source: Option<Weak<Fanout>>,
     sources: &SourceWatch,
     board: Option<Arc<Board>>,
+    tls: crate::tls::Tls,
+    panic_dest: Option<String>,
 ) -> Option<Running> {
     let weak = source?;
     weak.upgrade()?;
@@ -226,7 +326,7 @@ fn spawn_dest(
     let flag = Arc::clone(&alive);
     let stored = dest.clone();
     let handle = tokio::spawn(async move {
-        supervise(dest, weak, sources, sink, flag).await;
+        supervise(dest, weak, sources, sink, flag, tls, panic_dest).await;
     });
     Some(Running {
         dest: stored,
@@ -241,6 +341,8 @@ async fn supervise(
     sources: SourceWatch,
     sink: Option<StatusSink>,
     alive: Arc<AtomicBool>,
+    tls: crate::tls::Tls,
+    panic_dest: Option<String>,
 ) {
     let mut attempt = 0u32;
     loop {
@@ -255,9 +357,11 @@ async fn supervise(
             let weak = weak.clone();
             let sources = sources.clone();
             let sink = sink.clone();
+            let tls = tls.clone();
+            let panic_dest = panic_dest.clone();
             async move {
-                panic_for_test(&name);
-                drive(dest, weak, packets, sources, sink).await;
+                panic_for_test(&name, panic_dest.as_deref());
+                drive(dest, weak, packets, sources, sink, tls).await;
             }
         });
         match child.wait().await {
@@ -266,7 +370,7 @@ async fn supervise(
                 attempt = attempt.saturating_add(1);
                 let message = "destination task panicked";
                 eprintln!("streambot: destination {} {message}", dest.name());
-                let Ok(state) = ConnectionState::Connecting.fail(attempt, message) else {
+                let Ok(state) = Phase::Connecting.fail(attempt, message) else {
                     break;
                 };
                 log_state(&dest, &state, &sink);
@@ -288,8 +392,8 @@ async fn supervise(
 }
 
 #[cfg(any(debug_assertions, feature = "test-hooks"))]
-fn panic_for_test(name: &str) {
-    let Ok(target) = std::env::var("SB_TEST_PANIC_DEST") else {
+fn panic_for_test(name: &str, target: Option<&str>) {
+    let Some(target) = target else {
         return;
     };
     if target != name {
@@ -303,7 +407,7 @@ fn panic_for_test(name: &str) {
 }
 
 #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
-fn panic_for_test(_name: &str) {}
+fn panic_for_test(_name: &str, _target: Option<&str>) {}
 
 async fn drive(
     dest: Destination,
@@ -311,8 +415,9 @@ async fn drive(
     mut packets: broadcast::Receiver<MediaPacket>,
     mut sources: SourceWatch,
     sink: Option<StatusSink>,
+    tls: crate::tls::Tls,
 ) {
-    let mut state = ConnectionState::Connecting;
+    let mut state = Phase::Connecting;
     if !dest.enabled() {
         state = state.disable();
         log_state(&dest, &state, &sink);
@@ -347,6 +452,7 @@ async fn drive(
             &mut sources,
             &mut state,
             &sink,
+            &tls,
         )
         .await
         {
@@ -359,11 +465,11 @@ async fn drive(
                 break;
             }
             Err(error) => {
-                let error = scrub(&explain_destination_error(&error), dest.key());
+                let error = error.redact(dest.key()).to_string();
                 if weak.upgrade().is_none() {
                     continue;
                 }
-                if matches!(state, ConnectionState::Live { .. }) {
+                if matches!(state, Phase::Live { .. }) {
                     attempt = 0;
                 }
                 attempt = attempt.saturating_add(1);
@@ -378,20 +484,20 @@ async fn drive(
     }
 }
 
-fn log_state(dest: &Destination, state: &ConnectionState, sink: &Option<StatusSink>) {
+fn log_state(dest: &Destination, state: &Phase, sink: &Option<StatusSink>) {
     note(dest, &state.to_string());
     if let Some(sink) = sink {
         sink.set(state);
     }
 }
 
-async fn dial(dest: &Destination) -> Result<TcpStream, String> {
+async fn dial(dest: &Destination) -> Result<TcpStream, PublishError> {
     let target = redact_stream_url(dest.url());
     let addr = dest.resolve().await?;
     let tcp = tokio::time::timeout(IO, TcpStream::connect(addr))
         .await
-        .map_err(|_| explain_destination_error(&format!("connect to {target} timed out")))?
-        .map_err(|e| explain_destination_error(&format!("connect to {target}: {e}")))?;
+        .map_err(|_| PublishError::Silent)?
+        .map_err(|err| PublishError::from_io(&err, format!("connect to {target}: {err}")))?;
     let _ = tcp.set_nodelay(true);
     Ok(tcp)
 }
@@ -401,9 +507,10 @@ async fn forward(
     weak: &mut Weak<Fanout>,
     packets: &mut broadcast::Receiver<MediaPacket>,
     sources: &mut SourceWatch,
-    state: &mut ConnectionState,
+    state: &mut Phase,
     sink: &Option<StatusSink>,
-) -> Result<(), String> {
+    tls: &crate::tls::Tls,
+) -> Result<(), PublishError> {
     if weak.upgrade().is_none() {
         return Ok(());
     }
@@ -446,9 +553,9 @@ async fn forward(
     if dest.tls() {
         let host = dest.host();
         let target = redact_stream_url(dest.url());
-        let mut tls = crate::tls::connect(host, tcp)
+        let mut tls = crate::tls::connect(tls, host, tcp)
             .await
-            .map_err(|err| explain_destination_error(&format!("connect to {target}: {err}")))?;
+            .map_err(|err| PublishError::from_tls(&target, err))?;
         let (session, started) = open_session(&mut tls, dest, meter).await?;
         let (reader, writer) = tokio::io::split(tls);
         pump(
@@ -471,21 +578,19 @@ async fn open_session<S>(
     sock: &mut S,
     dest: &Destination,
     meter: Option<&Meter>,
-) -> Result<(ClientSessionAny, Instant), String>
+) -> Result<(rtmp::Outbound, Instant), PublishError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let remaining = rtmp::handshake(sock, PeerType::Client)
+    let remaining = rtmp::client_handshake(sock)
         .await
-        .map_err(|err| explain_destination_error(&err))?;
+        .map_err(PublishError::from_handshake)?;
     let started = Instant::now();
-    let mut config = ClientSessionConfig::new();
-    config.tc_url = Some(dest.url().to_string());
-    let mut session = ClientSessionAny::Disconnected(ClientSession::new(config));
+    let mut session = rtmp::Outbound::new(dest.url().to_string());
     if !remaining.is_empty() {
-        session = apply_input(sock, session, started, &remaining, meter).await?;
+        apply_input(sock, &mut session, started, &remaining, meter).await?;
     }
-    session = open_publish(sock, session, started, dest, meter).await?;
+    open_publish(sock, &mut session, started, dest, meter).await?;
     Ok((session, started))
 }
 
@@ -496,7 +601,7 @@ where
 async fn wait_for_keyframe(
     weak: &Weak<Fanout>,
     packets: &mut broadcast::Receiver<MediaPacket>,
-) -> Result<Option<MediaPacket>, String> {
+) -> Result<Option<MediaPacket>, PublishError> {
     ask_keyframe(weak);
     let deadline = tokio::time::sleep(timeouts::KEYFRAME);
     tokio::pin!(deadline);
@@ -510,7 +615,7 @@ async fn wait_for_keyframe(
                 if weak.upgrade().is_none() {
                     return Ok(None);
                 }
-                return Err(timeouts::keyframe_error());
+                return Err(timeouts::keyframe_error().into());
             }
             result = packets.recv() => {
                 match result {
@@ -528,17 +633,17 @@ async fn wait_for_keyframe(
 async fn pump<R, W>(
     mut reader: R,
     writer: W,
-    mut session: ClientSessionAny,
+    mut session: rtmp::Outbound,
     dest: &Destination,
     weak: &mut Weak<Fanout>,
     packets: &mut broadcast::Receiver<MediaPacket>,
     sources: &mut SourceWatch,
     started: Instant,
     meter: Option<&Meter>,
-    state: &mut ConnectionState,
+    state: &mut Phase,
     sink: &Option<StatusSink>,
     first_key: MediaPacket,
-) -> Result<(), String>
+) -> Result<(), PublishError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -591,14 +696,16 @@ where
         tokio::select! {
             biased;
             read = reader.read(&mut buf) => {
-                let n = read.map_err(|e| explain_destination_error(&format!("destination read: {e}")))?;
+                let n = read.map_err(|err| {
+                    PublishError::from_io(&err, format!("destination read: {err}"))
+                })?;
                 if n == 0 {
-                    return Err(explain_destination_error("destination closed"));
+                    return Err(PublishError::Stopped);
                 }
                 let mut writer = writer.lock().await;
-                session = apply_input(&mut *writer, session, started, &buf[..n], meter).await?;
-                if !matches!(session, ClientSessionAny::Publishing(_)) {
-                    return Err("destination ended the publish".into());
+                apply_input(&mut *writer, &mut session, started, &buf[..n], meter).await?;
+                if !session.is_publishing() {
+                    return Err(PublishError::Stopped);
                 }
             }
             done = write_one(&writer, &mut outgoing, meter), if outgoing.is_some() => {
@@ -615,7 +722,7 @@ where
                 }
             }
             _ = tokio::time::sleep(write_timeout.unwrap_or(WRITE_STALL)), if write_timeout.is_some() => {
-                return Err("destination write timed out".into());
+                return Err(PublishError::WriteTimeout);
             }
             incoming = packets.recv() => {
                 match incoming {
@@ -777,9 +884,9 @@ impl Outgoing {
 
 fn queue_media(
     outgoing: &mut Option<Outgoing>,
-    session: &mut ClientSessionAny,
+    session: &mut rtmp::Outbound,
     packet: &MediaPacket,
-) -> Result<(), String> {
+) -> Result<(), PublishError> {
     let bytes = encode_media(session, packet)?;
     if bytes.is_empty() {
         *outgoing = None;
@@ -795,7 +902,7 @@ async fn drive_now<W>(
     sock: &mut W,
     outgoing: &mut Option<Outgoing>,
     meter: Option<&Meter>,
-) -> Result<(), String>
+) -> Result<(), PublishError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -815,7 +922,7 @@ async fn write_one<W>(
     writer: &Mutex<W>,
     outgoing: &mut Option<Outgoing>,
     meter: Option<&Meter>,
-) -> Result<bool, String>
+) -> Result<bool, PublishError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -833,7 +940,7 @@ fn poll_outgoing<W>(
     outgoing: &mut Option<Outgoing>,
     meter: Option<&Meter>,
     cx: &mut Context<'_>,
-) -> Poll<Result<bool, String>>
+) -> Poll<Result<bool, PublishError>>
 where
     W: AsyncWrite + Unpin,
 {
@@ -853,21 +960,26 @@ where
         match Pin::new(&mut *sock).poll_write(cx, &buf.bytes[buf.pos..]) {
             Poll::Pending => {
                 if buf.progress.elapsed() > WRITE_STALL {
-                    return Poll::Ready(Err("destination write timed out".into()));
+                    return Poll::Ready(Err(PublishError::WriteTimeout));
                 }
                 if wrote {
                     return Poll::Ready(Ok(false));
                 }
                 return Poll::Pending;
             }
-            Poll::Ready(Ok(0)) => return Poll::Ready(Err("destination closed".into())),
+            Poll::Ready(Ok(0)) => return Poll::Ready(Err(PublishError::Stopped)),
             Poll::Ready(Ok(n)) => {
                 buf.pos += n;
                 buf.progress = Instant::now();
                 note_meter(meter, n);
                 wrote = true;
             }
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(format!("destination write: {err}"))),
+            Poll::Ready(Err(err)) => {
+                return Poll::Ready(Err(PublishError::from_io(
+                    &err,
+                    format!("destination write: {err}"),
+                )))
+            }
         }
     }
 }
@@ -1043,12 +1155,7 @@ impl OutStats {
     }
 
     /// Log about every 5s and refresh the live bitrate from bytes actually written.
-    fn report(
-        &mut self,
-        dest: &Destination,
-        state: &mut ConnectionState,
-        meter: Option<&Meter>,
-    ) -> bool {
+    fn report(&mut self, dest: &Destination, state: &mut Phase, meter: Option<&Meter>) -> bool {
         let Some(since) = self.since else {
             return false;
         };
@@ -1081,7 +1188,7 @@ fn meter_bps(meter: Option<&Meter>) -> u64 {
         .bits_per_sec()
 }
 
-fn mark_live(state: &mut ConnectionState, meter: Option<&Meter>) {
+fn mark_live(state: &mut Phase, meter: Option<&Meter>) {
     let bps = meter_bps(meter);
     if let Ok(next) = state.clone().live(bps) {
         *state = next;
@@ -1100,11 +1207,11 @@ fn starts_at_keyframe(packet: &MediaPacket) -> bool {
 
 async fn send_prelude<W>(
     sock: &mut W,
-    session: &mut ClientSessionAny,
+    session: &mut rtmp::Outbound,
     weak: &Weak<Fanout>,
     meter: Option<&Meter>,
     pace: &Pace,
-) -> Result<(), String>
+) -> Result<(), PublishError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -1115,8 +1222,8 @@ where
 fn prelude_bytes(
     weak: &Weak<Fanout>,
     pace: &Pace,
-    session: &mut ClientSessionAny,
-) -> Result<Vec<u8>, String> {
+    session: &mut rtmp::Outbound,
+) -> Result<Vec<u8>, PublishError> {
     let fanout = weak.upgrade().ok_or("publish ended")?;
     let prelude = fanout.headers.lock().expect("headers").prelude();
     drop(fanout);
@@ -1130,11 +1237,11 @@ fn prelude_bytes(
 
 async fn open_publish<S>(
     sock: &mut S,
-    mut session: ClientSessionAny,
+    session: &mut rtmp::Outbound,
     started: Instant,
     dest: &Destination,
     meter: Option<&Meter>,
-) -> Result<ClientSessionAny, String>
+) -> Result<(), PublishError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1142,133 +1249,76 @@ where
     let mut publish_sent = false;
     let mut buf = vec![0u8; 16 * 1024];
     loop {
-        if matches!(session, ClientSessionAny::Publishing(_)) {
-            return Ok(session);
+        if session.is_publishing() {
+            return Ok(());
         }
-        if matches!(session, ClientSessionAny::Disconnected(_)) && !connect_sent {
-            let bytes = send_connect(&mut session, dest.app(), started.elapsed())?;
+        if session.is_disconnected() && !connect_sent {
+            let bytes = session
+                .connect(dest.app(), started.elapsed())
+                .map_err(|err| PublishError::Other(err.to_string()))?;
             write_all(sock, &bytes, meter).await?;
             connect_sent = true;
             continue;
         }
-        if matches!(session, ClientSessionAny::Connected(_)) && !publish_sent {
+        if session.is_connected() && !publish_sent {
             let key = dest.key().expose().to_string();
-            let bytes = command_publish(&mut session, &key, started.elapsed())?;
+            let bytes = session
+                .publish(&key, started.elapsed())
+                .map_err(|err| PublishError::Other(err.to_string()))?;
             write_all(sock, &bytes, meter).await?;
             publish_sent = true;
             continue;
         }
         let read = tokio::time::timeout(IO, sock.read(&mut buf))
             .await
-            .map_err(|_| explain_destination_error("timed out waiting for the destination"))?;
-        let n = read.map_err(|e| explain_destination_error(&format!("destination read: {e}")))?;
+            .map_err(|_| PublishError::Silent)?;
+        let n =
+            read.map_err(|err| PublishError::from_io(&err, format!("destination read: {err}")))?;
         if n == 0 {
-            return Err(explain_destination_error(
-                "destination closed before publish",
-            ));
+            return Err(PublishError::Stopped);
         }
-        session = apply_input(sock, session, started, &buf[..n], meter).await?;
-    }
-}
-
-fn send_connect(
-    session: &mut ClientSessionAny,
-    app: &str,
-    elapsed: std::time::Duration,
-) -> Result<Vec<u8>, String> {
-    let ClientSessionAny::Disconnected(inner) = session else {
-        return Err("client session is not disconnected".into());
-    };
-    outbound(
-        inner
-            .request_connection(app.to_string(), elapsed)
-            .map_err(|e| e.to_string())?,
-    )
-}
-
-fn command_publish(
-    session: &mut ClientSessionAny,
-    key: &str,
-    elapsed: std::time::Duration,
-) -> Result<Vec<u8>, String> {
-    let ClientSessionAny::Connected(inner) = session else {
-        return Err("client session is not connected".into());
-    };
-    outbound(
-        inner
-            .request_publishing(key.to_string(), PublishMode::Live, elapsed)
-            .map_err(|e| e.to_string())?,
-    )
-}
-
-fn outbound(result: ClientSessionResult) -> Result<Vec<u8>, String> {
-    match result {
-        ClientSessionResult::OutboundResponse(packet) => Ok(packet.bytes),
-        _ => Ok(Vec::new()),
+        apply_input(sock, session, started, &buf[..n], meter).await?;
     }
 }
 
 async fn apply_input<W>(
     sock: &mut W,
-    session: ClientSessionAny,
+    session: &mut rtmp::Outbound,
     started: Instant,
     bytes: &[u8],
     meter: Option<&Meter>,
-) -> Result<ClientSessionAny, String>
+) -> Result<(), PublishError>
 where
     W: AsyncWrite + Unpin,
 {
-    let (session, results) = session
-        .handle_input(bytes, started.elapsed())
-        .map_err(|e| e.to_string())?;
-    for result in results {
-        match result {
-            ClientSessionResult::OutboundResponse(packet) => {
-                write_all(sock, &packet.bytes, meter).await?;
-            }
-            ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestRejected {
-                code,
-                ..
-            }) => {
-                return Err(explain_destination_error(&format!(
-                    "connect rejected ({code})"
-                )))
-            }
-            ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected {
-                code,
-                ..
-            }) => {
-                return Err(explain_destination_error(&format!(
-                    "publish rejected ({code})"
-                )))
-            }
-            ClientSessionResult::RaisedEvent(_)
-            | ClientSessionResult::UnhandleableMessageReceived(_) => {}
+    let feeds = session
+        .feed(bytes, started.elapsed())
+        .map_err(|err| PublishError::Other(err.to_string()))?;
+    for feed in feeds {
+        match feed {
+            rtmp::Feed::Bytes(bytes) => write_all(sock, &bytes, meter).await?,
+            rtmp::Feed::ConnectRejected => return Err(PublishError::ConnectRejected),
+            rtmp::Feed::PublishRejected => return Err(PublishError::Rejected),
         }
     }
-    Ok(session)
+    Ok(())
 }
 
-fn encode_media(session: &mut ClientSessionAny, packet: &MediaPacket) -> Result<Vec<u8>, String> {
-    let ClientSessionAny::Publishing(inner) = session else {
-        return Err("client session is not publishing".into());
-    };
-    let timestamp = RtmpTimestamp::new(packet.timestamp);
-    let result = match packet.kind {
-        MediaKind::Video => inner.publish_video_data(packet.payload.clone(), timestamp, false),
-        MediaKind::Audio => inner.publish_audio_data(packet.payload.clone(), timestamp, false),
-        MediaKind::Script => inner.publish_data(packet.payload.clone(), timestamp),
-    }
-    .map_err(|e| e.to_string())?;
-    outbound(result)
+fn encode_media(
+    session: &mut rtmp::Outbound,
+    packet: &MediaPacket,
+) -> Result<Vec<u8>, PublishError> {
+    session
+        .encode(packet)
+        .map_err(|err| PublishError::Other(err.to_string()))
 }
 
 async fn write_media<W>(
     sock: &mut W,
-    session: &mut ClientSessionAny,
+    session: &mut rtmp::Outbound,
     packet: &MediaPacket,
     meter: Option<&Meter>,
-) -> Result<(), String>
+) -> Result<(), PublishError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -1276,14 +1326,14 @@ where
     write_all(sock, &bytes, meter).await
 }
 
-async fn write_all<W>(sock: &mut W, bytes: &[u8], meter: Option<&Meter>) -> Result<(), String>
+async fn write_all<W>(sock: &mut W, bytes: &[u8], meter: Option<&Meter>) -> Result<(), PublishError>
 where
     W: AsyncWrite + Unpin,
 {
     tokio::time::timeout(WRITE, sock.write_all(bytes))
         .await
-        .map_err(|_| "destination write timed out".to_string())?
-        .map_err(|e| format!("destination write: {e}"))?;
+        .map_err(|_| PublishError::WriteTimeout)?
+        .map_err(|err| PublishError::from_io(&err, format!("destination write: {err}")))?;
     if let Some(meter) = meter {
         if !bytes.is_empty() {
             meter
@@ -1309,6 +1359,78 @@ mod tests {
         );
         assert!(!err.contains("super-secret-key"));
         assert!(err.contains("[redacted]"));
+    }
+
+    #[test]
+    fn publish_errors_are_plain_sentences_without_the_key() {
+        let key = "super-secret-key";
+        let secret = crate::model::Secret::new(key);
+        let rejected =
+            "The destination rejected the stream key. Check the key. Stream Bot keeps retrying.";
+        let silent = "The server didn't answer. Check the server URL and port.";
+        let stopped = "The server stopped accepting the stream. Stream Bot is retrying.";
+        let secure = "The server closed the secure connection. Check the key and server.";
+        let refused = "Can't reach the server. Check the URL and port.";
+        let cases = [
+            (
+                PublishError::Dns("cdn.example".into()),
+                "Can't find cdn.example. Check the server URL.",
+            ),
+            (PublishError::Rejected, rejected),
+            (PublishError::Silent, silent),
+            (PublishError::Stopped, stopped),
+            (PublishError::ClosedSecure, secure),
+            (PublishError::Refused, refused),
+            (
+                PublishError::ConnectRejected,
+                "The server refused the connection. Stream Bot is retrying.",
+            ),
+            (PublishError::WriteTimeout, "destination write timed out"),
+            (
+                PublishError::from_handshake(crate::rtmp::HandshakeError::Timeout),
+                silent,
+            ),
+            (
+                PublishError::from_handshake(crate::rtmp::HandshakeError::PeerClosed),
+                stopped,
+            ),
+            (
+                PublishError::from_tls("rtmps://127.0.0.1:9/live", crate::tls::Error::Timeout),
+                silent,
+            ),
+            (
+                PublishError::Other(timeouts::keyframe_error()),
+                "No keyframe from the source in 10s. Set OBS keyframe interval to 2s.",
+            ),
+        ];
+        for (err, want) in cases {
+            let got = err.redact(&secret);
+            assert_eq!(got.to_string(), want);
+            assert!(!got.to_string().contains(key));
+        }
+        let noisy = std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("Connection refused (os error 111) {key}"),
+        );
+        let got =
+            PublishError::from_io(&noisy, format!("connect to example: {key}")).redact(&secret);
+        assert_eq!(got.to_string(), refused);
+        assert!(!got.to_string().contains(key));
+        let eof = std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("close_notify {key} https://docs.rs/rustls"),
+        );
+        let got = PublishError::from_tls(
+            "rtmps://127.0.0.1:9/live",
+            crate::tls::Error::Handshake(eof),
+        )
+        .redact(&secret);
+        assert_eq!(got.to_string(), secure);
+        assert!(!got.to_string().contains(key));
+        assert!(!got.to_string().contains("docs.rs"));
+        assert!(!PublishError::WriteTimeout
+            .to_string()
+            .contains("didn't answer"));
     }
 
     #[test]
