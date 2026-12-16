@@ -28,42 +28,67 @@
   <section class="sb-card" aria-labelledby="source-title">
     <div class="sb-card-head">
       <h2 id="source-title">Source</h2>
-      <p class="hint">Camera, or a screen, window, or tab. Area crops that share. OBS can send RTMP to this machine instead.</p>
+      <p class="hint">Camera or screen. OBS sends RTMP to this machine.</p>
     </div>
     <div class="sb-sources" role="group" aria-label="Source">
       <button type="button" id="cam-btn" class="sb-btn" aria-pressed="false">Camera</button>
       <button type="button" id="screen-btn" class="sb-btn" aria-pressed="false">Screen</button>
       <button type="button" id="area-btn" class="sb-btn" aria-pressed="false">Area</button>
+      <button type="button" id="obs-btn" class="sb-btn" aria-pressed="false">OBS</button>
     </div>
-    <div class="sb-source-tools">
-      <label class="sb-field-label">Camera
-        <select id="cam-device" class="sb-field" aria-label="Camera"></select>
-      </label>
-      <label class="sb-field-label">Mic
-        <select id="mic-device" class="sb-field" aria-label="Microphone"></select>
-      </label>
-      <label class="sb-check"><input type="checkbox" id="mic-on" checked> Mic</label>
-    </div>
-    <div class="sb-preview">
-      <div class="sb-preview-stage" id="preview-stage">
-        <video id="preview" autoplay muted playsinline></video>
+    <div id="obs-panel" class="sb-obs" hidden>
+      <div class="sb-obs-row">
+        <span class="sb-obs-label">Server</span>
+        <code id="obs-server" class="sb-mono"></code>
+        <button type="button" id="obs-copy-server" class="sb-btn sb-btn-sm">Copy</button>
       </div>
+      <div class="sb-obs-row">
+        <span class="sb-obs-label">Stream key</span>
+        <code id="obs-key" class="sb-mono"></code>
+        <button type="button" id="obs-show-key" class="sb-btn sb-btn-sm" hidden>Show</button>
+        <button type="button" id="obs-copy-key" class="sb-btn sb-btn-sm">Copy</button>
+      </div>
+      <p id="obs-key-note" class="sb-obs-note" hidden>A stream key is required.</p>
+      <p class="sb-obs-note">H.264, 1280x720, 30 fps, 3.5 Mbps CBR, keyframe every 2s.</p>
     </div>
-    <p id="live-note"></p>
+    <div id="browser-source">
+      <button type="button" id="allow-media" class="sb-btn">Allow camera and mic</button>
+      <div id="device-menus" class="sb-source-tools" hidden>
+        <label class="sb-field-label">Camera
+          <select id="cam-device" class="sb-field" aria-label="Camera"></select>
+        </label>
+        <label class="sb-field-label">Microphone
+          <select id="mic-device" class="sb-field" aria-label="Microphone"></select>
+        </label>
+        <label class="sb-check"><input type="checkbox" id="mic-on" checked> Mic</label>
+      </div>
+      <div class="sb-preview">
+        <div class="sb-preview-stage is-empty" id="preview-stage">
+          <p id="preview-empty" class="sb-preview-empty">No source</p>
+          <video id="preview" autoplay muted playsinline></video>
+        </div>
+      </div>
+      <div class="sb-go" id="go-row">
+        <button type="button" id="live-start" class="sb-btn sb-btn-primary" disabled>Go live</button>
+        <p id="live-why">Pick a camera or screen first.</p>
+        <button type="button" id="live-stop" class="sb-btn sb-btn-danger" disabled>Stop</button>
+      </div>
+      <p id="live-note"></p>
+    </div>
   </section>
 
   <section class="sb-card" aria-labelledby="dest-title">
     <div class="sb-card-head sb-card-head-row">
       <h2 id="dest-title">Destinations</h2>
-      <p class="sb-relay">
+      <p class="sb-relay" id="relay-row" hidden>
         <button type="button" id="relay-btn" class="sb-btn sb-btn-ghost sb-btn-sm" data-relaying="1">Pause sending</button>
       </p>
     </div>
-    <p id="dest-empty" class="sb-dest-empty" hidden>No destinations yet. Add one below to start.</p>
+    <p id="dest-empty" class="sb-dest-empty" hidden>Add where you want to stream. YouTube is filled in; paste your stream key.</p>
     <form id="add" class="row sb-add" autocomplete="off">
       <label class="sb-field-label">Platform
         <select id="preset" class="sb-field" aria-label="Platform">
-          <option value="custom">Custom</option>
+          <option value="youtube" selected>YouTube</option>
         </select>
       </label>
       <label class="sb-field-label">Name
@@ -73,26 +98,36 @@
         <input id="url" class="sb-field sb-mono" required placeholder="rtmp://host:1935/app or rtmps://host/app" autocomplete="off">
         <span id="server" class="sb-server" hidden></span>
       </label>
-      <label class="sb-field-label">Stream key
-        <input id="key" class="sb-field" required type="password" placeholder="Stream key" autocomplete="off">
-      </label>
+      <div class="sb-field-label">
+        <span>Stream key</span>
+        <span class="sb-key-line">
+          <input id="key" class="sb-field" required type="password" placeholder="Stream key" autocomplete="off" aria-label="Stream key">
+          <a id="key-link" href="https://support.google.com/youtube/answer/2907883" target="_blank" rel="noopener noreferrer">Get stream key</a>
+        </span>
+      </div>
       <div class="sb-form-action">
         <button type="submit" class="sb-btn sb-btn-secondary">Add</button>
       </div>
     </form>
     <ul id="rows" class="sb-dests"></ul>
   </section>
-
-  <div class="sb-go">
-    <button type="button" id="live-start" class="sb-btn sb-btn-primary" disabled>Go live</button>
-    <button type="button" id="live-stop" class="sb-btn sb-btn-danger" disabled>Stop</button>
-  </div>
 </div>
 <script>
 let token = sessionStorage.getItem("streambot-token") || "";
 let rowSig = null;
 let presets = [];
 let filledName = "";
+let listenInfo = null;
+let shownKey = false;
+let addFocused = false;
+const KEY_LINKS = {
+  youtube: "https://support.google.com/youtube/answer/2907883",
+  twitch: "https://help.twitch.tv/s/article/twitch-stream-key-faq",
+  kick: "https://help.kick.com/en/articles/14994318-obs-or-streamlabs-not-connecting-to-kick",
+  x: "https://studio.x.com",
+  linkedin: "https://www.linkedin.com/help/linkedin/answer/a564446",
+  facebook: "https://www.facebook.com/help/587160588142067"
+};
 
 function tenthMbps(bits) {
   return Math.round((bits || 0) / 100000) / 10;
@@ -203,6 +238,12 @@ function buildRows(status) {
   const none = status.destinations.length === 0;
   empty.hidden = !none;
   list.hidden = none;
+  document.getElementById("relay-row").hidden = none;
+  if (none && !addFocused) {
+    addFocused = true;
+    const key = document.getElementById("key");
+    if (key) key.focus();
+  }
   status.destinations.forEach(function (dest) {
     const row = document.createElement("li");
     row.className = "sb-dest";
@@ -251,6 +292,10 @@ function buildRows(status) {
 
 function paint(status) {
   offline = false;
+  if (status.listen) {
+    listenInfo = status.listen;
+    paintObs();
+  }
   const overall = overallStatus(status);
   applyBadge(overall.text, overall.pill, false);
   let outTenths = 0;
@@ -371,6 +416,15 @@ function applyPreset() {
   const server = document.getElementById("server");
   const name = document.getElementById("name");
   document.getElementById("key").placeholder = preset.key_label || "stream key";
+  const link = document.getElementById("key-link");
+  const href = KEY_LINKS[preset.id] || "";
+  if (href) {
+    link.hidden = false;
+    link.href = href;
+  } else {
+    link.hidden = true;
+    link.removeAttribute("href");
+  }
   if (preset.url) {
     url.hidden = true;
     url.required = false;
@@ -395,7 +449,7 @@ function applyPreset() {
 
 async function loadPresets() {
   const select = document.getElementById("preset");
-  const previous = select.value || "custom";
+  const previous = select.value || "youtube";
   try {
     const data = await api("/api/presets");
     presets = (data && data.presets) || [];
@@ -412,8 +466,10 @@ async function loadPresets() {
   });
   if (presets.some(function (preset) { return preset.id === previous; })) {
     select.value = previous;
-  } else {
-    select.value = "custom";
+  } else if (presets.some(function (preset) { return preset.id === "youtube"; })) {
+    select.value = "youtube";
+  } else if (presets[0]) {
+    select.value = presets[0].id;
   }
   applyPreset();
 }
@@ -465,6 +521,13 @@ function liveNote(text) {
   document.getElementById("live-note").textContent = text || "";
 }
 
+function setGoEnabled(enabled) {
+  document.getElementById("live-start").disabled = !enabled;
+  const stop = document.getElementById("live-stop");
+  const why = document.getElementById("live-why");
+  why.hidden = !stop.disabled || enabled;
+}
+
 function syncStop(status) {
   const browserUp = !!(status && status.ingest && status.ingest.publishing && status.ingest.source === "browser");
   if (browserUp) sawBrowser = true;
@@ -474,10 +537,11 @@ function syncStop(status) {
     try { pc.close(); } catch (err) {}
     stopCrop();
     window.__streambotLive = "down";
-    document.getElementById("live-start").disabled = !live.stream;
     sawBrowser = false;
+    setGoEnabled(!!live.stream);
   }
   document.getElementById("live-stop").disabled = !(browserUp || live.pc);
+  setGoEnabled(!document.getElementById("live-start").disabled);
 }
 
 function displayVideo() {
@@ -520,14 +584,78 @@ async function fillDevices() {
   const devices = await navigator.mediaDevices.enumerateDevices();
   fillSelect("cam-device", devices.filter(function (device) { return device.kind === "videoinput"; }));
   fillSelect("mic-device", devices.filter(function (device) { return device.kind === "audioinput"; }));
+  document.getElementById("allow-media").hidden = true;
+  document.getElementById("device-menus").hidden = false;
 }
 
 function selectSource(id) {
-  ["cam-btn", "screen-btn", "area-btn"].forEach(function (item) {
+  ["cam-btn", "screen-btn", "area-btn", "obs-btn"].forEach(function (item) {
     const button = document.getElementById(item);
     const on = item === id;
     button.classList.toggle("is-selected", on);
     button.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+}
+
+function showBrowser() {
+  document.getElementById("obs-panel").hidden = true;
+  document.getElementById("browser-source").hidden = false;
+}
+
+function paintObs() {
+  if (!listenInfo) return;
+  document.getElementById("obs-server").textContent = listenInfo.url || "";
+  const keyEl = document.getElementById("obs-key");
+  const show = document.getElementById("obs-show-key");
+  const note = document.getElementById("obs-key-note");
+  if (listenInfo.key_required) {
+    show.hidden = false;
+    note.hidden = false;
+    if (!shownKey) keyEl.textContent = "••••••••";
+  } else {
+    show.hidden = true;
+    note.hidden = true;
+    shownKey = false;
+    keyEl.textContent = listenInfo.key || "";
+  }
+}
+
+function copyText(text) {
+  window.__copied = text;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).catch(function () {
+      return copyFallback(text);
+    });
+  }
+  return copyFallback(text);
+}
+
+function copyFallback(text) {
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.left = "-9999px";
+  document.body.append(area);
+  area.select();
+  const ok = document.execCommand("copy");
+  area.remove();
+  if (!ok) return Promise.reject(new Error("copy failed"));
+  return Promise.resolve();
+}
+
+function markCopied(button) {
+  const prev = button.textContent;
+  button.textContent = "Copied";
+  setTimeout(function () { button.textContent = prev; }, 1200);
+}
+
+function ingestKeyText() {
+  if (!listenInfo || !listenInfo.key_required) {
+    return Promise.resolve(listenInfo && listenInfo.key ? listenInfo.key : "");
+  }
+  return api("/api/ingest-key").then(function (data) {
+    return data && data.key ? data.key : "";
   });
 }
 
@@ -557,7 +685,10 @@ function stopPreview() {
   live.mic = null;
   live.ctx = null;
   document.getElementById("preview").srcObject = null;
-  document.getElementById("live-start").disabled = true;
+  const stage = document.getElementById("preview-stage");
+  stage.classList.add("is-empty");
+  document.getElementById("preview-empty").hidden = false;
+  setGoEnabled(false);
 }
 
 async function stopBroadcast() {
@@ -575,18 +706,20 @@ async function stopBroadcast() {
     if (!offlineError(err)) liveNote(err.message || "request failed");
   }
   document.getElementById("live-stop").disabled = true;
-  document.getElementById("live-start").disabled = !live.stream;
   window.__streambotLive = "down";
+  setGoEnabled(!!live.stream);
 }
 
 function setPreview(stream) {
   live.stream = stream;
   document.getElementById("preview").srcObject = stream;
-  document.getElementById("live-start").disabled = !stream.getVideoTracks().length;
+  const stage = document.getElementById("preview-stage");
+  const empty = !stream.getVideoTracks().length;
+  stage.classList.toggle("is-empty", empty);
+  document.getElementById("preview-empty").hidden = !empty;
+  setGoEnabled(!empty);
   const gone = function () {
-    if (live.stream === stream) {
-      document.getElementById("live-start").disabled = true;
-    }
+    if (live.stream === stream) setGoEnabled(false);
   };
   stream.getVideoTracks().forEach(function (track) {
     track.addEventListener("ended", gone);
@@ -641,6 +774,7 @@ async function useCamera() {
   if (!window.isSecureContext) {
     throw new Error("open this page on http://127.0.0.1 or http://localhost");
   }
+  showBrowser();
   await stopBroadcast();
   stopPreview();
   const audio = document.getElementById("mic-on").checked ? deviceConstraint("mic-device") : false;
@@ -692,6 +826,7 @@ async function previewDisplay(display) {
 }
 
 async function useScreen() {
+  showBrowser();
   await stopBroadcast();
   stopPreview();
   await previewDisplay(await captureDisplay());
@@ -701,6 +836,7 @@ async function useScreen() {
 }
 
 async function useArea() {
+  showBrowser();
   await stopBroadcast();
   stopPreview();
   await previewDisplay(await captureDisplay());
@@ -855,11 +991,64 @@ async function goLive() {
   }
   await pc.setRemoteDescription({ type: "answer", sdp: text });
   window.__streambotPc = pc;
-  document.getElementById("live-start").disabled = true;
   document.getElementById("live-stop").disabled = false;
   window.__streambotLive = "up";
+  setGoEnabled(false);
   liveNote("");
 }
+
+document.getElementById("allow-media").addEventListener("click", function () {
+  useCamera().catch(function (err) {
+    window.__streambotLive = "error";
+    liveNote(err.message || "camera failed");
+  });
+});
+
+document.getElementById("obs-btn").addEventListener("click", function () {
+  stopBroadcast().then(function () {
+    stopPreview();
+    selectSource("obs-btn");
+    document.getElementById("browser-source").hidden = true;
+    document.getElementById("obs-panel").hidden = false;
+    paintObs();
+  }).catch(function (err) {
+    liveNote(err.message || "could not switch to OBS");
+  });
+});
+
+document.getElementById("obs-copy-server").addEventListener("click", function () {
+  const button = this;
+  const text = (listenInfo && listenInfo.url) || document.getElementById("obs-server").textContent || "";
+  copyText(text).then(function () { markCopied(button); }).catch(function (err) {
+    liveNote(err.message || "copy failed");
+  });
+});
+
+document.getElementById("obs-copy-key").addEventListener("click", function () {
+  const button = this;
+  ingestKeyText().then(function (key) {
+    return copyText(key).then(function () { markCopied(button); });
+  }).catch(function (err) {
+    liveNote(err.message || "copy failed");
+  });
+});
+
+document.getElementById("obs-show-key").addEventListener("click", function () {
+  const button = this;
+  if (shownKey) {
+    shownKey = false;
+    document.getElementById("obs-key").textContent = "••••••••";
+    button.textContent = "Show";
+    return;
+  }
+  ingestKeyText().then(function (key) {
+    shownKey = true;
+    document.getElementById("obs-key").textContent = key;
+    button.textContent = "Hide";
+  }).catch(function (err) {
+    liveNote(err.message || "could not show the stream key");
+  });
+});
 
 document.getElementById("cam-btn").addEventListener("click", function () {
   useCamera().catch(function (err) {

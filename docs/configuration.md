@@ -104,6 +104,8 @@ Same as `--listen`. The default when unset is `127.0.0.1:1935`. The Docker image
 
 Same as `--ingest-key`. Unset means no ingest key. A value that is empty or only whitespace means no key. The Docker image does not set this variable. The process exits if the image bind is left on `0.0.0.0:1935` and this variable is empty.
 
+When this key is set, `/api/status` and `/api/events` set `listen.key_required` to true and omit `listen.key`. `GET /api/ingest-key` returns the key only when the TCP peer is a loopback address. When the key is unset, `listen.key` is `live`.
+
 ### STREAMBOT_HTTP
 
 Same as `--http`. The default when unset is `127.0.0.1:8080`. The Docker image sets `0.0.0.0:8080`, so the image requires `STREAMBOT_DASHBOARD_TOKEN`.

@@ -3,7 +3,7 @@ use crate::presets;
 use crate::status::{Board, RelaySwitch, Snapshot};
 use crate::store::Store;
 use crate::whip::{WhipError, WhipHub};
-use axum::extract::{Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -14,6 +14,7 @@ use bytes::Bytes;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,80 @@ struct AppState {
     relay: Arc<RelaySwitch>,
     token: Option<Arc<str>>,
     whip: Arc<WhipHub>,
+    listen: ListenInfo,
+}
+
+/// Ingest address the dashboard tells OBS to paste.
+///
+/// `secret` is set only when an ingest key is configured. Status and the
+/// event stream omit that value. [`ListenInfo::reveal`] returns it for a
+/// loopback peer.
+#[derive(Clone)]
+pub(crate) struct ListenInfo {
+    host: String,
+    port: u16,
+    url: String,
+    key_required: bool,
+    public_key: String,
+    secret: Option<Secret>,
+}
+
+impl ListenInfo {
+    pub(crate) fn from_bound(addr: SocketAddr, secret: Option<Secret>) -> Self {
+        let host = paste_host(addr.ip());
+        let port = addr.port();
+        let url = paste_url(&host, port);
+        let key_required = secret.as_ref().is_some_and(|key| !key.expose().is_empty());
+        Self {
+            host,
+            port,
+            url,
+            key_required,
+            public_key: "live".into(),
+            secret: if key_required { secret } else { None },
+        }
+    }
+
+    fn body(&self) -> ListenBody {
+        ListenBody {
+            host: self.host.clone(),
+            port: self.port,
+            url: self.url.clone(),
+            key_required: self.key_required,
+            key: if self.key_required {
+                None
+            } else {
+                Some(self.public_key.clone())
+            },
+        }
+    }
+
+    fn reveal(&self) -> String {
+        match &self.secret {
+            Some(secret) if self.key_required => secret.expose().to_string(),
+            _ => self.public_key.clone(),
+        }
+    }
+}
+
+fn paste_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => "127.0.0.1".into(),
+        other => other.to_string(),
+    }
+}
+
+fn paste_url(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("rtmp://[{host}]:{port}/live")
+    } else {
+        format!("rtmp://{host}:{port}/live")
+    }
+}
+
+fn peer_may_see_ingest_key(peer: IpAddr) -> bool {
+    peer.is_loopback()
 }
 
 pub(crate) fn router(
@@ -32,6 +107,7 @@ pub(crate) fn router(
     relay: Arc<RelaySwitch>,
     token: Option<String>,
     whip: Arc<WhipHub>,
+    listen: ListenInfo,
 ) -> Router {
     let state = AppState {
         store,
@@ -39,6 +115,7 @@ pub(crate) fn router(
         relay,
         token: token.map(Arc::<str>::from),
         whip,
+        listen,
     };
     Router::new()
         .route("/", get(index))
@@ -47,6 +124,7 @@ pub(crate) fn router(
         .route("/assets/{*path}", get(asset))
         .route("/api/status", get(status))
         .route("/api/events", get(events))
+        .route("/api/ingest-key", get(ingest_key))
         .route("/api/presets", get(presets_index))
         .route("/api/destinations", get(list).post(add))
         .route("/api/destinations/{id}", axum::routing::delete(remove))
@@ -239,6 +317,23 @@ async fn status(State(st): State<AppState>) -> Result<impl IntoResponse, ApiErro
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(snap)))
 }
 
+async fn ingest_key(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !peer_may_see_ingest_key(peer.ip()) {
+        return Err(ApiError::Forbidden(
+            "ingest key is only shown on loopback".into(),
+        ));
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(IngestKeyBody {
+            key: st.listen.reveal(),
+        }),
+    ))
+}
+
 async fn list(State(st): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let destinations = st.store.list().map_err(map_store)?;
     Ok((
@@ -282,9 +377,12 @@ struct Tick {
     first: bool,
 }
 
-fn current(st: &AppState) -> Result<Snapshot, ApiError> {
+fn current(st: &AppState) -> Result<StatusBody, ApiError> {
     let destinations = st.store.list().map_err(map_store)?;
-    Ok(st.board.snapshot(&destinations))
+    Ok(StatusBody {
+        snap: st.board.snapshot(&destinations),
+        listen: st.listen.body(),
+    })
 }
 
 fn json_string(text: &str) -> String {
@@ -452,6 +550,7 @@ fn map_store(err: String) -> ApiError {
 
 enum ApiError {
     Bad(String),
+    Forbidden(String),
     NotFound(String),
     Store(String),
 }
@@ -459,7 +558,10 @@ enum ApiError {
 impl ApiError {
     fn error(&self) -> &str {
         match self {
-            Self::Bad(error) | Self::NotFound(error) | Self::Store(error) => error,
+            Self::Bad(error)
+            | Self::Forbidden(error)
+            | Self::NotFound(error)
+            | Self::Store(error) => error,
         }
     }
 }
@@ -468,6 +570,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self {
             ApiError::Bad(_) => StatusCode::BAD_REQUEST,
+            ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -484,6 +587,28 @@ impl IntoResponse for ApiError {
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
+}
+
+#[derive(Serialize)]
+struct StatusBody {
+    #[serde(flatten)]
+    snap: Snapshot,
+    listen: ListenBody,
+}
+
+#[derive(Serialize)]
+struct ListenBody {
+    host: String,
+    port: u16,
+    url: String,
+    key_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+}
+
+#[derive(Serialize)]
+struct IngestKeyBody {
+    key: String,
 }
 
 #[derive(Serialize)]
@@ -569,7 +694,15 @@ mod tests {
         assert!(page.contains("id=\"cam-btn\""));
         assert!(page.contains("id=\"live-start\""));
         assert!(page.contains("id=\"area-btn\""));
+        assert!(page.contains("id=\"obs-btn\""));
+        assert!(page.contains("Allow camera and mic"));
+        assert!(page.contains(">No source<"));
+        assert!(page.contains("Pick a camera or screen first."));
+        assert!(page.contains("Get stream key"));
+        assert!(page.contains("value=\"youtube\""));
+        assert!(page.contains("YouTube is filled in; paste your stream key."));
         assert!(!page.contains("a.rtmps.youtube.com"));
+        assert!(!page.contains("rtmp://127.0.0.1:1935/live"));
         let mark = include_str!("assets/logos/option-3-mark.svg");
         assert!(mark.contains("Stream Bot"));
         let license = include_str!("assets/fonts/OFL.txt");
@@ -666,6 +799,107 @@ mod tests {
         assert_eq!(publish_url(&custom).unwrap(), "rtmp://127.0.0.1/live");
     }
 
+    #[test]
+    fn status_omits_a_required_ingest_key_and_names_the_bound_port() {
+        let secret = "ingest-hidden-key-44c0aa19";
+        let locked =
+            ListenInfo::from_bound("0.0.0.0:1935".parse().unwrap(), Some(Secret::new(secret)));
+        let json = serde_json::to_string(&locked.body()).unwrap();
+        assert!(json.contains("\"key_required\":true"), "{json}");
+        assert!(json.contains("rtmp://127.0.0.1:1935/live"), "{json}");
+        assert!(!json.contains(secret), "{json}");
+        assert!(!json.contains("\"key\""), "{json}");
+        assert_eq!(locked.reveal(), secret);
+        assert!(!peer_may_see_ingest_key(IpAddr::from([192, 0, 2, 10])));
+        assert!(peer_may_see_ingest_key(IpAddr::from([127, 0, 0, 1])));
+        assert!(peer_may_see_ingest_key(IpAddr::from([
+            0, 0, 0, 0, 0, 0, 0, 1
+        ])));
+
+        let open = ListenInfo::from_bound("127.0.0.1:0".parse().unwrap(), None);
+        let json = serde_json::to_string(&open.body()).unwrap();
+        assert!(json.contains("\"key\":\"live\""), "{json}");
+        assert!(json.contains("\"key_required\":false"), "{json}");
+        assert!(json.contains("\"port\":0"), "{json}");
+        assert_eq!(open.reveal(), "live");
+
+        let v6 = ListenInfo::from_bound("[::1]:1935".parse().unwrap(), None);
+        assert_eq!(v6.body().url, "rtmp://[::1]:1935/live");
+    }
+
+    #[tokio::test]
+    async fn loopback_can_read_the_ingest_key_and_status_cannot() {
+        let secret = "ingest-show-key-91aa07c4e0b1";
+        let dir = std::env::temp_dir().join(format!(
+            "streambot-ingest-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _clean = CleanDir(dir.clone());
+        let store = Arc::new(crate::store::Store::open(&dir).unwrap());
+        let relay = Arc::new(crate::status::RelaySwitch::new());
+        let board = Arc::new(crate::status::Board::new(Arc::clone(&relay)));
+        let slot = crate::source::SourceSlot::new();
+        let (joins, _rx) = tokio::sync::mpsc::channel(1);
+        let whip_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let whip =
+            crate::whip::WhipHub::new(whip_sock, slot, joins, Arc::clone(&board), None).unwrap();
+        let app = router(
+            store,
+            board,
+            relay,
+            None,
+            whip,
+            ListenInfo::from_bound("127.0.0.1:1935".parse().unwrap(), Some(Secret::new(secret))),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let status = http_get(&addr, "/api/status").await;
+        assert!(status.contains("\"key_required\":true"), "{status}");
+        assert!(!status.contains(secret), "{status}");
+        assert!(status.contains("\"relaying\":true"), "{status}");
+        let shown = http_get(&addr, "/api/ingest-key").await;
+        assert!(shown.contains(secret), "{shown}");
+        server.abort();
+    }
+
+    async fn http_get(addr: &SocketAddr, path: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut last = String::new();
+            for _ in 0..50 {
+                match tokio::net::TcpStream::connect(*addr).await {
+                    Ok(mut stream) => {
+                        let req = format!(
+                            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                        );
+                        stream.write_all(req.as_bytes()).await.unwrap();
+                        let mut buf = Vec::new();
+                        stream.read_to_end(&mut buf).await.unwrap();
+                        return String::from_utf8(buf).unwrap();
+                    }
+                    Err(err) => {
+                        last = err.to_string();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            panic!("{path} did not accept a connection: {last}");
+        })
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn area_capture_route_serves_the_module() {
         let dir = std::env::temp_dir().join(format!(
@@ -686,7 +920,14 @@ mod tests {
         let whip_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let whip =
             crate::whip::WhipHub::new(whip_sock, slot, joins, Arc::clone(&board), None).unwrap();
-        let app = router(store, board, relay, None, whip);
+        let app = router(
+            store,
+            board,
+            relay,
+            None,
+            whip,
+            ListenInfo::from_bound("127.0.0.1:1935".parse().unwrap(), None),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

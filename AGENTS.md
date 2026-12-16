@@ -103,7 +103,7 @@ The image sets `STREAMBOT_LISTEN=0.0.0.0:1935`, `STREAMBOT_HTTP=0.0.0.0:8080`, `
 
 Proof scripts set their own `STREAMBOT_*` names (`STREAMBOT_FAKE_VIDEO`, `STREAMBOT_MIC`, and others). Those names are not read by `src/`. Do not document them as product configuration.
 
-HTTP routes are in `src/http.rs`: `/`, `/area-capture.js`, `/favicon.svg`, `/assets/{*path}`, `/api/status`, `/api/events`, `/api/presets`, `/api/destinations`, `/api/destinations/{id}`, `/api/destinations/{id}/enabled`, `/api/destinations/{id}/key`, `/api/relay`, `/api/whip`.
+HTTP routes are in `src/http.rs`: `/`, `/area-capture.js`, `/favicon.svg`, `/assets/{*path}`, `/api/status`, `/api/events`, `/api/ingest-key`, `/api/presets`, `/api/destinations`, `/api/destinations/{id}`, `/api/destinations/{id}/enabled`, `/api/destinations/{id}/key`, `/api/relay`, `/api/whip`.
 
 When you add a flag, a `STREAMBOT_` variable that `src/` reads, or a route, update `docs/configuration.md` or `docs/http-api.md` in the same change.
 
