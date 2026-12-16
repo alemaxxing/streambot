@@ -1,6 +1,7 @@
 .git
 .github
 target
+node_modules
 docs
 tests
 scripts
