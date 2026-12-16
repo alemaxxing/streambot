@@ -898,7 +898,7 @@ fn default_loopback_ingest_relays_without_a_key() {
     }
     let data_arg = data.display().to_string();
     let bin = env!("CARGO_BIN_EXE_streambot");
-    let bot = spawn_bound(1935, || {
+    let mut bot = spawn_bound(1935, || {
         Proc::spawn(
             bin,
             &[
@@ -924,6 +924,7 @@ fn default_loopback_ingest_relays_without_a_key() {
     );
     let mut publisher = spawn_publisher(&dir, "rtmp://127.0.0.1:1935/live/cam", "6");
     let publish_status = publisher.wait_timeout(Duration::from_secs(30));
+    stop_bot(&mut bot);
     let sink_status = sink.wait_timeout(Duration::from_secs(20));
     let context = format!(
         "streambot:\n{}\npublish:\n{}\nsink:\n{}",
@@ -1005,6 +1006,7 @@ fn ingest_key_rejects_the_wrong_name_and_hides_it_from_the_log() {
     let right_url = format!("rtmp://127.0.0.1:{ingest}/{app}/{right}");
     let mut publisher = spawn_publisher(&dir, &right_url, "6");
     let publish_status = publisher.wait_timeout(Duration::from_secs(30));
+    stop_bot(&mut bot);
     let sink_status = sink.wait_timeout(Duration::from_secs(20));
     let (stdout, stderr) = bot.finish();
     let logs = format!("{stdout}{stderr}");
