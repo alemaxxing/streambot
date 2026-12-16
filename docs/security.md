@@ -6,21 +6,21 @@ This page states how stream keys are stored, how the dashboard token works, what
 
 A saved stream key is encrypted with XChaCha20-Poly1305 before it is written. The implementation is the `chacha20poly1305` crate. The master key is 32 bytes from the operating system random source (`rand` `SysRng`). It is stored raw in `master.key` in the data directory. It is not a passphrase, and it is not wrapped by another key.
 
-Each write uses a new 24-byte nonce. The file stores that nonce as standard base64 in `nonce`. The ciphertext is standard base64 of the AEAD output: the UTF-8 stream key plus a 16-byte tag. The associated data is the destination id as 8 little-endian bytes, so a ciphertext cannot be moved to another id and still decrypt.
+Each write uses a new 24-byte nonce. The file stores that nonce as standard base64 in `nonce`. The ciphertext is standard base64 of the AEAD output: the UTF-8 stream key plus a 16-byte tag. Version `2` binds the associated data to the destination id, the canonical server URL, the name, and the enabled flag. A ciphertext moved to another id, or a row whose URL, name, or enabled flag was edited on disk, does not decrypt. `enabled` is included because a toggle already writes a new nonce and ciphertext. Version `1` bound only the destination id. Stream Bot still opens a version `1` file, then rewrites it as version `2`.
 
-`destinations.json` also stores `version` (the number 1), `next_id`, and for each destination `id`, `name`, `url`, and `enabled`. Those fields are plaintext. The URL is the server and application, not the stream key.
+`destinations.json` stores `version` (`2` for a file this process writes), `next_id`, and for each destination `id`, `name`, `url`, and `enabled`. Those fields are plaintext. The URL is `rtmp://` or `rtmps://`, the host, the port, and the application. It has no userinfo and no stream key.
 
 On Unix, `master.key` is mode 0600 when it is created and again each time the store opens. `destinations.json` is mode 0600 each time it is written. The write goes to a temporary file in the same directory, is synced, and is then renamed into place. On Windows the mode bits are not set. The files keep the creating user's access list.
 
-If `destinations.json` is present and `master.key` is missing, Stream Bot refuses to open the store and does not mint a new master key. If `master.key` is not 32 bytes, it refuses. If the tag check fails, it refuses, leaves the file in place, and the error does not contain the stream key. A wrong master key and a tampered ciphertext take the same path.
+If `destinations.json` is present and `master.key` is missing, Stream Bot refuses to open the store and does not mint a new master key. If `master.key` is not 32 bytes, it refuses. If every row fails the tag check, it refuses, leaves the file in place, and the error does not contain the stream key. A wrong master key takes that path. On a version `2` file, one row that fails the tag check is skipped when another row decrypts. The warning names the destination id and does not include the URL or the key. A version `1` file with any failed tag check is refused and is not rewritten.
 
 You need both files to recover saved destinations. Copy them together. A new `master.key` cannot decrypt an old `destinations.json`.
 
-Keys you pass with `--dest` or `STREAMBOT_DEST` are not written to this directory. They stay in process memory for the life of the process. A `--dest` value is part of the process arguments. A `STREAMBOT_DEST` value is part of the process environment.
+Keys you pass inside `--dest` or `STREAMBOT_DEST` are not written to this directory. They stay in process memory for the life of the process. A key inside a `--dest` value is part of the process arguments. A key inside `STREAMBOT_DEST` is part of the process environment. `--dest name=url` does not contain the key. The key is the environment variable described in [Configuration](configuration.md). The first use of the older URL form logs one warning that other local users can read the key.
 
 ## What the API and logs show
 
-`Secret` formats as `[redacted]` in `Debug` and `Display`. Destination list and status JSON include `key_set` and the server URL, and they do not include the stream key. If a URL ever carried an extra path segment, the response would show `[redacted]` after the application name. Saved URLs are rejected at write time when they contain the key, so the stored URL stops at the application.
+`Secret` formats as `[redacted]` in `Debug` and `Display`. Destination list and status JSON include `key_set` and the server URL, and they do not include the stream key. The stored and displayed URL is `scheme://host:port/app`. A URL with userinfo, a space, a control character, or an extra path segment is rejected. `Debug` output and error strings do not include userinfo. If a URL that is not a saved destination still has an extra path segment, the response shows `[redacted]` after the application name.
 
 Error strings that Stream Bot builds for a destination pass through a replace of that destination's key text with `[redacted]`. The relay log line is scrubbed the same way. The dashboard token is not written to the data directory. A 401 body is `{"error":"unauthorized"}` and does not contain the token you sent.
 
@@ -62,7 +62,7 @@ Saved destination names and server URLs are plaintext on disk.
 
 The master key is a file. A user who can read the data directory can decrypt the saved stream keys.
 
-Keys in `--dest`, `--ingest-key`, and `STREAMBOT_DASHBOARD_TOKEN` on the command line are visible to processes that can read process arguments. Keys in `STREAMBOT_DEST`, `STREAMBOT_INGEST_KEY`, and a token passed only in the environment are visible to processes that can read that environment.
+Keys in `--dest`, `--ingest-key`, and `STREAMBOT_DASHBOARD_TOKEN` on the command line are visible to processes that can read process arguments. A key passed only in the environment, including `STREAMBOT_DEST`, `STREAMBOT_INGEST_KEY`, the per-name destination key variable, and a dashboard token, is visible to processes that can read that environment. `name=url` keeps the destination key out of the command line.
 
 The dashboard does not speak TLS. On a network path, the bearer token and the WHIP SDP are on that HTTP connection.
 

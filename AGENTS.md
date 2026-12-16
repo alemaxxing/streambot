@@ -71,7 +71,7 @@ TLS verification stays on. `STREAMBOT_TLS_CA` adds PEM roots on top of the publi
 
 Do not mint a new `master.key` when `destinations.json` exists and the key file is missing. `store.rs` already refuses.
 
-`--dest` and `STREAMBOT_DEST` are not written to the store. `--dest` accepts `rtmp://` only. Add RTMPS destinations in the dashboard.
+`--dest` and `STREAMBOT_DEST` are not written to the store. `--dest` accepts `rtmp://` and `rtmps://`. Prefer `name=url` and the per-name key variable in `docs/configuration.md`. The older URL-with-key form still works and logs one warning.
 
 Keep the license MIT OR Apache-2.0. `publish` in `Cargo.toml` stays false until a release exists.
 
@@ -92,7 +92,7 @@ Environment variables the binary reads:
 - `STREAMBOT_HTTP` (default `127.0.0.1:8080`)
 - `STREAMBOT_DASHBOARD_TOKEN`
 - `STREAMBOT_DATA_DIR` (default is the `streambot` directory from the `dirs` crate user data dir; on Linux that is `$XDG_DATA_HOME/streambot` or `~/.local/share/streambot`)
-- `STREAMBOT_DEST` (comma-separated `rtmp://host[:port]/app/key`; ignored when `--dest` is set)
+- `STREAMBOT_DEST` (comma-separated destinations, ignored when `--dest` is set). A `name=url` entry keeps the key out of this value. The key variable is described in `docs/configuration.md`.
 - `STREAMBOT_TLS_CA`
 - `STREAMBOT_WHIP_UDP` (unset binds `0.0.0.0` on an ephemeral port)
 - `STREAMBOT_WHIP_IP`

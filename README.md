@@ -90,6 +90,15 @@ Use this profile for the shared stream: H264, 1280x720, 30 fps, 3.5 Mbps CBR, a 
 
 Paste the stream key in its own field. Leave the key out of the server URL. Where to copy each key is in [Destinations](docs/destinations.md).
 
+A command-line destination can omit the key from the process arguments:
+
+```bash
+export STREAMBOT_DEST_TWITCH_KEY='the-key'
+./target/release/streambot --dest twitch=rtmps://live.example/app
+```
+
+The older `--dest rtmp://host/app/key` form still works. That form puts the key in the process arguments, and Stream Bot prints one warning.
+
 ## Documentation
 
 - [Docs index](docs/README.md)

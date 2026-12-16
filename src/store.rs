@@ -1,4 +1,4 @@
-use crate::model::{normalize_publish_url, Destination, Secret};
+use crate::model::{scrub_userinfo, Destination, PublishUrl, Secret};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::broadcast;
 
-const VERSION: u32 = 1;
+const VERSION_V1: u32 = 1;
+const VERSION_V2: u32 = 2;
 const MASTER_FILE: &str = "master.key";
 const DEST_FILE: &str = "destinations.json";
 
@@ -65,7 +66,8 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 impl Store {
     /// Open `dir`, creating it and the master key on first use.
     ///
-    /// A destinations file that does not decrypt is an error. Nothing is dropped.
+    /// A file whose every stream key fails authentication is an error.
+    /// One bad row is skipped. A version 1 file is rewritten as version 2.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)
@@ -74,7 +76,14 @@ impl Store {
         let dest_path = dir.join(DEST_FILE);
         let master = load_master(&key_path, dest_path.is_file())?;
         let state = if dest_path.is_file() {
-            load_destinations(&master, &dest_path)?
+            let loaded = load_destinations(&master, &dest_path)?;
+            for warning in &loaded.warnings {
+                eprintln!("{warning}");
+            }
+            if loaded.rewrite {
+                write_destinations(&master, &dest_path, &loaded.state)?;
+            }
+            loaded.state
         } else {
             State {
                 next_id: 1,
@@ -94,10 +103,10 @@ impl Store {
         Ok(self.lock()?.destinations.clone())
     }
 
-    /// `url` is `rtmp://host[:port]/app` with no stream key. The key is stored encrypted.
+    /// `url` is `rtmp://` or `rtmps://` `host[:port]/app` with no stream key.
     pub fn add(&self, name: &str, url: &str, key: Secret) -> Result<Destination, String> {
-        let name = clean_name(name)?;
-        let url = normalize_publish_url(url)?;
+        let name = name.to_string();
+        let url = PublishUrl::parse(url)?;
         if key.expose().is_empty() {
             return Err("stream key is empty".into());
         }
@@ -107,13 +116,7 @@ impl Store {
             }
             let id = state.next_id;
             state.next_id += 1;
-            let dest = Destination {
-                id,
-                name,
-                url,
-                key,
-                enabled: true,
-            };
+            let dest = Destination::try_new(id, &name, url, key, true)?;
             state.destinations.push(dest.clone());
             Ok(Some(dest))
         })?
@@ -125,7 +128,7 @@ impl Store {
             let index = state
                 .destinations
                 .iter()
-                .position(|dest| dest.id == id)
+                .position(|dest| dest.id() == id)
                 .ok_or_else(|| format!("unknown destination {id}"))?;
             state.destinations.remove(index);
             Ok(Some(()))
@@ -138,12 +141,12 @@ impl Store {
             let dest = state
                 .destinations
                 .iter_mut()
-                .find(|dest| dest.id == id)
+                .find(|dest| dest.id() == id)
                 .ok_or_else(|| format!("unknown destination {id}"))?;
-            if dest.enabled == enabled {
+            if dest.enabled() == enabled {
                 return Ok(None);
             }
-            dest.enabled = enabled;
+            dest.set_enabled(enabled);
             Ok(Some(()))
         })?;
         Ok(())
@@ -157,12 +160,12 @@ impl Store {
             let dest = state
                 .destinations
                 .iter_mut()
-                .find(|dest| dest.id == id)
+                .find(|dest| dest.id() == id)
                 .ok_or_else(|| format!("unknown destination {id}"))?;
-            if dest.key == key {
+            if dest.key() == &key {
                 return Ok(None);
             }
-            dest.key = key;
+            dest.set_key(key)?;
             Ok(Some(()))
         })?;
         Ok(())
@@ -193,17 +196,6 @@ impl Store {
             .lock()
             .map_err(|_| "destination store lock poisoned".to_string())
     }
-}
-
-fn clean_name(name: &str) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("destination name is empty".into());
-    }
-    if name.chars().any(|ch| ch.is_control()) {
-        return Err("destination name has control characters".into());
-    }
-    Ok(name.to_string())
 }
 
 fn load_master(path: &Path, dest_exists: bool) -> Result<[u8; 32], String> {
@@ -250,11 +242,23 @@ fn create_master(path: &Path) -> Result<[u8; 32], String> {
     }
 }
 
-fn load_destinations(master: &[u8; 32], path: &Path) -> Result<State, String> {
+struct Loaded {
+    state: State,
+    warnings: Vec<String>,
+    rewrite: bool,
+}
+
+#[derive(Debug)]
+enum DecodeErr {
+    Auth,
+    Invalid(String),
+}
+
+fn load_destinations(master: &[u8; 32], path: &Path) -> Result<Loaded, String> {
     let bytes = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
     let file: DiskFile = serde_json::from_slice(&bytes)
         .map_err(|err| format!("{DEST_FILE} is not a valid destination store: {err}"))?;
-    if file.version != VERSION {
+    if file.version != VERSION_V1 && file.version != VERSION_V2 {
         return Err(format!(
             "{DEST_FILE} version {} is not supported",
             file.version
@@ -262,6 +266,8 @@ fn load_destinations(master: &[u8; 32], path: &Path) -> Result<State, String> {
     }
     let mut seen = std::collections::HashSet::new();
     let mut destinations = Vec::with_capacity(file.destinations.len());
+    let mut warnings = Vec::new();
+    let mut auth_ids = Vec::new();
     for disk in &file.destinations {
         if disk.id == 0 || disk.id >= file.next_id || !seen.insert(disk.id) {
             return Err(format!(
@@ -269,18 +275,44 @@ fn load_destinations(master: &[u8; 32], path: &Path) -> Result<State, String> {
                 disk.id
             ));
         }
-        destinations.push(Destination {
-            id: disk.id,
-            name: disk.name.clone(),
-            url: disk.url.clone(),
-            key: decrypt_key(master, disk)?,
-            enabled: disk.enabled,
-        });
+        match decode_dest(master, disk, file.version) {
+            Ok(dest) => destinations.push(dest),
+            Err(DecodeErr::Auth) => {
+                auth_ids.push(disk.id);
+                warnings.push(skip_warning(disk.id, "stream key failed authentication"));
+            }
+            Err(DecodeErr::Invalid(reason)) => {
+                warnings.push(skip_warning(disk.id, &reason));
+            }
+        }
     }
-    Ok(State {
-        next_id: file.next_id,
-        destinations,
+    if destinations.is_empty() && !auth_ids.is_empty() {
+        return Err(auth_error(auth_ids[0]));
+    }
+    if file.version == VERSION_V1 && !auth_ids.is_empty() {
+        return Err(auth_error(auth_ids[0]));
+    }
+    Ok(Loaded {
+        state: State {
+            next_id: file.next_id,
+            destinations,
+        },
+        warnings,
+        rewrite: file.version == VERSION_V1,
     })
+}
+
+fn skip_warning(id: u64, reason: &str) -> String {
+    format!(
+        "streambot: skipping destination {id}: {}",
+        scrub_userinfo(reason)
+    )
+}
+
+fn auth_error(id: u64) -> String {
+    format!(
+        "destination {id}: stream key failed authentication; the master key does not match or {DEST_FILE} was tampered"
+    )
 }
 
 fn write_destinations(master: &[u8; 32], path: &Path, state: &State) -> Result<(), String> {
@@ -289,7 +321,7 @@ fn write_destinations(master: &[u8; 32], path: &Path, state: &State) -> Result<(
         destinations.push(encrypt_dest(master, dest)?);
     }
     let file = DiskFile {
-        version: VERSION,
+        version: VERSION_V2,
         next_id: state.next_id,
         destinations,
     };
@@ -299,7 +331,44 @@ fn write_destinations(master: &[u8; 32], path: &Path, state: &State) -> Result<(
     atomic_write(path, &bytes)
 }
 
+fn aad_v1(id: u64) -> [u8; 8] {
+    id.to_le_bytes()
+}
+
+/// Binds id, canonical URL, name, and enabled. Toggle rewrites the ciphertext,
+/// so enabled can change without a separate decrypt path.
+fn aad_v2(id: u64, url: &str, name: &str, enabled: bool) -> Vec<u8> {
+    let url = url.as_bytes();
+    let name = name.as_bytes();
+    let mut out = Vec::with_capacity(8 + 4 + url.len() + 4 + name.len() + 1);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&(url.len() as u32).to_le_bytes());
+    out.extend_from_slice(url);
+    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(name);
+    out.push(u8::from(enabled));
+    out
+}
+
 fn encrypt_dest(master: &[u8; 32], dest: &Destination) -> Result<DiskDest, String> {
+    let aad = aad_v2(dest.id(), dest.url(), dest.name(), dest.enabled());
+    let (nonce, ciphertext) = seal(master, &aad, dest.key().expose()).map_err(|_| {
+        format!(
+            "destination {}: failed to encrypt the stream key",
+            dest.id()
+        )
+    })?;
+    Ok(DiskDest {
+        id: dest.id(),
+        name: dest.name().to_string(),
+        url: dest.url().to_string(),
+        enabled: dest.enabled(),
+        nonce,
+        ciphertext,
+    })
+}
+
+fn seal(master: &[u8; 32], aad: &[u8], key: &str) -> Result<(String, String), String> {
     let nonce_raw = random_bytes::<24>()?;
     let nonce = xnonce(&nonce_raw)?;
     let cipher = cipher(master)?;
@@ -307,50 +376,47 @@ fn encrypt_dest(master: &[u8; 32], dest: &Destination) -> Result<DiskDest, Strin
         .encrypt(
             &nonce,
             Payload {
-                msg: dest.key.expose().as_bytes(),
-                aad: &dest.id.to_le_bytes(),
+                msg: key.as_bytes(),
+                aad,
             },
         )
-        .map_err(|_| format!("destination {}: failed to encrypt the stream key", dest.id))?;
-    Ok(DiskDest {
-        id: dest.id,
-        name: dest.name.clone(),
-        url: dest.url.clone(),
-        enabled: dest.enabled,
-        nonce: STANDARD.encode(nonce_raw),
-        ciphertext: STANDARD.encode(ciphertext),
-    })
+        .map_err(|_| "failed to encrypt the stream key".to_string())?;
+    Ok((STANDARD.encode(nonce_raw), STANDARD.encode(ciphertext)))
 }
 
-fn decrypt_key(master: &[u8; 32], disk: &DiskDest) -> Result<Secret, String> {
+fn decode_dest(master: &[u8; 32], disk: &DiskDest, version: u32) -> Result<Destination, DecodeErr> {
+    if version == VERSION_V1 {
+        let key = open_secret(master, disk, &aad_v1(disk.id))?;
+        let url = PublishUrl::parse(&disk.url).map_err(DecodeErr::Invalid)?;
+        return Destination::try_new(disk.id, &disk.name, url, key, disk.enabled)
+            .map_err(DecodeErr::Invalid);
+    }
+    let url = PublishUrl::parse(&disk.url).map_err(DecodeErr::Invalid)?;
+    let aad = aad_v2(disk.id, url.as_str(), &disk.name, disk.enabled);
+    let key = open_secret(master, disk, &aad)?;
+    Destination::try_new(disk.id, &disk.name, url, key, disk.enabled).map_err(DecodeErr::Invalid)
+}
+
+fn open_secret(master: &[u8; 32], disk: &DiskDest, aad: &[u8]) -> Result<Secret, DecodeErr> {
     let nonce_raw = STANDARD
         .decode(disk.nonce.trim())
-        .map_err(|_| format!("destination {}: stream key nonce is not valid", disk.id))?;
-    let ciphertext = STANDARD.decode(disk.ciphertext.trim()).map_err(|_| {
-        format!(
-            "destination {}: stream key ciphertext is not valid",
-            disk.id
-        )
-    })?;
-    let nonce = xnonce(&nonce_raw)
-        .map_err(|_| format!("destination {}: stream key nonce is not 24 bytes", disk.id))?;
-    let cipher = cipher(master)?;
+        .map_err(|_| DecodeErr::Auth)?;
+    let ciphertext = STANDARD
+        .decode(disk.ciphertext.trim())
+        .map_err(|_| DecodeErr::Auth)?;
+    let nonce = xnonce(&nonce_raw).map_err(|_| DecodeErr::Auth)?;
+    let cipher = cipher(master).map_err(|_| DecodeErr::Auth)?;
     let plain = cipher
         .decrypt(
             &nonce,
             Payload {
                 msg: &ciphertext,
-                aad: &disk.id.to_le_bytes(),
+                aad,
             },
         )
-        .map_err(|_| {
-            format!(
-                "destination {}: stream key failed authentication; the master key does not match or {DEST_FILE} was tampered",
-                disk.id
-            )
-        })?;
+        .map_err(|_| DecodeErr::Auth)?;
     let text = String::from_utf8(plain)
-        .map_err(|_| format!("destination {}: decrypted stream key is not utf-8", disk.id))?;
+        .map_err(|_| DecodeErr::Invalid("decrypted stream key is not utf-8".into()))?;
     Ok(Secret::new(text))
 }
 
@@ -509,11 +575,11 @@ mod tests {
             let dest = store
                 .add("twitch", "rtmp://live.example/app", Secret::new(first))
                 .unwrap();
-            assert_eq!(dest.id, 1);
-            assert_eq!(dest.url, "rtmp://live.example:1935/app");
-            assert!(dest.enabled);
-            store.set_enabled(dest.id, false).unwrap();
-            store.set_key(dest.id, Secret::new(second)).unwrap();
+            assert_eq!(dest.id(), 1);
+            assert_eq!(dest.url(), "rtmp://live.example:1935/app");
+            assert!(dest.enabled());
+            store.set_enabled(dest.id(), false).unwrap();
+            store.set_key(dest.id(), Secret::new(second)).unwrap();
             let again = store
                 .add(
                     "kick",
@@ -521,8 +587,8 @@ mod tests {
                     Secret::new("other-dest-key-445566"),
                 )
                 .unwrap();
-            assert_eq!(again.id, 2);
-            store.remove(again.id).unwrap();
+            assert_eq!(again.id(), 2);
+            store.remove(again.id()).unwrap();
             assert!(store.set_enabled(9, true).is_err());
             assert!(store
                 .add("bad", "rtmp://127.0.0.1/live/secret-key", Secret::new("k"))
@@ -534,9 +600,9 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let list = store.list().unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].name, "twitch");
-        assert!(!list[0].enabled);
-        assert_eq!(list[0].key.expose(), second);
+        assert_eq!(list[0].name(), "twitch");
+        assert!(!list[0].enabled());
+        assert_eq!(list[0].key().expose(), second);
         let added = store
             .add(
                 "next",
@@ -544,7 +610,9 @@ mod tests {
                 Secret::new("next-key-1234567890"),
             )
             .unwrap();
-        assert_eq!(added.id, 3);
+        assert_eq!(added.id(), 3);
+        let text = fs::read_to_string(dir.join(DEST_FILE)).unwrap();
+        assert!(text.contains("\"version\": 2"), "{text}");
     }
 
     #[test]
@@ -640,6 +708,187 @@ mod tests {
             Err(err) => err,
             Ok(_) => panic!("store opened"),
         }
+    }
+
+    fn read_master_bytes(dir: &Path) -> [u8; 32] {
+        let bytes = fs::read(dir.join(MASTER_FILE)).unwrap();
+        bytes.as_slice().try_into().unwrap()
+    }
+
+    fn disk_file(dir: &Path) -> DiskFile {
+        let bytes = fs::read(dir.join(DEST_FILE)).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn write_disk(dir: &Path, file: &DiskFile) {
+        let mut bytes = serde_json::to_vec_pretty(file).unwrap();
+        bytes.push(b'\n');
+        fs::write(dir.join(DEST_FILE), bytes).unwrap();
+    }
+
+    #[test]
+    fn version_one_migrates_and_a_bad_row_is_skipped() {
+        let dir = scratch();
+        Store::open(&dir).unwrap();
+        let master = read_master_bytes(&dir);
+        let good_key = "migrate-good-key-77aa19cc";
+        let bad_key = "migrate-bad-key-should-not-appear";
+        let rows = [
+            (1u64, "good", "rtmp://127.0.0.1:1935/live", good_key),
+            (2, "empty", "rtmp://127.0.0.1:1935/live", ""),
+            (3, "bad\nname", "rtmp://127.0.0.1:1936/live", bad_key),
+            (
+                4,
+                "path",
+                "rtmp://127.0.0.1:1936/live/path-secret-zz",
+                "path-secret-zz",
+            ),
+            (
+                5,
+                "userinfo",
+                "rtmp://user:s3cret@127.0.0.1:1937/live",
+                "userinfo-secret-qq",
+            ),
+        ];
+        let destinations = rows
+            .iter()
+            .map(|(id, name, url, key)| {
+                let (nonce, ciphertext) = seal(&master, &aad_v1(*id), key).unwrap();
+                DiskDest {
+                    id: *id,
+                    name: (*name).into(),
+                    url: (*url).into(),
+                    enabled: true,
+                    nonce,
+                    ciphertext,
+                }
+            })
+            .collect();
+        write_disk(
+            &dir,
+            &DiskFile {
+                version: VERSION_V1,
+                next_id: 6,
+                destinations,
+            },
+        );
+
+        let loaded = load_destinations(&master, &dir.join(DEST_FILE)).unwrap();
+        assert_eq!(loaded.state.destinations.len(), 1);
+        assert_eq!(loaded.state.destinations[0].name(), "good");
+        assert_eq!(loaded.state.destinations[0].key().expose(), good_key);
+        let warning = loaded.warnings.join("\n");
+        assert!(warning.contains("skipping destination 2"), "{warning}");
+        assert!(warning.contains("skipping destination 3"), "{warning}");
+        assert!(warning.contains("skipping destination 4"), "{warning}");
+        assert!(warning.contains("skipping destination 5"), "{warning}");
+        assert!(!warning.contains(bad_key), "{warning}");
+        assert!(!warning.contains("path-secret-zz"), "{warning}");
+        assert!(!warning.contains("s3cret"), "{warning}");
+        assert!(!warning.contains("userinfo-secret-qq"), "{warning}");
+        assert!(!warning.contains("127.0.0.1:1937"), "{warning}");
+        assert!(
+            loaded.warnings.iter().all(|w| !w.contains('\n')),
+            "{warning}"
+        );
+        assert!(!warning.contains("bad\nname"), "{warning}");
+        assert!(loaded.rewrite);
+
+        let store = Store::open(&dir).unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key().expose(), good_key);
+        let migrated = disk_file(&dir);
+        assert_eq!(migrated.version, VERSION_V2);
+        assert_eq!(migrated.destinations.len(), 1);
+        let row = &migrated.destinations[0];
+        let v2 = open_secret(
+            &master,
+            row,
+            &aad_v2(row.id, &row.url, &row.name, row.enabled),
+        )
+        .unwrap();
+        assert_eq!(v2.expose(), good_key);
+        assert!(open_secret(&master, row, &aad_v1(row.id)).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(DEST_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn swapped_v2_url_is_skipped_and_the_other_row_loads() {
+        let dir = scratch();
+        let key_one = "swap-url-key-one-1881aa";
+        let key_two = "swap-url-key-two-2992bb";
+        {
+            let store = Store::open(&dir).unwrap();
+            store
+                .add("one", "rtmp://127.0.0.1:1/live", Secret::new(key_one))
+                .unwrap();
+            store
+                .add("two", "rtmp://127.0.0.1:2/live", Secret::new(key_two))
+                .unwrap();
+        }
+        let before = fs::read(dir.join(DEST_FILE)).unwrap();
+        let mut file = disk_file(&dir);
+        file.destinations[0].url = "rtmp://127.0.0.1:9/live".into();
+        write_disk(&dir, &file);
+        let master = read_master_bytes(&dir);
+        let loaded = load_destinations(&master, &dir.join(DEST_FILE)).unwrap();
+        assert_eq!(loaded.state.destinations.len(), 1);
+        assert_eq!(loaded.state.destinations[0].name(), "two");
+        assert_eq!(loaded.state.destinations[0].key().expose(), key_two);
+        let warning = loaded.warnings.join("\n");
+        assert!(warning.contains("failed authentication"), "{warning}");
+        assert!(!warning.contains(key_one), "{warning}");
+        assert!(!warning.contains(key_two), "{warning}");
+        assert!(!loaded.rewrite);
+        let store = Store::open(&dir).unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key().expose(), key_two);
+        let after = disk_file(&dir);
+        assert_eq!(after.destinations.len(), 2);
+        assert_eq!(after.destinations[0].url, "rtmp://127.0.0.1:9/live");
+        assert_ne!(fs::read(dir.join(DEST_FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn flipping_enabled_on_disk_fails_that_rows_tag() {
+        let dir = scratch();
+        let keep = "enabled-keep-key-4411aa";
+        let flip = "enabled-flip-key-5522bb";
+        {
+            let store = Store::open(&dir).unwrap();
+            store
+                .add("keep", "rtmp://127.0.0.1:1/live", Secret::new(keep))
+                .unwrap();
+            store
+                .add("flip", "rtmp://127.0.0.1:2/live", Secret::new(flip))
+                .unwrap();
+        }
+        let mut file = disk_file(&dir);
+        file.destinations[1].enabled = false;
+        write_disk(&dir, &file);
+        let master = read_master_bytes(&dir);
+        let loaded = load_destinations(&master, &dir.join(DEST_FILE)).unwrap();
+        assert_eq!(loaded.state.destinations.len(), 1);
+        assert_eq!(loaded.state.destinations[0].name(), "keep");
+        assert_eq!(loaded.state.destinations[0].key().expose(), keep);
+        let warning = loaded.warnings.join("\n");
+        assert!(warning.contains("failed authentication"), "{warning}");
+        assert!(!warning.contains(flip), "{warning}");
+        assert!(!loaded.rewrite);
+        let store = Store::open(&dir).unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key().expose(), keep);
     }
 
     #[test]

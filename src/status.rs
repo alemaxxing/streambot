@@ -241,10 +241,10 @@ impl Board {
             0
         };
         let mut dests = self.dests();
-        dests.retain(|id, _| destinations.iter().any(|dest| dest.id == *id));
+        dests.retain(|id, _| destinations.iter().any(|dest| dest.id() == *id));
         let destinations = destinations
             .iter()
-            .map(|dest| dest_snap(dest, relaying, publishing, dests.get(&dest.id)))
+            .map(|dest| dest_snap(dest, relaying, publishing, dests.get(&dest.id())))
             .collect();
         let warnings = self
             .ingest_warnings
@@ -305,7 +305,7 @@ fn dest_snap(
         Phase::Live => None,
         _ => entry.last_error.clone(),
     });
-    let (state, bitrate, last_error) = if !dest.enabled || !relaying {
+    let (state, bitrate, last_error) = if !dest.enabled() || !relaying {
         ("disabled", 0, stored_error)
     } else if !publishing {
         ("waiting_for_source", 0, stored_error)
@@ -327,11 +327,11 @@ fn dest_snap(
         }
     };
     DestSnap {
-        id: dest.id,
-        name: dest.name.clone(),
-        url: redact_stream_url(&dest.url),
-        enabled: dest.enabled,
-        key_set: !dest.key.expose().is_empty(),
+        id: dest.id(),
+        name: dest.name().to_string(),
+        url: redact_stream_url(dest.url()),
+        enabled: dest.enabled(),
+        key_set: !dest.key().expose().is_empty(),
         state,
         bitrate,
         last_error,
@@ -389,16 +389,17 @@ mod tests {
         let relay = Arc::new(RelaySwitch::new());
         let board = Board::new(Arc::clone(&relay));
         let key = "snapshot-secret-key-77aa19";
-        let dest = Destination {
-            id: 7,
-            name: "one".into(),
-            url: format!("rtmp://127.0.0.1:9/live/{key}"),
-            key: Secret::new(key),
-            enabled: true,
-        };
+        let dest = crate::model::Destination::try_new(
+            7,
+            "one",
+            crate::model::PublishUrl::parse("rtmp://127.0.0.1:9/live").unwrap(),
+            Secret::new(key),
+            true,
+        )
+        .unwrap();
         let json = serde_json::to_string(&board.snapshot(std::slice::from_ref(&dest))).unwrap();
         assert!(!json.contains(key), "{json}");
-        assert!(json.contains("[redacted]"));
+        assert!(json.contains("rtmp://127.0.0.1:9/live"));
         assert!(json.contains("\"key_set\":true"));
         assert!(json.contains("\"relaying\":true"));
         assert!(json.contains("waiting_for_source"), "{json}");
@@ -418,15 +419,16 @@ mod tests {
         let _rx = relay.subscribe();
         let board = Arc::new(Board::new(Arc::clone(&relay)));
         let error = "Can't reach the server. Check the URL and port.";
-        let dest = Destination {
-            id: 7,
-            name: "one".into(),
-            url: "rtmp://127.0.0.1:9/live".into(),
-            key: Secret::new("kept-out-of-status"),
-            enabled: true,
-        };
+        let dest = crate::model::Destination::try_new(
+            7,
+            "one",
+            crate::model::PublishUrl::parse("rtmp://127.0.0.1:9/live").unwrap(),
+            Secret::new("kept-out-of-status"),
+            true,
+        )
+        .unwrap();
         board.set_source(Some(SourceKind::Browser));
-        let sink = board.open(dest.id);
+        let sink = board.open(dest.id());
         sink.set(&ConnectionState::Backoff {
             attempt: 1,
             last_error: error.into(),
@@ -450,7 +452,7 @@ mod tests {
 
         board.set_source(Some(SourceKind::Browser));
         let mut off = dest.clone();
-        off.enabled = false;
+        off.set_enabled(false);
         let disabled = board.snapshot(std::slice::from_ref(&off));
         assert_eq!(disabled.destinations[0].state, "disabled");
         assert_eq!(disabled.destinations[0].last_error.as_deref(), Some(error));
@@ -459,7 +461,7 @@ mod tests {
         let kept = board.snapshot(std::slice::from_ref(&dest));
         assert_eq!(kept.destinations[0].last_error.as_deref(), Some(error));
 
-        let sink = board.open(dest.id);
+        let sink = board.open(dest.id());
         sink.set(&ConnectionState::Connecting);
         let again = board.snapshot(std::slice::from_ref(&dest));
         assert_eq!(again.destinations[0].state, "connecting");

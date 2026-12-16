@@ -152,8 +152,8 @@ impl Live {
             .stored
             .iter()
             .filter_map(
-                |(id, running)| match desired.iter().find(|dest| dest.id == *id) {
-                    Some(next) if next.enabled && next == &running.dest => None,
+                |(id, running)| match desired.iter().find(|dest| dest.id() == *id) {
+                    Some(next) if next.enabled() && next == &running.dest => None,
                     _ => Some(*id),
                 },
             )
@@ -162,9 +162,9 @@ impl Live {
             let Some(running) = self.stored.remove(&id) else {
                 continue;
             };
-            match desired.iter().find(|dest| dest.id == id) {
+            match desired.iter().find(|dest| dest.id() == id) {
                 None => note(&running.dest, "removed"),
-                Some(next) if !next.enabled => {
+                Some(next) if !next.enabled() => {
                     note(&running.dest, &ConnectionState::Disabled.to_string());
                 }
                 Some(_) => {}
@@ -172,7 +172,7 @@ impl Live {
             running.abort.abort();
         }
         for dest in desired {
-            if !dest.enabled || self.stored.contains_key(&dest.id) {
+            if !dest.enabled() || self.stored.contains_key(&dest.id()) {
                 continue;
             }
             if let Some(running) = spawn_dest(
@@ -181,7 +181,7 @@ impl Live {
                 sources,
                 Some(Arc::clone(board)),
             ) {
-                self.stored.insert(dest.id, running);
+                self.stored.insert(dest.id(), running);
             }
         }
         Ok(())
@@ -189,8 +189,8 @@ impl Live {
 }
 
 fn note(dest: &Destination, rest: &str) {
-    let line = format!("streambot: destination {} {rest}", dest.name);
-    eprintln!("{}", scrub(&line, &dest.key));
+    let line = format!("streambot: destination {} {rest}", dest.name());
+    eprintln!("{}", scrub(&line, dest.key()));
 }
 
 impl Running {
@@ -209,10 +209,10 @@ fn spawn_dest(
     let fanout = weak.upgrade()?;
     let packets = fanout.subscribe();
     drop(fanout);
-    let sink = board.map(|board| board.open(dest.id));
+    let sink = board.map(|board| board.open(dest.id()));
     let sources = sources.clone();
-    let name = dest.name.clone();
-    let key = dest.key.clone();
+    let name = dest.name().to_string();
+    let key = dest.key().clone();
     let alive = Arc::new(AtomicBool::new(true));
     let flag = Arc::clone(&alive);
     let stored = dest.clone();
@@ -244,7 +244,7 @@ async fn drive(
     sink: Option<StatusSink>,
 ) {
     let mut state = ConnectionState::Connecting;
-    if !dest.enabled {
+    if !dest.enabled() {
         state = state.disable();
         log_state(&dest, &state, &sink);
         return;
@@ -281,7 +281,7 @@ async fn drive(
                 break;
             }
             Err(error) => {
-                let error = scrub(&explain_destination_error(&error), &dest.key);
+                let error = scrub(&explain_destination_error(&error), dest.key());
                 if weak.upgrade().is_none() {
                     break;
                 }
@@ -308,7 +308,7 @@ fn log_state(dest: &Destination, state: &ConnectionState, sink: &Option<StatusSi
 }
 
 async fn dial(dest: &Destination) -> Result<TcpStream, String> {
-    let target = redact_stream_url(&dest.url);
+    let target = redact_stream_url(dest.url());
     let addr = dest.resolve().await?;
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
         .await
@@ -366,9 +366,9 @@ async fn forward(
     };
     let meter = sink.as_ref().map(|sink| &sink.meter);
     if dest.tls() {
-        let host = dest.host()?;
-        let target = redact_stream_url(&dest.url);
-        let mut tls = crate::tls::connect(&host, tcp)
+        let host = dest.host();
+        let target = redact_stream_url(dest.url());
+        let mut tls = crate::tls::connect(host, tcp)
             .await
             .map_err(|err| explain_destination_error(&format!("connect to {target}: {err}")))?;
         let (session, started) = open_session(&mut tls, dest, meter).await?;
@@ -402,7 +402,7 @@ where
         .map_err(|err| explain_destination_error(&err))?;
     let started = Instant::now();
     let mut config = ClientSessionConfig::new();
-    config.tc_url = Some(dest.url.clone());
+    config.tc_url = Some(dest.url().to_string());
     let mut session = ClientSessionAny::Disconnected(ClientSession::new(config));
     if !remaining.is_empty() {
         session = apply_input(sock, session, started, &remaining, meter).await?;
@@ -1059,7 +1059,7 @@ where
             continue;
         }
         if matches!(session, ClientSessionAny::Connected(_)) && !publish_sent {
-            let key = dest.key.expose().to_string();
+            let key = dest.key().expose().to_string();
             let bytes = command_publish(&mut session, &key, started.elapsed())?;
             write_all(sock, &bytes, meter).await?;
             publish_sent = true;
@@ -1212,7 +1212,7 @@ mod tests {
             crate::model::parse_destination("rtmp://127.0.0.1/live/super-secret-key").unwrap();
         let err = scrub(
             "connect to rtmp://127.0.0.1:1935/live/super-secret-key timed out",
-            &dest.key,
+            dest.key(),
         );
         assert!(!err.contains("super-secret-key"));
         assert!(err.contains("[redacted]"));

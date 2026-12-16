@@ -16,11 +16,19 @@ struct Config {
     token: Option<String>,
 }
 
+struct CliDests<F> {
+    env: Option<String>,
+    keys: F,
+}
+
 fn main() {
     let config = match Config::parse(
         env::args().skip(1),
         env::var("STREAMBOT_LISTEN").ok(),
-        env::var("STREAMBOT_DEST").ok(),
+        CliDests {
+            env: env::var("STREAMBOT_DEST").ok(),
+            keys: |name: &str| env::var(name).ok(),
+        },
         env::var("STREAMBOT_DATA_DIR").ok(),
         env::var("STREAMBOT_HTTP").ok(),
         env::var("STREAMBOT_DASHBOARD_TOKEN").ok(),
@@ -30,7 +38,7 @@ fn main() {
         Err(err) => {
             eprintln!("streambot: {err}");
             eprintln!(
-                "usage: streambot [--listen 127.0.0.1:1935] [--ingest-key KEY] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest rtmp://host:1935/app/key ...]"
+                "usage: streambot [--listen 127.0.0.1:1935] [--ingest-key KEY] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest name=rtmp://host:1935/app ...]"
             );
             std::process::exit(2);
         }
@@ -63,7 +71,7 @@ impl Config {
     fn parse(
         mut args: impl Iterator<Item = String>,
         listen_env: Option<String>,
-        dest_env: Option<String>,
+        mut dests_in: CliDests<impl FnMut(&str) -> Option<String>>,
         data_dir_env: Option<String>,
         http_env: Option<String>,
         token_env: Option<String>,
@@ -128,13 +136,13 @@ impl Config {
             None => default_data_dir()?,
         };
         let destinations = if !dests.is_empty() {
-            parse_destinations(dests.iter().map(String::as_str))?
-        } else if let Some(env) = dest_env {
+            parse_destinations(dests.iter().map(String::as_str), &mut dests_in.keys)?
+        } else if let Some(env) = dests_in.env {
             let raws = split_dest_list(&env);
             if raws.is_empty() {
                 Vec::new()
             } else {
-                parse_destinations(raws.iter().map(String::as_str))?
+                parse_destinations(raws.iter().map(String::as_str), &mut dests_in.keys)?
             }
         } else {
             Vec::new()
@@ -175,6 +183,17 @@ mod tests {
         dir
     }
 
+    fn no_keys() -> impl FnMut(&str) -> Option<String> {
+        |_: &str| None
+    }
+
+    fn cli_dests(env: Option<String>) -> CliDests<impl FnMut(&str) -> Option<String>> {
+        CliDests {
+            env,
+            keys: no_keys(),
+        }
+    }
+
     fn parse<'a>(
         args: impl IntoIterator<Item = &'a str>,
         dest_env: Option<&str>,
@@ -182,7 +201,10 @@ mod tests {
         Config::parse(
             args.into_iter().map(str::to_string),
             None,
-            dest_env.map(str::to_string),
+            CliDests {
+                env: dest_env.map(str::to_string),
+                keys: no_keys(),
+            },
             Some(empty_data_dir().display().to_string()),
             None,
             None,
@@ -206,9 +228,9 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen.port(), 0);
         assert_eq!(config.destinations.len(), 2);
-        assert_eq!(config.destinations[0].name, "dest-1");
-        assert_eq!(config.destinations[0].key.expose(), "a");
-        assert_eq!(config.destinations[1].key.expose(), "b");
+        assert_eq!(config.destinations[0].name(), "dest-1");
+        assert_eq!(config.destinations[0].key().expose(), "a");
+        assert_eq!(config.destinations[1].key().expose(), "b");
     }
 
     #[test]
@@ -220,8 +242,8 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen.port(), 1935);
         assert_eq!(config.destinations.len(), 2);
-        assert_eq!(config.destinations[1].url, "rtmp://127.0.0.1:1936/live");
-        assert_eq!(config.destinations[1].key.expose(), "b");
+        assert_eq!(config.destinations[1].url(), "rtmp://127.0.0.1:1936/live");
+        assert_eq!(config.destinations[1].key().expose(), "b");
         let empty = parse(std::iter::empty::<&str>(), None).unwrap();
         assert!(empty.destinations.is_empty());
     }
@@ -240,7 +262,7 @@ mod tests {
             .into_iter()
             .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             Some(ignored.display().to_string()),
             None,
             None,
@@ -264,7 +286,7 @@ mod tests {
         let config = Config::parse(
             std::iter::empty(),
             None,
-            None,
+            cli_dests(None),
             Some(saved.display().to_string()),
             None,
             None,
@@ -290,7 +312,7 @@ mod tests {
             .into_iter()
             .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             None,
             None,
             None,
@@ -314,7 +336,7 @@ mod tests {
             .into_iter()
             .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             None,
             None,
             Some("  from-env  ".into()),
@@ -339,7 +361,7 @@ mod tests {
             .into_iter()
             .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             None,
             None,
             Some("from-env".into()),
@@ -357,7 +379,7 @@ mod tests {
                 .into_iter()
                 .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             None,
             None,
             None,
@@ -380,7 +402,7 @@ mod tests {
             .into_iter()
             .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             None,
             None,
             None,
@@ -406,7 +428,7 @@ mod tests {
             .into_iter()
             .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             None,
             None,
             None,
@@ -427,7 +449,7 @@ mod tests {
             .into_iter()
             .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             None,
             None,
             None,
@@ -442,7 +464,7 @@ mod tests {
                 .into_iter()
                 .map(str::to_string),
             None,
-            None,
+            cli_dests(None),
             None,
             None,
             None,
@@ -452,5 +474,68 @@ mod tests {
             Ok(_) => panic!("--ingest-key without a value was accepted"),
         };
         assert_eq!(missing, "missing value for --ingest-key");
+    }
+
+    #[test]
+    fn named_dest_keeps_a_comma_key_out_of_the_url() {
+        let dir = empty_data_dir();
+        let config = Config::parse(
+            [
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1:0",
+                "--dest",
+                "twitch=rtmps://live.example/app",
+            ]
+            .into_iter()
+            .map(str::to_string),
+            None,
+            CliDests {
+                env: Some("rtmp://127.0.0.1/live/ignored".into()),
+                keys: |var: &str| {
+                    if var.contains("TWITCH") && var.ends_with("_KEY") {
+                        Some("comma,key".into())
+                    } else {
+                        None
+                    }
+                },
+            },
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.destinations.len(), 1);
+        assert_eq!(config.destinations[0].name(), "twitch");
+        assert_eq!(config.destinations[0].url(), "rtmps://live.example:443/app");
+        assert_eq!(config.destinations[0].key().expose(), "comma,key");
+        assert!(config.destinations[0].url().starts_with("rtmps://"));
+
+        let err = match Config::parse(
+            [
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--dest",
+                "edge=rtmp://user:s3cret@127.0.0.1/live",
+            ]
+            .into_iter()
+            .map(str::to_string),
+            None,
+            CliDests {
+                env: None,
+                keys: |_: &str| Some("k".into()),
+            },
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("userinfo in the server URL was accepted"),
+        };
+        assert!(err.contains("user:password@"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
     }
 }
