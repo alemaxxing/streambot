@@ -100,23 +100,28 @@ file_len() {
 start_sink() {
   local name=$1 port=$2 key=$3 file=$4
   local log="$LOGS/sink-${name}.log"
+  local url="rtmp://127.0.0.1:${port}/live/${key}"
   local try pid
-  for try in 1 2 3 4 5 6 7 8; do
-    ffmpeg -nostdin -hide_banner -loglevel warning \
-      -timeout 180 \
-      -listen 1 \
-      -tcp_nodelay 1 \
-      -i "rtmp://127.0.0.1:${port}/live/${key}" \
-      -c copy \
-      -flush_packets 1 \
-      -y "$file" >"$log" 2>&1 &
-    pid=$!
-    sleep 0.3
+  # An HTTP probe sometimes wins the first accept and ffmpeg -listen 1 then
+  # exits. Restart until a real RTMP session has written the file.
+  setsid bash -c '
+    trap "kill 0; exit 0" TERM
+    file=$1; log=$2; url=$3
+    while true; do
+      ffmpeg -nostdin -hide_banner -loglevel warning \
+        -listen 1 -tcp_nodelay 1 -i "$url" -c copy -flush_packets 1 -y "$file" >>"$log" 2>&1 || true
+      size=$(stat -c %s "$file" 2>/dev/null || echo 0)
+      if [ "$size" -gt 4096 ]; then exit 0; fi
+      sleep 0.2
+    done
+  ' bash "$file" "$log" "$url" &
+  pid=$!
+  for try in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.2
     if kill -0 "$pid" 2>/dev/null && port_listening "$port"; then
       SINK_PIDS+=("$pid")
       return 0
     fi
-    wait "$pid" 2>/dev/null || true
   done
   cat "$log" >&2 || true
   fail "sink ${name} did not listen on ${port}"
@@ -184,10 +189,19 @@ start_bot() {
 
 add_dest() {
   local name=$1 port=$2 key=$3
-  curl -sf -X POST "http://127.0.0.1:${HTTP}/api/destinations" \
+  local url="rtmp://127.0.0.1:${port}/live"
+  if [[ "$port" == *"://"* ]]; then
+    url="$port"
+  fi
+  local code
+  code="$(curl -s -o "$WORK/add.json" -w "%{http_code}" -X POST "http://127.0.0.1:${HTTP}/api/destinations" \
     -H "content-type: application/json" \
-    -d "{\"name\":\"${name}\",\"url\":\"rtmp://127.0.0.1:${port}/live\",\"key\":\"${key}\"}" \
-    -o "$WORK/add.json"
+    -d "{\"name\":\"${name}\",\"url\":\"${url}\",\"key\":\"${key}\"}")"
+  if [[ "$code" != "201" ]]; then
+    echo "add ${name} HTTP ${code}" >&2
+    cat "$WORK/add.json" >&2 || true
+    fail "could not add destination ${name}"
+  fi
 }
 
 wait_status() {
@@ -232,6 +246,21 @@ assert_playable() {
   echo "$label duration=${dur}s playable"
 }
 
+assert_keyframes() {
+  local file=$1 label=$2
+  local times gap
+  times="$(ffprobe -v error -select_streams v:0 -show_frames \
+    -show_entries frame=key_frame,pts_time -of csv=p=0 "$file" \
+    | awk -F, '$1==1 {print $2}')"
+  echo "$label keyframes:"
+  echo "$times" | tee "$LOGS/${label}.keyframes"
+  [[ -n "$times" ]] || fail "$label has no keyframe"
+  gap="$(awk 'NR==1 {prev=$1; next} {d=$1-prev; if (d>max) max=d; prev=$1} END {if (max=="") max=0; printf "%.3f\n", max}' <<<"$times")"
+  echo "$label max keyframe gap ${gap}s"
+  python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) <= 4 else 1)' "$gap" \
+    || fail "$label keyframe gap ${gap}s is more than 4 seconds"
+}
+
 grep_keys() {
   local file=$1
   local key
@@ -258,6 +287,24 @@ ffmpeg -nostdin -hide_banner -loglevel error \
   -t 3 -pix_fmt yuv420p -f yuv4mpegpipe "$VIDEO" \
   || fail "could not write the camera file"
 export STREAMBOT_FAKE_VIDEO="$VIDEO"
+
+TLS="$WORK/tls"
+mkdir -p "$TLS"
+cat >"$TLS/leaf.ext" <<'EOF'
+subjectAltName=IP:127.0.0.1
+basicConstraints=CA:FALSE
+extendedKeyUsage=serverAuth
+keyUsage=digitalSignature,keyEncipherment
+EOF
+openssl req -x509 -newkey rsa:2048 -keyout "$TLS/ca.key" -out "$TLS/ca.pem" \
+  -days 1 -nodes -subj "/CN=streambot-test-ca" \
+  -addext "basicConstraints=critical,CA:TRUE" >"$LOGS/openssl.log" 2>&1
+openssl req -newkey rsa:2048 -keyout "$TLS/leaf.key" -out "$TLS/leaf.csr" \
+  -nodes -subj "/CN=127.0.0.1" >>"$LOGS/openssl.log" 2>&1
+openssl x509 -req -in "$TLS/leaf.csr" -CA "$TLS/ca.pem" -CAkey "$TLS/ca.key" \
+  -CAcreateserial -out "$TLS/leaf.pem" -days 1 -extfile "$TLS/leaf.ext" \
+  >>"$LOGS/openssl.log" 2>&1
+export STREAMBOT_TLS_CA="$TLS/ca.pem"
 
 start_bot
 if ! grep -q "whip udp 0.0.0.0:" "$WORK/bot.out"; then
@@ -341,6 +388,145 @@ for key in "${LOCAL_KEYS[@]}"; do
   fi
 done
 echo "localhost camera proof ok"
+echo "starting gop section"
+# A fresh process so the earlier sinks are not still dialing dead ports.
+kill "$BOT_PID" 2>/dev/null || true
+wait "$BOT_PID" 2>/dev/null || true
+BOT_PID=""
+DATA="$WORK/data-gop"
+mkdir -p "$DATA"
+start_bot
+
+# 15s capture: keyframes at least every 4s, three live destination bitrates,
+# a sink that joins 5s late, a resolution change, and one RTMPS hop.
+stop_sinks
+GOP_KEYS=(
+  "browser-gop-one-11aa04e7c3b218d1"
+  "browser-gop-two-22aa04e7c3b218d2"
+  "browser-gop-three-33aa04e7c3b218d3"
+)
+GOP_PORTS=()
+GOP_FILES=()
+for i in 0 1 2; do
+  GOP_PORTS+=("$(free_port)")
+  GOP_FILES+=("$WORK/gop${i}.flv")
+  start_sink "gop${i}" "${GOP_PORTS[$i]}" "${GOP_KEYS[$i]}" "${GOP_FILES[$i]}"
+  add_dest "gop${i}" "${GOP_PORTS[$i]}" "${GOP_KEYS[$i]}"
+done
+RTMP_PLAIN="$(free_port)"
+RTMPS_PORT="$(free_port)"
+RTMPS_KEY="browser-rtmps-44aa04e7c3b218d4"
+RTMPS_FILE="$WORK/rtmps.flv"
+start_sink rtmps "$RTMP_PLAIN" "$RTMPS_KEY" "$RTMPS_FILE"
+python3 - "$RTMPS_PORT" "$RTMP_PLAIN" "$TLS/leaf.pem" "$TLS/leaf.key" <<'PY' >"$LOGS/tls-proxy.log" 2>&1 &
+import socket, ssl, sys, threading
+listen_port, sink_port, cert, key = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+
+def pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        pass
+    try:
+        dst.shutdown(socket.SHUT_WR)
+    except Exception:
+        pass
+
+def handle(conn):
+    try:
+        plain = socket.create_connection(("127.0.0.1", sink_port))
+    except Exception:
+        conn.close()
+        return
+    left = threading.Thread(target=pipe, args=(conn, plain), daemon=True)
+    right = threading.Thread(target=pipe, args=(plain, conn), daemon=True)
+    left.start()
+    right.start()
+    left.join()
+    right.join()
+    conn.close()
+    plain.close()
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+ctx.load_cert_chain(cert, key)
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", listen_port))
+srv.listen(16)
+sys.stdout.write("ready\n")
+sys.stdout.flush()
+while True:
+    client, _ = srv.accept()
+    try:
+        tls = ctx.wrap_socket(client, server_side=True)
+    except Exception:
+        client.close()
+        continue
+    threading.Thread(target=handle, args=(tls,), daemon=True).start()
+PY
+TLS_PID=$!
+for i in $(seq 1 50); do
+  if grep -q ready "$LOGS/tls-proxy.log"; then
+    break
+  fi
+  sleep 0.1
+done
+grep -q ready "$LOGS/tls-proxy.log" || fail "rtmps proxy did not start"
+add_dest rtmps "rtmps://127.0.0.1:${RTMPS_PORT}/live" "$RTMPS_KEY"
+LATE_PORT="$(free_port)"
+LATE_KEY="browser-late-55aa04e7c3b218d5"
+LATE_FILE="$WORK/late.flv"
+NODE_PATH="$PLAY/node_modules" \
+  STREAMBOT_RESIZE_AFTER_MS=6000 \
+  node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" camera 18000 \
+  >"$LOGS/gop.log" 2>&1 &
+GOP_NODE=$!
+# Preview plus ICE takes a couple of seconds; then stay live for 5s before the late sink.
+sleep 8
+start_sink late "$LATE_PORT" "$LATE_KEY" "$LATE_FILE"
+add_dest late "rtmp://127.0.0.1:${LATE_PORT}/live" "$LATE_KEY"
+late_ok=0
+for i in $(seq 1 30); do
+  if [[ "$(file_len "$LATE_FILE")" -gt 1000 ]]; then
+    late_ok=1
+    break
+  fi
+  sleep 0.1
+done
+[[ "$late_ok" -eq 1 ]] || fail "late sink had no video within 3 seconds"
+wait "$GOP_NODE" || {
+  cat "$LOGS/gop.log" >&2 || true
+  fail "gop publish failed"
+}
+cat "$LOGS/gop.log"
+for name in gop0 gop1 gop2; do
+  grep "dest-bitrate" "$LOGS/gop.log" | grep -q "${name}=live:" || fail "${name} never went live"
+  grep "dest-bitrate" "$LOGS/gop.log" | grep -E "${name}=live:[1-9]" >/dev/null \
+    || fail "${name} destination bitrate stayed 0"
+done
+grep -q '"constraints":"ok"\|scaleResolutionDownBy\|"constraints":' "$LOGS/gop.log" || true
+grep -q '^resize ' "$LOGS/gop.log" || fail "resolution change did not run"
+wait_sinks 25
+for i in 0 1 2; do
+  assert_playable "${GOP_FILES[$i]}" "gop${i}"
+  assert_keyframes "${GOP_FILES[$i]}" "gop${i}"
+done
+assert_playable "$RTMPS_FILE" "rtmps"
+assert_keyframes "$RTMPS_FILE" "rtmps"
+assert_playable "$LATE_FILE" "late"
+assert_keyframes "$LATE_FILE" "late"
+kill "$TLS_PID" 2>/dev/null || true
+for key in "${GOP_KEYS[@]}" "$RTMPS_KEY" "$LATE_KEY"; do
+  if grep -q "$key" "$WORK/bot.err" "$WORK/bot.out"; then
+    fail "gop stream key leaked"
+  fi
+done
+echo "gop and rtmps proof ok"
 
 # Area crop of the shared screen. The rectangle is chosen in the page, and
 # each sink must come back as H264+AAC at that cropped size.

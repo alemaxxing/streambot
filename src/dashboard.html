@@ -722,6 +722,7 @@ async function goLive() {
     throw new Error(message);
   }
   await pc.setRemoteDescription({ type: "answer", sdp: text });
+  window.__streambotPc = pc;
   document.getElementById("live-start").disabled = true;
   document.getElementById("live-stop").disabled = false;
   window.__streambotLive = "up";

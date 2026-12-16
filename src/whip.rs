@@ -511,6 +511,11 @@ async fn drive(
             Ok(timeout) => timeout,
             Err(err) => break Err(err),
         };
+        // WebRTC only emits an IDR when asked. One request at the start leaves a
+        // single keyframe at t=0, and a player that needs a later IDR stays black.
+        if session.last_pli.elapsed() >= Duration::from_secs(2) {
+            session.want_pli = true;
+        }
         if session.want_pli && session.last_pli.elapsed() >= Duration::from_millis(200) {
             if let Some(mid) = session.video_mid {
                 if send_pli(&mut session.rtc, mid) {
