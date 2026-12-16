@@ -206,7 +206,7 @@ fn svg(body: &'static str) -> Response {
     (
         [
             (header::CONTENT_TYPE, "image/svg+xml"),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::CACHE_CONTROL, "no-store"),
         ],
         body,
     )
@@ -564,7 +564,10 @@ mod tests {
         assert!(page.contains("id=\"preset\""));
         assert!(page.contains("/assets/tokens.css"));
         assert!(page.contains("/assets/components.css"));
-        assert!(page.contains("/favicon.svg"));
+        assert!(page.contains("/favicon.svg?v=3"));
+        assert!(page.contains("width=\"8.5\""));
+        assert!(page.contains("width=\"15.5\""));
+        assert!(!page.contains("sb-mark\" aria-hidden=\"true\"></span>"));
         assert!(page.contains("class=\"sb-app\""));
         assert!(page.contains("Stream Bot"));
         assert!(page.contains(">Go live<"));

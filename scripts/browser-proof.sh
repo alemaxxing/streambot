@@ -250,7 +250,19 @@ for i in 0 1 2; do
   start_sink "$i" "${PORTS[$i]}" "${KEYS[$i]}" "${FILES[$i]}"
 done
 
+# Real frames, not Chrome's built-in green test pattern. Chrome re-encodes
+# this file as H264 (constrained baseline first, then the other profiles).
+VIDEO="$WORK/camera.y4m"
+ffmpeg -nostdin -hide_banner -loglevel error \
+  -f lavfi -i "testsrc=size=320x180:rate=30" \
+  -t 3 -pix_fmt yuv420p -f yuv4mpegpipe "$VIDEO" \
+  || fail "could not write the camera file"
+export STREAMBOT_FAKE_VIDEO="$VIDEO"
+
 start_bot
+if ! grep -q "whip udp 0.0.0.0:" "$WORK/bot.out"; then
+  fail "whip socket is not a wildcard bind"
+fi
 for i in 0 1 2; do
   add_dest "${NAMES[$i]}" "${PORTS[$i]}" "${KEYS[$i]}"
 done
@@ -259,7 +271,9 @@ wait_status '(.ingest.publishing | not) and (.destinations | length == 3 and all
 echo "idle status:"
 jq '{ingest, destinations: [.destinations[] | {name, state}]}' "$WORK/status.json"
 
+mkdir -p /opt/cursor/artifacts
 NODE_PATH="$PLAY/node_modules" \
+  STREAMBOT_HEADER_SHOT=/opt/cursor/artifacts/header-mark.png \
   node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" camera 9000 \
   >"$LOGS/camera.log" 2>&1 || {
     cat "$LOGS/camera.log" >&2 || true
@@ -289,6 +303,44 @@ if [[ -f "$DATA/destinations.json" ]]; then
 fi
 
 echo "camera proof ok"
+
+# Same publish with the page opened as localhost. The Host header is then
+# "localhost" rather than "127.0.0.1", and Chrome may prefer ::1.
+stop_sinks
+LOCAL_KEYS=(
+  "browser-local-one-55c0e1aa90b31f70"
+  "browser-local-two-18aa04e7c3b218e1"
+  "browser-local-three-c7e04319aa62c5f5"
+)
+LOCAL_PORTS=()
+LOCAL_FILES=()
+for i in 0 1 2; do
+  LOCAL_PORTS+=("$(free_port)")
+  LOCAL_FILES+=("$WORK/local${i}.flv")
+  start_sink "local${i}" "${LOCAL_PORTS[$i]}" "${LOCAL_KEYS[$i]}" "${LOCAL_FILES[$i]}"
+  add_dest "local${i}" "${LOCAL_PORTS[$i]}" "${LOCAL_KEYS[$i]}"
+done
+if ! curl -sf --resolve "localhost:${HTTP}:127.0.0.1" -o /dev/null "http://localhost:${HTTP}/api/status"; then
+  fail "dashboard was not reachable at http://localhost:${HTTP}/"
+fi
+NODE_PATH="$PLAY/node_modules" \
+  node "$ROOT/scripts/browser-live.cjs" "http://localhost:${HTTP}/" camera 9000 \
+  >"$LOGS/localhost.log" 2>&1 || {
+    cat "$LOGS/localhost.log" >&2 || true
+    fail "localhost camera publish failed"
+  }
+cat "$LOGS/localhost.log"
+grep -q "ingest-bitrate" "$LOGS/localhost.log" || fail "localhost publish did not report a bitrate"
+wait_sinks 20
+for i in 0 1 2; do
+  assert_playable "${LOCAL_FILES[$i]}" "local${i}"
+done
+for key in "${LOCAL_KEYS[@]}"; do
+  if grep -q "$key" "$WORK/bot.err" "$WORK/bot.out"; then
+    fail "localhost stream key leaked"
+  fi
+done
+echo "localhost camera proof ok"
 
 # Area crop of the shared screen. The rectangle is chosen in the page, and
 # each sink must come back as H264+AAC at that cropped size.

@@ -3,6 +3,7 @@ const { chromium } = require("playwright");
 const url = process.argv[2];
 const mode = process.argv[3] || "camera";
 const holdMs = Number(process.argv[4] || "9000");
+const videoFile = process.env.STREAMBOT_FAKE_VIDEO || "";
 
 function fail(message, code) {
   console.error(message);
@@ -10,21 +11,31 @@ function fail(message, code) {
 }
 
 (async () => {
+  const args = [
+    "--use-fake-device-for-media-stream",
+    "--use-fake-ui-for-media-stream",
+    "--disable-features=WebRtcHideLocalIpsWithMdns",
+    "--auto-select-desktop-capture-source=Entire screen",
+    "--allow-http-screen-capture",
+    "--autoplay-policy=no-user-gesture-required",
+  ];
+  if (videoFile) {
+    args.push("--use-file-for-fake-video-capture=" + videoFile);
+  }
+  if (new URL(url).hostname === "localhost") {
+    args.push("--host-resolver-rules=MAP localhost 127.0.0.1");
+  }
   const browser = await chromium.launch({
     headless: true,
-    args: [
-      "--use-fake-device-for-media-stream",
-      "--use-fake-ui-for-media-stream",
-      "--disable-features=WebRtcHideLocalIpsWithMdns",
-      "--auto-select-desktop-capture-source=Entire screen",
-      "--allow-http-screen-capture",
-      "--autoplay-policy=no-user-gesture-required",
-    ],
+    args,
   });
   const page = await browser.newPage();
   page.on("console", (msg) => console.log("page:", msg.type(), msg.text()));
   page.on("pageerror", (err) => console.log("pageerror:", err.message));
   await page.goto(url, { waitUntil: "domcontentloaded" });
+  if (process.env.STREAMBOT_HEADER_SHOT) {
+    await page.locator(".sb-header").screenshot({ path: process.env.STREAMBOT_HEADER_SHOT });
+  }
   const button = mode === "screen" ? "#screen-btn" : mode === "area" ? "#area-btn" : "#cam-btn";
   await page.click(button);
   const preview = await page
@@ -127,7 +138,25 @@ function fail(message, code) {
     }
     console.log("area-size width=" + size.width + " height=" + size.height);
   }
-  await page.waitForTimeout(holdMs);
+  const statusUrl = new URL("/api/status", url).toString();
+  let peak = 0;
+  const holdUntil = Date.now() + holdMs;
+  while (Date.now() < holdUntil) {
+    await page.waitForTimeout(500);
+    if (mode !== "camera") continue;
+    const bits = await page.evaluate(async (statusUrl) => {
+      const res = await fetch(statusUrl);
+      if (!res.ok) return 0;
+      const body = await res.json();
+      return body.ingest && body.ingest.bitrate ? body.ingest.bitrate : 0;
+    }, statusUrl);
+    if (bits > peak) peak = bits;
+    console.log("ingest-bitrate", bits);
+  }
+  if (mode === "camera" && peak <= 0) {
+    await browser.close();
+    fail("ingest bitrate stayed 0", 1);
+  }
   await page.click("#live-stop");
   await page.waitForFunction(() => window.__streambotLive === "down", null, {
     timeout: 10000,

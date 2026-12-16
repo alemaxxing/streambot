@@ -269,6 +269,9 @@ async fn forward(
     if weak.upgrade().is_none() {
         return Ok(());
     }
+    let Some(first_key) = wait_for_keyframe(weak, packets).await? else {
+        return Ok(());
+    };
     let addr = dest.resolve().await?;
     let target = redact_stream_url(&dest.url);
     let mut tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
@@ -282,22 +285,25 @@ async fn forward(
         let mut tls = crate::tls::connect(&host, tcp)
             .await
             .map_err(|err| format!("connect to {target}: {err}"))?;
-        let (session, started) = open_session(&mut tls, dest, state, meter).await?;
-        log_state(dest, state, sink);
+        let (session, started) = open_session(&mut tls, dest, meter).await?;
         let (reader, writer) = tokio::io::split(tls);
-        pump(reader, writer, session, dest, weak, packets, started, meter).await
+        pump(
+            reader, writer, session, dest, weak, packets, started, meter, state, sink, first_key,
+        )
+        .await
     } else {
-        let (session, started) = open_session(&mut tcp, dest, state, meter).await?;
-        log_state(dest, state, sink);
+        let (session, started) = open_session(&mut tcp, dest, meter).await?;
         let (reader, writer) = tcp.into_split();
-        pump(reader, writer, session, dest, weak, packets, started, meter).await
+        pump(
+            reader, writer, session, dest, weak, packets, started, meter, state, sink, first_key,
+        )
+        .await
     }
 }
 
 async fn open_session<S>(
     sock: &mut S,
     dest: &Destination,
-    state: &mut ConnectionState,
     meter: Option<&Meter>,
 ) -> Result<(ClientSessionAny, Instant), String>
 where
@@ -312,11 +318,27 @@ where
         session = apply_input(sock, session, started, &remaining, meter).await?;
     }
     session = open_publish(sock, session, started, dest, meter).await?;
-    *state = state
-        .clone()
-        .live(0)
-        .map_err(|_| "destination was not connecting".to_string())?;
     Ok((session, started))
+}
+
+/// Stay connecting until a video keyframe exists. Opening the RTMP session
+/// earlier makes the platform show a connected encoder with a black picture.
+async fn wait_for_keyframe(
+    weak: &Weak<Fanout>,
+    packets: &mut broadcast::Receiver<MediaPacket>,
+) -> Result<Option<MediaPacket>, String> {
+    ask_keyframe(weak);
+    loop {
+        if weak.upgrade().is_none() {
+            return Ok(None);
+        }
+        match packets.recv().await {
+            Ok(packet) if starts_at_keyframe(&packet) => return Ok(Some(packet)),
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => ask_keyframe(weak),
+            Err(broadcast::error::RecvError::Closed) => return Ok(None),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,16 +351,28 @@ async fn pump<R, W>(
     packets: &mut broadcast::Receiver<MediaPacket>,
     started: Instant,
     meter: Option<&Meter>,
+    state: &mut ConnectionState,
+    sink: &Option<StatusSink>,
+    first_key: MediaPacket,
 ) -> Result<(), String>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let writer = Arc::new(Mutex::new(writer));
+    {
+        let mut writer = writer.lock().await;
+        send_prelude(&mut *writer, &mut session, weak, meter).await?;
+        write_media(&mut *writer, &mut session, &first_key, meter).await?;
+    }
+    *state = state
+        .clone()
+        .live(0)
+        .map_err(|_| "destination was not connecting".to_string())?;
+    log_state(dest, state, sink);
     let mut buf = vec![0u8; 16 * 1024];
-    let mut need_keyframe = true;
-    let mut asked = true;
-    ask_keyframe(weak);
+    let mut need_keyframe = false;
+    let mut asked = false;
     loop {
         tokio::select! {
             biased;
@@ -581,6 +615,35 @@ mod tests {
         );
         assert!(!err.contains("super-secret-key"));
         assert!(err.contains("[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn a_destination_does_not_proceed_without_a_keyframe() {
+        let fanout = crate::session::Fanout::new();
+        let weak = std::sync::Arc::downgrade(&fanout);
+        let mut packets = fanout.subscribe();
+        fanout.push(crate::session::MediaPacket {
+            kind: crate::session::MediaKind::Script,
+            timestamp: 0,
+            payload: bytes::Bytes::from_static(b"meta"),
+        });
+        let pending = tokio::spawn(async move { wait_for_keyframe(&weak, &mut packets).await });
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            result = &mut pending => panic!("publish proceeded before a keyframe: {result:?}"),
+        }
+        fanout.push(crate::session::MediaPacket {
+            kind: crate::session::MediaKind::Video,
+            timestamp: 0,
+            payload: bytes::Bytes::from_static(&[0x17, 0x01, 0x00, 0x00, 0x00, 0x65]),
+        });
+        let got = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("timed out")
+            .expect("task")
+            .expect("wait");
+        assert!(got.is_some());
     }
 
     #[test]

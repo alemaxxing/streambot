@@ -234,6 +234,21 @@ impl AudioAssembler {
     }
 
     fn decode(&mut self, packet: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
+        let decoded =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.decode_pcm(packet)));
+        match decoded {
+            Ok(pcm) => pcm,
+            Err(_) => {
+                eprintln!("streambot: opus packet dropped");
+                if let Ok(decoder) = OpusDecoder::new(AAC_RATE, self.channels) {
+                    self.decoder = decoder;
+                }
+                None
+            }
+        }
+    }
+
+    fn decode_pcm(&mut self, packet: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
         let mut pcm = vec![0f32; 5760 * self.channels];
         let samples = self.decoder.decode_float(packet, &mut pcm, false).ok()?;
         if samples == 0 {
