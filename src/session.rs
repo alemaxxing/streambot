@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{broadcast, Notify};
 
 /// How many media packets a destination may have unread before it has lagged.
@@ -117,6 +117,17 @@ impl Fanout {
         self.headers.lock().expect("headers").note(&packet);
         let _ = self.tx.send(packet);
     }
+}
+
+/// Queue the publish for the relay. `Err` means the channel is full or closed.
+pub(crate) fn enqueue_publish(
+    joins: &tokio::sync::mpsc::Sender<Weak<Fanout>>,
+    fanout: &Arc<Fanout>,
+) -> Result<(), &'static str> {
+    joins
+        .try_send(Arc::downgrade(fanout))
+        .map(|_| ())
+        .map_err(|_| "relay is not receiving publishes")
 }
 
 #[cfg(test)]

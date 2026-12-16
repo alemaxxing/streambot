@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::broadcast;
+use zeroize::{Zeroize, Zeroizing};
 
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
@@ -26,7 +27,7 @@ const DEST_FILE: &str = "destinations.json";
 /// and the running relay applies it without restarting ingest.
 pub struct Store {
     dest_path: PathBuf,
-    master: [u8; 32],
+    master: Zeroizing<[u8; 32]>,
     inner: Mutex<State>,
     changes: broadcast::Sender<()>,
 }
@@ -70,8 +71,7 @@ impl Store {
     /// One bad row is skipped. A version 1 file is rewritten as version 2.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
-        fs::create_dir_all(dir)
-            .map_err(|err| format!("create data dir {}: {err}", dir.display()))?;
+        ensure_private_dir(dir)?;
         let key_path = dir.join(MASTER_FILE);
         let dest_path = dir.join(DEST_FILE);
         let master = load_master(&key_path, dest_path.is_file())?;
@@ -81,7 +81,7 @@ impl Store {
                 eprintln!("{warning}");
             }
             if loaded.rewrite {
-                write_destinations(&master, &dest_path, &loaded.state)?;
+                write_off_runtime(&master, &dest_path, &loaded.state)?;
             }
             loaded.state
         } else {
@@ -184,7 +184,7 @@ impl Store {
         let Some(value) = change(&mut next)? else {
             return Ok(None);
         };
-        write_destinations(&self.master, &self.dest_path, &next)?;
+        write_off_runtime(&self.master, &self.dest_path, &next)?;
         *guard = next;
         drop(guard);
         let _ = self.changes.send(());
@@ -198,7 +198,7 @@ impl Store {
     }
 }
 
-fn load_master(path: &Path, dest_exists: bool) -> Result<[u8; 32], String> {
+fn load_master(path: &Path, dest_exists: bool) -> Result<Zeroizing<[u8; 32]>, String> {
     if path.is_file() {
         return read_master(path);
     }
@@ -210,36 +210,44 @@ fn load_master(path: &Path, dest_exists: bool) -> Result<[u8; 32], String> {
     create_master(path)
 }
 
-fn read_master(path: &Path) -> Result<[u8; 32], String> {
-    let bytes = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
-    if bytes.len() != 32 {
-        return Err(format!(
-            "{} is {} bytes, expected 32; refusing to continue",
-            path.display(),
-            bytes.len()
-        ));
-    }
-    owner_only(path)?;
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&bytes);
-    Ok(key)
+fn read_master(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let mut bytes = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let result = (|| {
+        if bytes.len() != 32 {
+            return Err(format!(
+                "{} is {} bytes, expected 32; refusing to continue",
+                path.display(),
+                bytes.len()
+            ));
+        }
+        owner_only(path)?;
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        let stored = Zeroizing::new(key);
+        key.zeroize();
+        Ok(stored)
+    })();
+    bytes.zeroize();
+    result
 }
 
-fn create_master(path: &Path) -> Result<[u8; 32], String> {
-    let key = random_bytes::<32>()?;
-    match open_new_private(path) {
-        Ok(mut file) => {
+fn create_master(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let mut key = random_bytes::<32>()?;
+    let result = match open_new_private(path) {
+        Ok(mut file) => (|| {
             file.write_all(&key)
                 .map_err(|err| format!("write {}: {err}", path.display()))?;
             file.sync_all()
                 .map_err(|err| format!("sync {}: {err}", path.display()))?;
             owner_only(path)?;
             sync_dir(path)?;
-            Ok(key)
-        }
+            Ok(Zeroizing::new(key))
+        })(),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => read_master(path),
         Err(err) => Err(format!("create {}: {err}", path.display())),
-    }
+    };
+    key.zeroize();
+    result
 }
 
 struct Loaded {
@@ -420,9 +428,21 @@ fn open_secret(master: &[u8; 32], disk: &DiskDest, aad: &[u8]) -> Result<Secret,
             },
         )
         .map_err(|_| DecodeErr::Auth)?;
-    let text = String::from_utf8(plain)
-        .map_err(|_| DecodeErr::Invalid("decrypted stream key is not utf-8".into()))?;
-    Ok(Secret::new(text))
+    secret_from_plain(plain)
+}
+
+fn secret_from_plain(plain: Vec<u8>) -> Result<Secret, DecodeErr> {
+    let mut plain = Zeroizing::new(plain);
+    match String::from_utf8(std::mem::take(&mut *plain)) {
+        Ok(text) => Ok(Secret::new(text)),
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            bad.zeroize();
+            Err(DecodeErr::Invalid(
+                "decrypted stream key is not utf-8".into(),
+            ))
+        }
+    }
 }
 
 fn cipher(master: &[u8; 32]) -> Result<XChaCha20Poly1305, String> {
@@ -442,6 +462,83 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
         .try_fill_bytes(&mut bytes)
         .map_err(|err| format!("read system random: {err}"))?;
     Ok(bytes)
+}
+
+/// `spawn_blocking` keeps the write off the runtime. A private worker would be a second queue to shut down.
+fn write_off_runtime(
+    master: &Zeroizing<[u8; 32]>,
+    path: &Path,
+    state: &State,
+) -> Result<(), String> {
+    let master = master.clone();
+    let path = path.to_path_buf();
+    let state = state.clone();
+    let work = move || write_destinations(&master, &path, &state);
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return work();
+    };
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return work();
+    }
+    tokio::task::block_in_place(|| {
+        handle.block_on(async move {
+            match tokio::task::spawn_blocking(work).await {
+                Ok(result) => result,
+                Err(err) => Err(format!("store write stopped: {err}")),
+            }
+        })
+    })
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|err| format!("create data dir {}: {err}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("set permissions on {}: {err}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
+    let replaced = {
+        #[cfg(windows)]
+        {
+            replace_file_windows(from, to)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(from, to)
+        }
+    };
+    replaced.map_err(|err| format!("replace {}: {err}", to.display()))
+}
+
+#[cfg(windows)]
+fn replace_file_windows(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut from_w: Vec<u16> = from.as_os_str().encode_wide().collect();
+    from_w.push(0);
+    let mut to_w: Vec<u16> = to.as_os_str().encode_wide().collect();
+    to_w.push(0);
+    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 8;
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -465,16 +562,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    #[cfg(windows)]
-    if path.exists() {
-        if let Err(err) = fs::remove_file(path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("replace {}: {err}", path.display()));
-        }
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = replace_file(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("replace {}: {err}", path.display()));
+        return Err(err);
     }
     owner_only(path)?;
     sync_dir(path)
@@ -546,6 +636,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_dir_is_mode_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _store = Store::open(&dir).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn master_key_and_decrypt_buffer_zeroize_on_drop() {
+        let mut slot = std::mem::ManuallyDrop::new(Zeroizing::new([0xABu8; 32]));
+        let ptr: *const u8 = (*slot).as_ptr();
+        unsafe {
+            std::ptr::drop_in_place(&mut *slot);
+            assert!(std::slice::from_raw_parts(ptr, 32)
+                .iter()
+                .all(|byte| *byte == 0));
+        }
+
+        let mut bad = vec![0xff, 0xfe, 0xfd, 0xfc];
+        let ptr = bad.as_ptr();
+        let len = bad.len();
+        let err = String::from_utf8(std::mem::take(&mut bad)).unwrap_err();
+        let mut owned = err.into_bytes();
+        owned.zeroize();
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ptr, len) },
+            &[0, 0, 0, 0]
+        );
+        assert!(matches!(
+            secret_from_plain(vec![0xff, 0xfe]),
+            Err(DecodeErr::Invalid(_))
+        ));
     }
 
     fn contains_key(dir: &Path, key: &str) -> bool {

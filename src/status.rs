@@ -103,11 +103,26 @@ pub(crate) struct Board {
     next_gen: AtomicU64,
 }
 
+struct StatusLease {
+    board: Arc<Board>,
+    id: DestId,
+    gen: u64,
+}
+
+impl Drop for StatusLease {
+    fn drop(&mut self) {
+        self.board.clear(self.id, self.gen);
+    }
+}
+
+/// Clones share one lease. The board row clears when the last clone drops.
+#[derive(Clone)]
 pub(crate) struct StatusSink {
     board: Arc<Board>,
     id: DestId,
     gen: u64,
     pub(crate) meter: Arc<Mutex<SlidingBytes>>,
+    _lease: Arc<StatusLease>,
 }
 
 /// `SourceKind` stored in an atomic byte. Callers pass [`SourceKind`].
@@ -207,6 +222,11 @@ impl Board {
             id,
             gen,
             meter,
+            _lease: Arc::new(StatusLease {
+                board: Arc::clone(self),
+                id,
+                gen,
+            }),
         }
     }
 
@@ -309,12 +329,6 @@ impl StatusSink {
         };
         self.board
             .update(self.id, self.gen, phase, last_error, clear_meter);
-    }
-}
-
-impl Drop for StatusSink {
-    fn drop(&mut self) {
-        self.board.clear(self.id, self.gen);
     }
 }
 

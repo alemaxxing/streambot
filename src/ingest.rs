@@ -38,27 +38,39 @@ pub async fn serve(
     ingest_key: Option<Secret>,
 ) -> Result<(), String> {
     let pending = Arc::new(AtomicUsize::new(0));
+    let mut conns = tokio::task::JoinSet::new();
     loop {
-        let (sock, _) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("accept: {e}"))?;
-        if pending.load(Ordering::Acquire) >= timeouts::PENDING_ACCEPTS {
-            eprintln!("streambot: ingest dropped a connection: too many waiting to publish");
-            drop(sock);
-            continue;
-        }
-        pending.fetch_add(1, Ordering::AcqRel);
-        let mut hold = PendingAccept::held(Arc::clone(&pending));
-        let slot = Arc::clone(&slot);
-        let joins = joins.clone();
-        let board = Arc::clone(&board);
-        let ingest_key = ingest_key.clone();
-        tokio::spawn(async move {
-            if let Err(err) = connection(sock, slot, joins, board, ingest_key, &mut hold).await {
-                eprintln!("streambot: ingest connection closed: {err}");
+        tokio::select! {
+            biased;
+            accepted = listener.accept() => {
+                let (sock, _) = accepted.map_err(|e| format!("accept: {e}"))?;
+                if pending.load(Ordering::Acquire) >= timeouts::PENDING_ACCEPTS {
+                    eprintln!("streambot: ingest dropped a connection: too many waiting to publish");
+                    drop(sock);
+                    continue;
+                }
+                pending.fetch_add(1, Ordering::AcqRel);
+                let mut hold = PendingAccept::held(Arc::clone(&pending));
+                let slot = Arc::clone(&slot);
+                let joins = joins.clone();
+                let board = Arc::clone(&board);
+                let ingest_key = ingest_key.clone();
+                conns.spawn(async move {
+                    if let Err(err) =
+                        connection(sock, slot, joins, board, ingest_key, &mut hold).await
+                    {
+                        eprintln!("streambot: ingest connection closed: {err}");
+                    }
+                });
             }
-        });
+            Some(joined) = conns.join_next(), if !conns.is_empty() => {
+                if let Err(err) = joined {
+                    if err.is_panic() {
+                        eprintln!("streambot: ingest connection task panicked");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -218,17 +230,28 @@ impl Conn {
                         self.write_results(results).await?;
                         ServerSessionAny::Completed(session)
                     } else {
-                        self.held = claim;
-                        let (session, results) =
-                            session.accept_publish(elapsed).map_err(|e| e.to_string())?;
-                        self.write_results(results).await?;
                         let fanout = Fanout::new();
-                        if self.joins.try_send(Arc::downgrade(&fanout)).is_err() {
+                        if crate::session::enqueue_publish(&self.joins, &fanout).is_err() {
+                            drop(claim);
                             eprintln!("streambot: relay is not receiving publishes");
+                            let (session, results) = session
+                                .reject_publish(
+                                    "NetStream.Publish.Failed",
+                                    "relay is not receiving publishes",
+                                    elapsed,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            self.write_results(results).await?;
+                            ServerSessionAny::Completed(session)
+                        } else {
+                            self.held = claim;
+                            let (session, results) =
+                                session.accept_publish(elapsed).map_err(|e| e.to_string())?;
+                            self.write_results(results).await?;
+                            self.fanout = Some(fanout);
+                            eprintln!("streambot: ingest publish started");
+                            ServerSessionAny::Publishing(session)
                         }
-                        self.fanout = Some(fanout);
-                        eprintln!("streambot: ingest publish started");
-                        ServerSessionAny::Publishing(session)
                     }
                 }
             }
@@ -431,5 +454,137 @@ mod tests {
             aac.messages(),
             vec!["audio sample rate is not 44.1 or 48 kHz".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_publish_channel_rejects_the_publish() {
+        let (tx, rx) = mpsc::channel(1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay = Arc::new(crate::status::RelaySwitch::new());
+        let board = Arc::new(Board::new(relay));
+        let slot = SourceSlot::new();
+        let watch = Arc::clone(&slot);
+        let serve_task = tokio::spawn(async move {
+            let _ = serve(listener, tx, board, slot, None).await;
+        });
+        client_publish(addr)
+            .await
+            .expect("first publish should be accepted");
+        let start = Instant::now();
+        while watch.kind().is_some() {
+            if start.elapsed() > std::time::Duration::from_secs(2) {
+                panic!("first publisher did not release the slot");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let err = client_publish(addr)
+            .await
+            .expect_err("a full publish channel was accepted");
+        assert!(
+            err.contains("Publish.Failed") || err.contains("not receiving"),
+            "{err}"
+        );
+        drop(rx);
+        serve_task.abort();
+    }
+
+    async fn client_publish(addr: std::net::SocketAddr) -> Result<(), String> {
+        use kodecs_rtmp::handshake::PeerType;
+        use kodecs_rtmp::sessions::{
+            ClientSession, ClientSessionAny, ClientSessionConfig, PublishMode,
+        };
+        let mut sock = TcpStream::connect(addr)
+            .await
+            .map_err(|err| err.to_string())?;
+        let remaining = crate::rtmp::handshake(&mut sock, PeerType::Client).await?;
+        let started = Instant::now();
+        let mut config = ClientSessionConfig::new();
+        config.tc_url = Some(format!("rtmp://{addr}/live"));
+        let mut session = ClientSessionAny::Disconnected(ClientSession::new(config));
+        if !remaining.is_empty() {
+            session = client_feed(&mut sock, session, started, &remaining).await?;
+        }
+        let mut connect_sent = false;
+        let mut publish_sent = false;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            if matches!(session, ClientSessionAny::Publishing(_)) {
+                return Ok(());
+            }
+            if matches!(session, ClientSessionAny::Disconnected(_)) && !connect_sent {
+                let ClientSessionAny::Disconnected(inner) = &mut session else {
+                    return Err("client session is not disconnected".into());
+                };
+                let result = inner
+                    .request_connection("live".into(), started.elapsed())
+                    .map_err(|err| err.to_string())?;
+                client_write(&mut sock, result).await?;
+                connect_sent = true;
+                continue;
+            }
+            if matches!(session, ClientSessionAny::Connected(_)) && !publish_sent {
+                let ClientSessionAny::Connected(inner) = &mut session else {
+                    return Err("client session is not connected".into());
+                };
+                let result = inner
+                    .request_publishing("cam".into(), PublishMode::Live, started.elapsed())
+                    .map_err(|err| err.to_string())?;
+                client_write(&mut sock, result).await?;
+                publish_sent = true;
+                continue;
+            }
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf))
+                .await
+                .map_err(|_| "timed out waiting for ingest".to_string())?
+                .map_err(|err| err.to_string())?;
+            if n == 0 {
+                return Err("ingest closed before publish".into());
+            }
+            session = client_feed(&mut sock, session, started, &buf[..n]).await?;
+        }
+    }
+
+    async fn client_write(
+        sock: &mut TcpStream,
+        result: kodecs_rtmp::sessions::ClientSessionResult,
+    ) -> Result<(), String> {
+        use kodecs_rtmp::sessions::ClientSessionResult;
+        if let ClientSessionResult::OutboundResponse(packet) = result {
+            sock.write_all(&packet.bytes)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn client_feed(
+        sock: &mut TcpStream,
+        session: kodecs_rtmp::sessions::ClientSessionAny,
+        started: Instant,
+        bytes: &[u8],
+    ) -> Result<kodecs_rtmp::sessions::ClientSessionAny, String> {
+        use kodecs_rtmp::sessions::{ClientSessionEvent, ClientSessionResult};
+        let (session, results) = session
+            .handle_input(bytes, started.elapsed())
+            .map_err(|err| err.to_string())?;
+        for result in results {
+            match result {
+                ClientSessionResult::OutboundResponse(packet) => {
+                    sock.write_all(&packet.bytes)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                }
+                ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected {
+                    code,
+                    ..
+                }) => return Err(format!("publish rejected ({code})")),
+                ClientSessionResult::RaisedEvent(
+                    ClientSessionEvent::ConnectionRequestRejected { code, .. },
+                ) => return Err(format!("connect rejected ({code})")),
+                _ => {}
+            }
+        }
+        Ok(session)
     }
 }

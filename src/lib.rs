@@ -9,6 +9,7 @@ mod session;
 mod source;
 mod status;
 mod store;
+mod task;
 mod timeouts;
 mod tls;
 mod whip;
@@ -104,7 +105,11 @@ pub async fn run(
         hosts,
         ephemeral.clone(),
     );
-    let dashboard_task = tokio::spawn(async move {
+    let mut tasks = tokio::task::JoinSet::new();
+    let relayed = relay.subscribe();
+    let ingest_board = Arc::clone(&board);
+    let (ingest_done_tx, ingest_done_rx) = tokio::sync::oneshot::channel();
+    tasks.spawn(async move {
         if let Err(err) = axum::serve(
             http,
             app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -114,16 +119,19 @@ pub async fn run(
             eprintln!("streambot: dashboard stopped: {err}");
         }
     });
-    let relayed = relay.subscribe();
-    let ingest_board = Arc::clone(&board);
-    let relay_task = tokio::spawn(async move {
+    tasks.spawn(async move {
         relay::run(store, ephemeral, rx, board, relayed).await;
     });
-    let result = ingest::serve(rtmp, tx, ingest_board, slot, ingest_key).await;
-    dashboard_task.abort();
-    relay_task.abort();
-    let _ = dashboard_task.await;
-    let _ = relay_task.await;
+    tasks.spawn(async move {
+        let result = ingest::serve(rtmp, tx, ingest_board, slot, ingest_key).await;
+        let _ = ingest_done_tx.send(result);
+    });
+    let result = match ingest_done_rx.await {
+        Ok(result) => result,
+        Err(_) => Err("ingest stopped".into()),
+    };
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
     result
 }
 

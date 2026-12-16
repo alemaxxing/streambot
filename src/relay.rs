@@ -195,6 +195,12 @@ impl Live {
     }
 }
 
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
 fn note(dest: &Destination, rest: &str) {
     let line = format!("streambot: destination {} {rest}", dest.name());
     eprintln!("{}", scrub(&line, dest.key()));
@@ -213,35 +219,91 @@ fn spawn_dest(
     board: Option<Arc<Board>>,
 ) -> Option<Running> {
     let weak = source?;
-    let fanout = weak.upgrade()?;
-    let packets = fanout.subscribe();
-    drop(fanout);
+    weak.upgrade()?;
     let sink = board.map(|board| board.open(dest.id()));
     let sources = sources.clone();
-    let name = dest.name().to_string();
-    let key = dest.key().clone();
     let alive = Arc::new(AtomicBool::new(true));
     let flag = Arc::clone(&alive);
     let stored = dest.clone();
     let handle = tokio::spawn(async move {
-        drive(dest, weak, packets, sources, sink).await;
-        flag.store(false, Ordering::Release);
-    });
-    let abort = handle.abort_handle();
-    tokio::spawn(async move {
-        if let Err(err) = handle.await {
-            if !err.is_cancelled() {
-                let text = scrub(&err.to_string(), &key);
-                eprintln!("streambot: destination {name} task stopped: {text}");
-            }
-        }
+        supervise(dest, weak, sources, sink, flag).await;
     });
     Some(Running {
         dest: stored,
-        abort,
+        abort: handle.abort_handle(),
         alive,
     })
 }
+
+async fn supervise(
+    dest: Destination,
+    weak: Weak<Fanout>,
+    sources: SourceWatch,
+    sink: Option<StatusSink>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut attempt = 0u32;
+    loop {
+        let Some(fanout) = weak.upgrade() else {
+            break;
+        };
+        let packets = fanout.subscribe();
+        drop(fanout);
+        let name = dest.name().to_string();
+        let mut child = crate::task::AbortOnDrop::spawn({
+            let dest = dest.clone();
+            let weak = weak.clone();
+            let sources = sources.clone();
+            let sink = sink.clone();
+            async move {
+                panic_for_test(&name);
+                drive(dest, weak, packets, sources, sink).await;
+            }
+        });
+        match child.wait().await {
+            Ok(()) => break,
+            Err(err) if err.is_panic() => {
+                attempt = attempt.saturating_add(1);
+                let message = "destination task panicked";
+                eprintln!("streambot: destination {} {message}", dest.name());
+                let Ok(state) = ConnectionState::Connecting.fail(attempt, message) else {
+                    break;
+                };
+                log_state(&dest, &state, &sink);
+                tokio::time::sleep(backoff_delay(attempt)).await;
+            }
+            Err(err) => {
+                if !err.is_cancelled() {
+                    let text = scrub(&err.to_string(), dest.key());
+                    eprintln!(
+                        "streambot: destination {} task stopped: {text}",
+                        dest.name()
+                    );
+                }
+                break;
+            }
+        }
+    }
+    alive.store(false, Ordering::Release);
+}
+
+#[cfg(any(debug_assertions, feature = "test-hooks"))]
+fn panic_for_test(name: &str) {
+    let Ok(target) = std::env::var("SB_TEST_PANIC_DEST") else {
+        return;
+    };
+    if target != name {
+        return;
+    }
+    static FIRED: AtomicBool = AtomicBool::new(false);
+    if FIRED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    panic!("destination task panicked");
+}
+
+#[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+fn panic_for_test(_name: &str) {}
 
 async fn drive(
     dest: Destination,

@@ -62,9 +62,32 @@ fn run(config: Config) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(streambot::run(
-        listen, store, ephemeral, dashboard, ingest_key,
-    ))
+    let result = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            result = streambot::run(listen, store, ephemeral, dashboard, ingest_key) => result,
+            stop = shutdown_signal() => stop,
+        }
+    });
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
+}
+
+async fn shutdown_signal() -> Result<(), String> {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|err| format!("sigterm handler: {err}"))?;
+        tokio::select! {
+            result = ctrl_c => result.map_err(|err| format!("ctrl-c handler: {err}")),
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ctrl_c.await.map_err(|err| format!("ctrl-c handler: {err}"))
+    }
 }
 
 impl Config {

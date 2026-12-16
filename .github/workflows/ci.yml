@@ -48,9 +48,9 @@ jobs:
           - shard: 0
             count: 7
           - shard: 1
-            count: 5
-          - shard: 2
             count: 6
+          - shard: 2
+            count: 7
           - shard: 3
             count: 8
     steps:

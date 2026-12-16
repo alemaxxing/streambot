@@ -115,6 +115,12 @@ impl Proc {
         self.child.as_ref().expect("child").id()
     }
 
+    fn signal(&self, sig: i32) {
+        let pid = i32::try_from(self.id()).expect("pid");
+        let rc = unsafe { libc::kill(pid, sig) };
+        assert_eq!(rc, 0, "signal {sig} to {pid}");
+    }
+
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -4164,4 +4170,132 @@ fn pending_accepts_are_capped_and_idle_ones_close() {
     }
     assert!(saw_idle, "idle close was not logged\n{}", bot.stderr());
     stop_bot(&mut bot);
+}
+
+fn exited_within(proc: &mut Proc, limit: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if proc.try_exited() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[test]
+fn sigterm_stops_relays_and_frees_the_port() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sigterm");
+    fs::create_dir_all(&dir).unwrap();
+    let key0 = "sigterm-key-one-c31a90";
+    let key1 = "sigterm-key-two-c31a91";
+    let port0 = free_port();
+    let port1 = free_port();
+    let ingest = free_port();
+    let url0 = format!("rtmp://127.0.0.1:{port0}/live/{key0}");
+    let url1 = format!("rtmp://127.0.0.1:{port1}/live/{key1}");
+    let mut sink0 = spawn_listening_sink(&dir, "sig0.flv", &url0, "40");
+    let mut sink1 = spawn_listening_sink(&dir, "sig1.flv", &url1, "40");
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_bot(&dir, &listen, &[url0, url1]);
+    let _base = dashboard_base(&mut bot);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "25");
+    wait_len(&dir.join("sig0.flv"), 8_000, Duration::from_secs(20));
+    wait_len(&dir.join("sig1.flv"), 8_000, Duration::from_secs(20));
+    bot.signal(libc::SIGTERM);
+    let status = bot.wait_timeout(Duration::from_secs(5));
+    assert!(status.success(), "sigterm exit {status}\n{}", bot.stderr());
+    let rebound = Instant::now();
+    let listener = loop {
+        match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, ingest)) {
+            Ok(listener) => break listener,
+            Err(err)
+                if err.kind() == ErrorKind::AddrInUse
+                    && rebound.elapsed() < Duration::from_millis(200) =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!(
+                "ingest port {ingest} not reusable after {:?}: {err}",
+                rebound.elapsed()
+            ),
+        }
+    };
+    drop(listener);
+    assert!(
+        exited_within(&mut sink0, Duration::from_secs(5)),
+        "sink 0 stayed open\n{}",
+        sink0.stderr()
+    );
+    assert!(
+        exited_within(&mut sink1, Duration::from_secs(5)),
+        "sink 1 stayed open\n{}",
+        sink1.stderr()
+    );
+    publisher.stop();
+}
+
+#[test]
+fn a_panicked_destination_retries_and_the_other_stays_playable() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dest-panic");
+    fs::create_dir_all(&dir).unwrap();
+    let key0 = "panic-key-one-d44b10";
+    let key1 = "panic-key-two-d44b11";
+    let port0 = free_port();
+    let port1 = free_port();
+    let ingest = free_port();
+    let url0 = format!("rtmp://127.0.0.1:{port0}/live/{key0}");
+    let url1 = format!("rtmp://127.0.0.1:{port1}/live/{key1}");
+    let mut sink0 = spawn_listening_sink(&dir, "panic0.flv", &url0, "40");
+    let mut sink1 = spawn_listening_sink(&dir, "panic1.flv", &url1, "40");
+    let listen = format!("127.0.0.1:{ingest}");
+    let data = dir.join("data");
+    let mut bot = spawn_saved(
+        &dir,
+        &listen,
+        &data,
+        &[url0, url1],
+        &[("SB_TEST_PANIC_DEST", "dest-1")],
+    );
+    let base = dashboard_base(&mut bot);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "30");
+    let failed = wait_status(
+        &base,
+        |snap| {
+            let row = dest(snap, "dest-1");
+            let error = row["last_error"].as_str().unwrap_or("");
+            error.contains("panicked") && row["state"] != "live"
+        },
+        Duration::from_secs(20),
+    );
+    assert_no_keys(&failed.to_string(), &[key0, key1]);
+    let other_during = file_len(&dir.join("panic1.flv"));
+    let recovered = wait_status(
+        &base,
+        |snap| {
+            let row = dest(snap, "dest-1");
+            row["state"] == "live"
+                && row["bitrate"].as_u64().unwrap_or(0) > 0
+                && dest(snap, "dest-2")["state"] == "live"
+        },
+        Duration::from_secs(20),
+    );
+    assert_no_keys(&recovered.to_string(), &[key0, key1]);
+    wait_len(
+        &dir.join("panic1.flv"),
+        other_during + 8_000,
+        Duration::from_secs(15),
+    );
+    wait_len(&dir.join("panic0.flv"), 8_000, Duration::from_secs(15));
+    let _ = publisher.wait_timeout(Duration::from_secs(40));
+    stop_bot(&mut bot);
+    let _ = sink0.wait_timeout(Duration::from_secs(15));
+    let _ = sink1.wait_timeout(Duration::from_secs(15));
+    let context = format!("streambot:\n{}", bot.stderr());
+    assert_playable(&dir.join("panic1.flv"), &context);
+    assert_playable(&dir.join("panic0.flv"), &context);
 }

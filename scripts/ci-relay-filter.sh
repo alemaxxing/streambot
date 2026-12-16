@@ -24,6 +24,7 @@ shard1=(
   relays_ffmpeg_publish_to_three_sinks
   a_missing_name_is_reported_without_waiting_for_a_keyframe
   a_source_without_a_keyframe_errors_then_recovers
+  sigterm_stops_relays_and_frees_the_port
 )
 # ~92s, plus the silent TLS handshake
 shard2=(
@@ -33,6 +34,7 @@ shard2=(
   a_fast_publisher_is_not_forwarded_faster_than_realtime
   a_silent_tls_handshake_errors_and_the_other_destination_stays_live
   stored_and_cli_destinations_keep_separate_status_rows
+  a_panicked_destination_retries_and_the_other_stays_playable
 )
 # ~100s, plus the write-stall deadline
 shard3=(
