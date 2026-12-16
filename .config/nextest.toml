@@ -1,6 +1,9 @@
 # cargo test runs every relay test in one process, so ffmpeg_lock serializes
 # ffmpeg. nextest starts one process per test, so this group puts that binary
-# back on a single thread. A slow test is killed after two 120s periods.
+# back on a single thread. CI shards the locked tests across jobs
+# (scripts/ci-relay-filter.sh); each job still uses this group because the
+# bind lock in free_port does not cross processes. A slow test is killed
+# after two 120s periods.
 [profile.default]
 slow-timeout = { period = "120s", terminate-after = 2 }
 

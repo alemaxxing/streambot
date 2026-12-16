@@ -16,6 +16,9 @@ mkdir -p "$LOGS"
 
 BOT_PID=""
 NODE_PID=""
+GOP_NODE=""
+PACE_PID=""
+TLS_PID=""
 SINK_PIDS=()
 
 fail() {
@@ -30,23 +33,54 @@ fail() {
   exit 1
 }
 
-cleanup() {
-  if [[ -n "${NODE_PID}" ]]; then
-    kill "$NODE_PID" 2>/dev/null || true
-    wait "$NODE_PID" 2>/dev/null || true
-    NODE_PID=""
-  fi
-  local pid
-  for pid in "${SINK_PIDS[@]:-}"; do
-    kill "$pid" 2>/dev/null || true
+# Kill a process and the children it started, then return. A SIGTERM that is
+# ignored used to leave `wait` blocked until the job timeout.
+kill_tree() {
+  local pid=$1 sig=$2 child
+  [[ -n "$pid" ]] || return 0
+  for child in $(ps -o pid= --ppid "$pid" 2>/dev/null || true); do
+    kill_tree "$child" "$sig"
+  done
+  kill "-$sig" "$pid" 2>/dev/null || true
+}
+
+stop_pid() {
+  local pid=$1 i
+  [[ -n "$pid" ]] || return 0
+  if ! kill -0 "$pid" 2>/dev/null; then
     wait "$pid" 2>/dev/null || true
+    return 0
+  fi
+  kill_tree "$pid" TERM
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  for i in 1 2 3 4 5; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.2
+  done
+  kill_tree "$pid" KILL
+  kill -KILL -- "-$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+cleanup() {
+  local pid
+  stop_pid "${NODE_PID:-}"
+  stop_pid "${GOP_NODE:-}"
+  stop_pid "${PACE_PID:-}"
+  stop_pid "${TLS_PID:-}"
+  for pid in "${SINK_PIDS[@]:-}"; do
+    stop_pid "$pid"
   done
   SINK_PIDS=()
-  if [[ -n "${BOT_PID}" ]]; then
-    kill "$BOT_PID" 2>/dev/null || true
-    wait "$BOT_PID" 2>/dev/null || true
-    BOT_PID=""
-  fi
+  stop_pid "${BOT_PID:-}"
+  NODE_PID=""
+  GOP_NODE=""
+  PACE_PID=""
+  TLS_PID=""
+  BOT_PID=""
 }
 trap cleanup EXIT
 
@@ -62,12 +96,16 @@ if [[ -z "${BIN:-}" ]]; then
 fi
 
 PLAY="${PLAYWRIGHT_DIR:-$ROOT/target/browser-proof-npm}"
-if [[ ! -d "$PLAY/node_modules/playwright" ]]; then
+# A restored directory is not an install. Require the module itself.
+if ! node -e 'require(process.argv[1])' "$PLAY/node_modules/playwright" >/dev/null 2>&1; then
   mkdir -p "$PLAY"
   npm install --prefix "$PLAY" playwright
 fi
-if sudo -n true >/dev/null 2>&1; then
-  sudo env "PATH=$PATH" npx --prefix "$PLAY" playwright install-deps chromium
+# install-deps is apt. Skip it once Chromium is already on disk.
+if ! compgen -G "${HOME}/.cache/ms-playwright/chromium-*" >/dev/null; then
+  if sudo -n true >/dev/null 2>&1; then
+    sudo env "PATH=$PATH" npx --prefix "$PLAY" playwright install-deps chromium
+  fi
 fi
 npx --prefix "$PLAY" playwright install chromium
 
