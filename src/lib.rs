@@ -24,11 +24,11 @@ pub use store::{default_data_dir, Store};
 /// HTTP dashboard bind. A non-loopback address requires `token`.
 pub struct Dashboard {
     pub bind: SocketAddr,
-    pub token: Option<String>,
+    pub token: Option<Secret>,
 }
 
-pub fn dashboard_bind_allowed(bind: SocketAddr, token: Option<&str>) -> Result<(), String> {
-    let has_token = token.is_some_and(|token| !token.is_empty());
+pub fn dashboard_bind_allowed(bind: SocketAddr, token: Option<&Secret>) -> Result<(), String> {
+    let has_token = token.is_some_and(|token| !token.expose().is_empty());
     if bind.ip().is_loopback() || has_token {
         Ok(())
     } else {
@@ -63,15 +63,8 @@ pub async fn run(
     dashboard: Dashboard,
     ingest_key: Option<Secret>,
 ) -> Result<(), String> {
-    let token = dashboard.token.and_then(|token| {
-        let token = token.trim().to_string();
-        if token.is_empty() {
-            None
-        } else {
-            Some(token)
-        }
-    });
-    dashboard_bind_allowed(dashboard.bind, token.as_deref())?;
+    let token = dashboard.token.and_then(trim_secret);
+    dashboard_bind_allowed(dashboard.bind, token.as_ref())?;
     ingest_bind_allowed(listen, ingest_key.as_ref().map(Secret::expose))?;
     let relay = Arc::new(status::RelaySwitch::new());
     let board = Arc::new(status::Board::new(Arc::clone(&relay)));
@@ -100,6 +93,7 @@ pub async fn run(
         whip_ip()?,
     )?;
     let listen_info = http::ListenInfo::from_bound(rtmp_addr, ingest_key.clone());
+    let hosts = http::HostAllow::from_bound(http_addr, &allowed_hosts())?;
     let app = http::router(
         Arc::clone(&store),
         Arc::clone(&board),
@@ -107,6 +101,7 @@ pub async fn run(
         token,
         whip,
         listen_info,
+        hosts,
     );
     let dashboard_task = tokio::spawn(async move {
         if let Err(err) = axum::serve(
@@ -129,6 +124,21 @@ pub async fn run(
     let _ = dashboard_task.await;
     let _ = relay_task.await;
     result
+}
+
+fn trim_secret(token: Secret) -> Option<Secret> {
+    let trimmed = token.expose().trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == token.expose().len() {
+        Some(token)
+    } else {
+        Some(Secret::new(trimmed.to_string()))
+    }
+}
+
+fn allowed_hosts() -> String {
+    std::env::var("STREAMBOT_ALLOWED_HOSTS").unwrap_or_default()
 }
 
 fn whip_udp() -> Result<SocketAddr, String> {

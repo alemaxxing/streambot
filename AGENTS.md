@@ -91,6 +91,7 @@ Environment variables the binary reads:
 - `STREAMBOT_INGEST_KEY` (optional on a loopback bind; required when `--listen` is not loopback)
 - `STREAMBOT_HTTP` (default `127.0.0.1:8080`)
 - `STREAMBOT_DASHBOARD_TOKEN`
+- `STREAMBOT_ALLOWED_HOSTS` (comma-separated extra dashboard `Host` names. `localhost`, `127.0.0.1`, and `[::1]` are always allowed)
 - `STREAMBOT_DATA_DIR` (default is the `streambot` directory from the `dirs` crate user data dir; on Linux that is `$XDG_DATA_HOME/streambot` or `~/.local/share/streambot`)
 - `STREAMBOT_DEST` (comma-separated destinations, ignored when `--dest` is set). A `name=url` entry keeps the key out of this value. The key variable is described in `docs/configuration.md`.
 - `STREAMBOT_TLS_CA`

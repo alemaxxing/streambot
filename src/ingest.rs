@@ -1,4 +1,4 @@
-use crate::model::{constant_time_eq, Secret};
+use crate::model::Secret;
 use crate::rtmp;
 use crate::session::{is_video_keyframe, Fanout, MediaKind};
 use crate::source::{Claim, SourceKind, SourceSlot};
@@ -197,7 +197,7 @@ impl Conn {
                 if self
                     .key
                     .as_ref()
-                    .is_some_and(|key| !constant_time_eq(key.expose(), &stream_key))
+                    .is_some_and(|key| !key.matches(&stream_key))
                 {
                     eprintln!("streambot: ingest publish rejected");
                     let (session, results) = session

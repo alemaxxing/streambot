@@ -46,7 +46,7 @@ jobs:
       matrix:
         include:
           - shard: 0
-            count: 6
+            count: 7
           - shard: 1
             count: 5
           - shard: 2

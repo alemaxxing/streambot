@@ -2004,6 +2004,44 @@ fn http_call(
     decode_http(&buf)
 }
 
+fn http_host(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> HttpResp {
+    let body = body.unwrap_or("");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: */*\r\n");
+    if let Some(token) = token {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .unwrap_or_else(|err| panic!("connect {addr}: {err}"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    decode_http(&buf)
+}
+
 fn read_sse(url: &str, token: Option<&str>, limit: Duration) -> String {
     let (host, path) = split_url(url);
     let mut req = format!(
@@ -2784,6 +2822,205 @@ fn dashboard_rejects_cross_origin_writes() {
     let rows = serde_json::from_str::<serde_json::Value>(&list.body).unwrap();
     assert_eq!(rows["destinations"].as_array().unwrap().len(), 2);
     assert_no_keys(&list.raw, &[key]);
+}
+
+#[test]
+fn dashboard_rejects_foreign_host_and_requires_token_on_writes() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dash-host");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&data).unwrap();
+    let listen = format!("127.0.0.1:{}", free_port());
+    let mut bot = spawn_saved(
+        &dir,
+        &listen,
+        &data,
+        &[],
+        &[("STREAMBOT_ALLOWED_HOSTS", "lan.example")],
+    );
+    let base = dashboard_base(&mut bot);
+    let port: u16 = base.rsplit_once(':').unwrap().1.parse().unwrap();
+    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let foreign = format!("attacker.example:{port}");
+    let key = "host-allow-key-44c0aa19e0b1";
+    let body = serde_json::json!({
+        "name": "one",
+        "url": "rtmp://127.0.0.1:9/live",
+        "key": key
+    })
+    .to_string();
+    let rejected: &[(&str, &str, Option<&str>)] = &[
+        ("GET", "/", None),
+        ("GET", "/favicon.svg", None),
+        ("GET", "/area-capture.js", None),
+        ("GET", "/assets/tokens.css", None),
+        ("GET", "/api/status", None),
+        ("GET", "/api/events", None),
+        ("GET", "/api/ingest-key", None),
+        ("POST", "/api/destinations", Some(body.as_str())),
+        ("POST", "/api/whip", Some("v=0")),
+        ("DELETE", "/api/whip", None),
+    ];
+    for (method, path, req_body) in rejected {
+        let resp = http_host(addr, method, path, &foreign, None, *req_body, &[]);
+        assert_eq!(resp.status, 421, "{method} {path}: {}", resp.body);
+        assert!(
+            resp.body.contains("unrecognized host"),
+            "{method} {path}: {}",
+            resp.body
+        );
+        assert_no_keys(&resp.raw, &[key]);
+    }
+
+    let local = format!("127.0.0.1:{port}");
+    let local_page = http_host(addr, "GET", "/", &local, None, None, &[]);
+    assert_eq!(local_page.status, 200, "{}", local_page.body);
+    assert!(
+        local_page.body.contains("Stream Bot"),
+        "{}",
+        local_page.body
+    );
+    let named = format!("localhost:{port}");
+    let named_page = http_host(addr, "GET", "/", &named, None, None, &[]);
+    assert_eq!(named_page.status, 200, "{}", named_page.body);
+    let status = http_host(addr, "GET", "/api/status", &named, None, None, &[]);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let shown = http_host(addr, "GET", "/api/ingest-key", &local, None, None, &[]);
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    let asset = http_host(addr, "GET", "/assets/tokens.css", &named, None, None, &[]);
+    assert_eq!(asset.status, 200, "{}", asset.body);
+    let lan = format!("lan.example:{port}");
+    let lan_page = http_host(addr, "GET", "/", &lan, None, None, &[]);
+    assert_eq!(lan_page.status, 200, "{}", lan_page.body);
+    let wrong_port = http_host(addr, "GET", "/", "lan.example:1", None, None, &[]);
+    assert_eq!(wrong_port.status, 421, "{}", wrong_port.body);
+
+    let evil = http_host(
+        addr,
+        "POST",
+        "/api/destinations",
+        &local,
+        None,
+        Some(&body),
+        &[("Origin", "https://evil.example")],
+    );
+    assert_eq!(evil.status, 403, "{}", evil.body);
+    assert_no_keys(&evil.raw, &[key]);
+    stop_bot(&mut bot);
+
+    let token = "dash-write-token-91aa07c4e0b1";
+    let listen = format!("127.0.0.1:{}", free_port());
+    let mut bot = spawn_saved(
+        &dir,
+        &listen,
+        &data,
+        &[],
+        &[("STREAMBOT_DASHBOARD_TOKEN", token)],
+    );
+    let base = dashboard_base(&mut bot);
+    let port: u16 = base.rsplit_once(':').unwrap().1.parse().unwrap();
+    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let host = format!("127.0.0.1:{port}");
+    let foreign = format!("attacker.example:{port}");
+    let authed_foreign = http_host(
+        addr,
+        "POST",
+        "/api/destinations",
+        &foreign,
+        Some(token),
+        Some(&body),
+        &[],
+    );
+    assert_eq!(authed_foreign.status, 421, "{}", authed_foreign.body);
+    assert!(
+        !authed_foreign.raw.contains(token),
+        "{}",
+        authed_foreign.raw
+    );
+
+    let denied = http_host(
+        addr,
+        "POST",
+        "/api/destinations",
+        &host,
+        None,
+        Some(&body),
+        &[],
+    );
+    assert_eq!(denied.status, 401, "{}", denied.body);
+    assert!(!denied.raw.contains(token), "{}", denied.raw);
+    let added = http_host(
+        addr,
+        "POST",
+        "/api/destinations",
+        &host,
+        Some(token),
+        Some(&body),
+        &[],
+    );
+    assert_eq!(added.status, 201, "{}", added.body);
+    assert_no_keys(&added.raw, &[key]);
+    let id = serde_json::from_str::<serde_json::Value>(&added.body).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+
+    let enabled = r#"{"enabled":false}"#;
+    let enabled_path = format!("/api/destinations/{id}/enabled");
+    let denied_enabled = http_host(addr, "POST", &enabled_path, &host, None, Some(enabled), &[]);
+    assert_eq!(denied_enabled.status, 401, "{}", denied_enabled.body);
+    let ok_enabled = http_host(
+        addr,
+        "POST",
+        &enabled_path,
+        &host,
+        Some(token),
+        Some(enabled),
+        &[],
+    );
+    assert_eq!(ok_enabled.status, 204, "{}", ok_enabled.body);
+
+    let replaced = "host-allow-key-replaced-91aa";
+    let key_body = format!(r#"{{"key":"{replaced}"}}"#);
+    let key_path = format!("/api/destinations/{id}/key");
+    let denied_key = http_host(addr, "POST", &key_path, &host, None, Some(&key_body), &[]);
+    assert_eq!(denied_key.status, 401, "{}", denied_key.body);
+    let ok_key = http_host(
+        addr,
+        "POST",
+        &key_path,
+        &host,
+        Some(token),
+        Some(&key_body),
+        &[],
+    );
+    assert_eq!(ok_key.status, 204, "{}", ok_key.body);
+    assert_no_keys(&ok_key.raw, &[replaced]);
+
+    let relay = r#"{"relaying":false}"#;
+    let denied_relay = http_host(addr, "POST", "/api/relay", &host, None, Some(relay), &[]);
+    assert_eq!(denied_relay.status, 401, "{}", denied_relay.body);
+    let ok_relay = http_host(
+        addr,
+        "POST",
+        "/api/relay",
+        &host,
+        Some(token),
+        Some(relay),
+        &[],
+    );
+    assert_eq!(ok_relay.status, 200, "{}", ok_relay.body);
+    assert!(ok_relay.body.contains("false"), "{}", ok_relay.body);
+
+    let delete_path = format!("/api/destinations/{id}");
+    let denied_delete = http_host(addr, "DELETE", &delete_path, &host, None, None, &[]);
+    assert_eq!(denied_delete.status, 401, "{}", denied_delete.body);
+    let ok_delete = http_host(addr, "DELETE", &delete_path, &host, Some(token), None, &[]);
+    assert_eq!(ok_delete.status, 204, "{}", ok_delete.body);
+
+    let (stdout, stderr) = bot.finish();
+    let logs = format!("{stdout}{stderr}");
+    assert!(!logs.contains(token), "{logs}");
+    assert_no_keys(&logs, &[key, replaced]);
 }
 
 #[test]

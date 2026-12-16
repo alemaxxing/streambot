@@ -13,7 +13,7 @@ struct Config {
     data_dir: PathBuf,
     destinations: Vec<Destination>,
     http: SocketAddr,
-    token: Option<String>,
+    token: Option<Secret>,
 }
 
 struct CliDests<F> {
@@ -118,7 +118,7 @@ impl Config {
             if token.is_empty() {
                 None
             } else {
-                Some(token)
+                Some(Secret::new(token))
             }
         });
         let ingest_key = ingest_key.and_then(|key| {
@@ -129,7 +129,7 @@ impl Config {
                 Some(Secret::new(key))
             }
         });
-        dashboard_bind_allowed(http, token.as_deref())?;
+        dashboard_bind_allowed(http, token.as_ref())?;
         ingest_bind_allowed(listen, ingest_key.as_ref().map(Secret::expose))?;
         let data_dir = match data_dir {
             Some(dir) => PathBuf::from(dir),
@@ -345,7 +345,7 @@ mod tests {
         .unwrap();
         assert!(config.http.ip().is_loopback());
         assert_eq!(config.http.port(), 9090);
-        assert_eq!(config.token.as_deref(), Some("from-env"));
+        assert_eq!(config.token.as_ref().map(Secret::expose), Some("from-env"));
 
         let config = Config::parse(
             [
@@ -368,7 +368,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(config.token.as_deref(), Some("from-flag"));
+        assert_eq!(config.token.as_ref().map(Secret::expose), Some("from-flag"));
     }
 
     #[test]
