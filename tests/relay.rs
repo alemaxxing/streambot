@@ -1285,8 +1285,8 @@ fn stream_keys_never_appear_in_trace_logs() {
         "stream key leaked in streambot logs\n{logs}"
     );
     assert!(
-        logs.contains(&format!("rtmp://127.0.0.1:{dead_port}/live")),
-        "dead destination url was not logged\n{logs}"
+        logs.contains("Can't reach the server. Check the URL and port."),
+        "dead destination error was not logged\n{logs}"
     );
     assert!(!logs.contains(&format!("/{dead_key}")) && !logs.contains(&format!("/{live_key}")));
     let context = format!("streambot:\n{logs}\npublish:\n{}", publisher.stderr());
