@@ -246,6 +246,32 @@ assert_playable() {
   echo "$label duration=${dur}s playable"
 }
 
+assert_video_timestamps() {
+  local file=$1 label=$2
+  ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$file" \
+    | python3 -c '
+import sys
+prev = None
+count = 0
+for line in sys.stdin:
+    field = line.split(",")[0].strip()
+    if not field or field == "N/A":
+        continue
+    pts = float(field)
+    if prev is not None:
+        gap = pts - prev
+        if gap < -0.001:
+            raise SystemExit(f"backwards by {-gap:.3f}s at {pts:.3f}")
+        if gap >= 1:
+            raise SystemExit(f"gap {gap:.3f}s at {pts:.3f}")
+    prev = pts
+    count += 1
+if count <= 60:
+    raise SystemExit(f"only {count} video packets")
+' || fail "$label timestamps are not monotonic"
+  echo "$label timestamps monotonic"
+}
+
 assert_keyframes() {
   local file=$1 label=$2
   local times gap
@@ -431,6 +457,7 @@ jq '{ingest, destinations: [.destinations[] | {name, state}]}' "$WORK/status.jso
 mkdir -p /opt/cursor/artifacts
 NODE_PATH="$PLAY/node_modules" \
   STREAMBOT_HEADER_SHOT=/opt/cursor/artifacts/header-mark.png \
+  STREAMBOT_REJOINS=5 \
   node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" camera 9000 \
   >"$LOGS/camera.log" 2>&1 || {
     cat "$LOGS/camera.log" >&2 || true
@@ -438,10 +465,15 @@ NODE_PATH="$PLAY/node_modules" \
   }
 cat "$LOGS/camera.log"
 
-wait_sinks 20
+wait_sinks 25
 for i in 0 1 2; do
   assert_playable "${FILES[$i]}" "sink${i}"
+  assert_video_timestamps "${FILES[$i]}" "sink${i}"
 done
+resumes="$(grep -c 'resumed publish on a keyframe' "$WORK/bot.err" || true)"
+if [[ "$resumes" -lt 5 ]]; then
+  fail "browser rejoin did not keep the destinations (${resumes} resumes)"
+fi
 
 wait_status '(.ingest.publishing | not) and (.destinations | length == 3 and all(.state == "waiting_for_source"))' 8 \
   || fail "destinations did not return to waiting after the browser stopped"

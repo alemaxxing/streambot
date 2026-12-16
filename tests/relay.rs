@@ -1,7 +1,7 @@
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -277,6 +277,63 @@ fn last_video_pts(path: &Path) -> f64 {
                 .ok()
         })
         .fold(0.0, f64::max)
+}
+
+fn spawn_fat_publisher(dir: &Path, url: &str, seconds: &str) -> Proc {
+    Proc::spawn(
+        "ffmpeg",
+        &[
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+            "-t",
+            seconds,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-b:v",
+            "2500k",
+            "-maxrate",
+            "2500k",
+            "-bufsize",
+            "2500k",
+            "-x264-params",
+            "nal-hrd=cbr:filler=1",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-f",
+            "flv",
+            url,
+        ],
+        dir,
+    )
 }
 
 fn spawn_publisher(dir: &Path, url: &str, seconds: &str) -> Proc {
@@ -794,6 +851,296 @@ fn reconnects_a_killed_sink_without_stalling_the_others() {
     assert_playable(&restarted, &context);
     assert_timestamps_continuous(&out0);
     assert_timestamps_continuous(&out1);
+}
+
+#[test]
+fn five_source_restarts_keep_monotonic_timestamps() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("source-restarts");
+    fs::create_dir_all(&dir).unwrap();
+    let ingest = free_port();
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/out");
+    let file = dir.join("restart.flv");
+    let _ = fs::remove_file(&file);
+    let mut sink = spawn_listening_sink(&dir, "restart.flv", &sink_url, "180");
+    let listen = format!("127.0.0.1:{ingest}");
+    let bot = spawn_bot(&dir, &listen, &[sink_url]);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "2");
+    wait_len(&file, 20_000, Duration::from_secs(15));
+    for restart in 0..5 {
+        publisher.stop();
+        let holds = bot.stderr().matches("holding the publish").count();
+        let started = Instant::now();
+        while bot.stderr().matches("holding the publish").count() == holds {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "restart {restart} did not pause the destination\n{}",
+                bot.stderr()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mark = file_len(&file);
+        let resumes = bot
+            .stderr()
+            .matches("resumed publish on a keyframe")
+            .count();
+        publisher = spawn_publisher(&dir, &publish_url, "2");
+        let started = Instant::now();
+        loop {
+            let grew = file_len(&file) > mark + 8_000;
+            let resumed = bot
+                .stderr()
+                .matches("resumed publish on a keyframe")
+                .count()
+                > resumes;
+            if grew && resumed {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "restart {restart} did not resume\n{}",
+                bot.stderr()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let publish_status = publisher.wait_timeout(Duration::from_secs(20));
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let context = format!(
+        "streambot:\n{}\npublish:\n{}\nsink:\n{}",
+        bot.stderr(),
+        publisher.stderr(),
+        sink.stderr()
+    );
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(sink_status.success(), "sink failed\n{context}");
+    assert!(
+        !bot.stderr().contains("backoff"),
+        "destination reconnected across a source restart\n{context}"
+    );
+    assert_eq!(
+        bot.stderr()
+            .matches("resumed publish on a keyframe")
+            .count(),
+        5,
+        "expected one resume per restart\n{context}"
+    );
+    assert_playable(&file, &context);
+    assert_timestamps_continuous(&file);
+}
+
+#[test]
+fn a_paused_reader_resumes_on_a_keyframe_without_reconnect() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("stall");
+    fs::create_dir_all(&dir).unwrap();
+    let ingest = free_port();
+    let slow_upstream = free_port();
+    let fast_port = free_port();
+    let slow_file = dir.join("slow.flv");
+    let fast_file = dir.join("fast.flv");
+    let _ = fs::remove_file(&slow_file);
+    let _ = fs::remove_file(&fast_file);
+    let slow_url = format!("rtmp://127.0.0.1:{slow_upstream}/live/slow");
+    let fast_url = format!("rtmp://127.0.0.1:{fast_port}/live/fast");
+    let mut slow = spawn_listening_sink(&dir, "slow.flv", &slow_url, "90");
+    let mut fast = spawn_listening_sink(&dir, "fast.flv", &fast_url, "90");
+    let mut proxy = spawn_pause_proxy(slow_upstream);
+    let listen = format!("127.0.0.1:{ingest}");
+    let bot = spawn_bot(
+        &dir,
+        &listen,
+        &[
+            format!("rtmp://127.0.0.1:{}/live/slow", proxy.port),
+            fast_url,
+        ],
+    );
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    // Fat enough that an 8s pause overflows the kernel send buffer.
+    let mut publisher = spawn_fat_publisher(&dir, &publish_url, "28");
+    let started_file = Instant::now();
+    while file_len(&slow_file) < 20_000 {
+        assert!(
+            started_file.elapsed() < Duration::from_secs(15),
+            "slow file stayed at {} bytes forwarded {}\n{}",
+            file_len(&slow_file),
+            proxy.forwarded.load(std::sync::atomic::Ordering::Relaxed),
+            bot.stderr()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    wait_len(&fast_file, 20_000, Duration::from_secs(5));
+    proxy
+        .pause
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let fast_during = file_len(&fast_file);
+    thread::sleep(Duration::from_secs(8));
+    let fast_later = file_len(&fast_file);
+    assert!(
+        fast_later > fast_during + 20_000,
+        "fast sink stalled while the other reader was paused ({fast_during} -> {fast_later})\n{}",
+        bot.stderr()
+    );
+    let keys_before = video_keyframes(&slow_file);
+    proxy
+        .pause
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let resumed = Instant::now();
+    loop {
+        if video_keyframes(&slow_file) > keys_before {
+            break;
+        }
+        assert!(
+            resumed.elapsed() < Duration::from_secs(2),
+            "slow sink did not get a keyframe within one GOP\n{}",
+            bot.stderr()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let context = format!("streambot:\n{}", bot.stderr());
+    assert!(
+        bot.stderr()
+            .contains("socket stalled, waiting for a keyframe"),
+        "stalled destination did not skip ahead\n{context}"
+    );
+    assert!(
+        !bot.stderr().contains("backoff"),
+        "stalled destination reconnected\n{context}"
+    );
+    assert!(
+        !bot.stderr().contains("write timed out"),
+        "stalled destination hit the write timeout\n{context}"
+    );
+    proxy.stop();
+    let publish_status = publisher.wait_timeout(Duration::from_secs(20));
+    let slow_status = slow.wait_timeout(Duration::from_secs(20));
+    let fast_status = fast.wait_timeout(Duration::from_secs(20));
+    assert!(publish_status.success(), "publish failed\n{context}");
+    assert!(
+        slow_status.success(),
+        "slow sink failed\n{}\n{context}",
+        slow.stderr()
+    );
+    assert!(
+        fast_status.success(),
+        "fast sink failed\n{}\n{context}",
+        fast.stderr()
+    );
+    assert_playable(&slow_file, &context);
+    assert_playable(&fast_file, &context);
+    assert_timestamps_continuous(&fast_file);
+}
+
+struct PauseProxy {
+    port: u16,
+    pause: Arc<std::sync::atomic::AtomicBool>,
+    forwarded: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PauseProxy {
+    fn stop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PauseProxy {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_pause_proxy(upstream: u16) -> PauseProxy {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let forwarded_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop_flag = Arc::clone(&stop);
+    let pause_flag = Arc::clone(&pause);
+    let forwarded_flag = Arc::clone(&forwarded_count);
+    let handle = thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let mut up = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, upstream)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        up.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut forwarded = 0usize;
+        let mut buf = [0u8; 8 * 1024];
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let pausing = pause_flag.load(std::sync::atomic::Ordering::Relaxed);
+            if !pausing {
+                match client.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        forwarded += n;
+                        forwarded_flag.store(forwarded, std::sync::atomic::Ordering::Relaxed);
+                        if up.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err)
+                        if err.kind() == ErrorKind::WouldBlock
+                            || err.kind() == ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+            }
+            match up.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = client.write_all(&buf[..n]);
+                }
+                Err(err)
+                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut => {
+                }
+                Err(_) => break,
+            }
+            if pausing {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    PauseProxy {
+        port,
+        pause,
+        forwarded: forwarded_count,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn video_keyframes(path: &Path) -> usize {
+    let data = fs::read(path).unwrap_or_default();
+    if data.len() < 13 || &data[..3] != b"FLV" {
+        return 0;
+    }
+    let mut offset = u32::from_be_bytes(data[5..9].try_into().unwrap()) as usize + 4;
+    let mut keys = 0usize;
+    while offset + 11 <= data.len() {
+        let kind = data[offset];
+        let size =
+            u32::from_be_bytes([0, data[offset + 1], data[offset + 2], data[offset + 3]]) as usize;
+        let total = 11 + size + 4;
+        if offset + total > data.len() {
+            break;
+        }
+        if kind == 9 && size >= 2 {
+            let body = &data[offset + 11..offset + 11 + size];
+            if body[0] >> 4 == 1 && body[0] & 0x0f == 7 && body[1] == 1 {
+                keys += 1;
+            }
+        }
+        offset += total;
+    }
+    keys
 }
 
 #[test]
