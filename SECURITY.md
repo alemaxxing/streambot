@@ -20,7 +20,7 @@ Logs and the status API replace a stream key with `[redacted]`.
 
 The dashboard is the control plane. Anyone who can call it can add destinations. A bind outside loopback requires `STREAMBOT_DASHBOARD_TOKEN`. Send that token as `Authorization: Bearer`. An empty token counts as unset. The Docker image binds `0.0.0.0:8080` and exits when the token is empty.
 
-RTMP ingest does not check the stream key. The default key `live` is not a secret. The ingest accepts one publisher.
+RTMP ingest listens on `127.0.0.1:1935` by default. A listen address outside loopback requires `STREAMBOT_INGEST_KEY`. When that key is set, the stream name must match it. The ingest accepts one publisher.
 
 RTMPS certificate checks stay on. `STREAMBOT_TLS_CA` is a PEM file of extra CA certificates. The public roots are always used.
 

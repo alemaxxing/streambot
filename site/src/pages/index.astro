@@ -178,18 +178,21 @@ const ld = JSON.stringify(jsonLd(originOf(Astro.site))).replace(/</g, "\\u003c")
         <p class="block-note">Build the image.</p>
         <CodeBlock id="docker-build" text={commands.dockerBuild} />
         <p class="block-note">
-          Replace <code>choose-a-long-token</code> with a long random string before you start. Leave this
-          terminal open. Saved keys and <code>master.key</code> stay in the <code>streambot-data</code> volume.
+          Replace <code>choose-a-long-token</code> and <code>choose-an-ingest-key</code> with long random
+          strings before you start. Leave this terminal open. Saved keys and <code>master.key</code> stay
+          in the <code>streambot-data</code> volume.
         </p>
         <CodeBlock id="docker-run" text={commands.dockerRun} />
         <p class="block-note">
-          From this directory, with the token exported, Compose builds and runs the same image.
+          From this directory, with the token and the ingest key exported, Compose builds and runs the same
+          image.
         </p>
         <CodeBlock id="compose" text={commands.compose} />
         <h3>Cargo</h3>
         <p class="block-note">
-          RTMP ingest listens on <code>0.0.0.0:1935</code>. The dashboard listens on
-          <code>127.0.0.1:8080</code>. A loopback dashboard does not need a token.
+          RTMP ingest listens on <code>127.0.0.1:1935</code>. The dashboard listens on
+          <code>127.0.0.1:8080</code>. A loopback dashboard does not need a token. A listen address outside
+          loopback requires <code>STREAMBOT_INGEST_KEY</code>.
         </p>
         <CodeBlock id="cargo" text={commands.cargo} />
         <h3>OBS</h3>

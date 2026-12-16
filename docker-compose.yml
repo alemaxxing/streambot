@@ -3,7 +3,9 @@ services:
     build: .
     image: streambot
     environment:
+      STREAMBOT_LISTEN: 0.0.0.0:1935
       STREAMBOT_DASHBOARD_TOKEN: ${STREAMBOT_DASHBOARD_TOKEN:?set STREAMBOT_DASHBOARD_TOKEN}
+      STREAMBOT_INGEST_KEY: ${STREAMBOT_INGEST_KEY:?set STREAMBOT_INGEST_KEY}
     ports:
       - "127.0.0.1:1935:1935"
       - "127.0.0.1:8080:8080"

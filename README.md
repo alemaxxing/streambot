@@ -24,7 +24,7 @@ Start it:
 
 `cargo run --release` builds and starts that same binary.
 
-Open http://127.0.0.1:8080. RTMP ingest is `rtmp://127.0.0.1:1935/live` with stream key `live`. Stream Bot accepts one publisher and does not check this key.
+Open http://127.0.0.1:8080. RTMP ingest listens on `127.0.0.1:1935`. OBS on the same machine publishes to `rtmp://127.0.0.1:1935/live`. With no ingest key, any stream name is accepted. Set `STREAMBOT_INGEST_KEY` when you want that name checked. A listen address outside loopback requires that key.
 
 Read status from the shell:
 
@@ -36,15 +36,17 @@ A loopback dashboard does not need a token. Point OBS at the ingest with [OBS](d
 
 ### Docker
 
-The image binds the dashboard on every interface, so it exits when `STREAMBOT_DASHBOARD_TOKEN` is empty. Publish the ports on `127.0.0.1`.
+The image binds the dashboard and RTMP ingest on every interface. It exits when `STREAMBOT_DASHBOARD_TOKEN` is empty, and it exits when `STREAMBOT_INGEST_KEY` is empty. Publish the ports on `127.0.0.1`.
 
-Replace `choose-a-long-token` with a long random string before you start.
+Replace `choose-a-long-token` and `choose-an-ingest-key` with long random strings before you start.
 
 ```bash
 export STREAMBOT_DASHBOARD_TOKEN=choose-a-long-token
+export STREAMBOT_INGEST_KEY=choose-an-ingest-key
 docker build -t streambot .
 docker run --name streambot --rm \
   -e STREAMBOT_DASHBOARD_TOKEN \
+  -e STREAMBOT_INGEST_KEY \
   -p 127.0.0.1:1935:1935 \
   -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:5004:5004/udp \
@@ -54,7 +56,7 @@ docker run --name streambot --rm \
 
 Saved keys and `master.key` stay in the `streambot-data` volume. The process runs as uid 65532.
 
-From this directory, with the token exported, Compose builds and runs the same image:
+From this directory, with the token and the ingest key exported, Compose builds and runs the same image:
 
 ```bash
 docker compose up --build
@@ -69,7 +71,8 @@ docker compose up --build
 - Turns one destination off without stopping the others.
 - Retries a failed destination after 1 second, then every 2 seconds, while a source is publishing and the relay is running.
 - Encrypts stream keys at rest. Logs and the status API show `[redacted]` instead of a key.
-- Serves the dashboard from the same binary. A bind outside loopback requires `STREAMBOT_DASHBOARD_TOKEN`.
+- Serves the dashboard from the same binary. A dashboard bind outside loopback requires `STREAMBOT_DASHBOARD_TOKEN`.
+- Listens for RTMP on `127.0.0.1:1935` unless you set `--listen`. A listen address outside loopback requires `STREAMBOT_INGEST_KEY`.
 
 Use this profile for the shared stream: H264, 1280x720, 30 fps, 3.5 Mbps CBR, a keyframe every 2 seconds, no B-frames, and AAC-LC stereo at 128 kbps and 48 kHz. The browser source asks for that resolution, frame rate, and bitrate. The dashboard warns when an RTMP ingest has a keyframe interval over 4 seconds, audio that is not AAC, or an AAC sample rate other than 44.1 or 48 kHz.
 

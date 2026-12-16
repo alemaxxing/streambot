@@ -116,6 +116,7 @@ for (const phrase of [
   "./target/release/streambot",
   "docker compose up --build",
   "STREAMBOT_DASHBOARD_TOKEN",
+  "STREAMBOT_INGEST_KEY",
 ]) {
   if (!html.includes(phrase)) fail(`HTML missing command: ${phrase}`);
 }

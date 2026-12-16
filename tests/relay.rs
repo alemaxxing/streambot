@@ -250,6 +250,29 @@ fn addr_in_use(text: &str) -> bool {
     lower.contains("address already in use") || lower.contains("eaddrinuse")
 }
 
+fn tcp_locals(port: u16) -> Vec<String> {
+    let Ok(table) = fs::read_to_string("/proc/net/tcp") else {
+        return Vec::new();
+    };
+    let suffix = format!(":{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let _slot = cols.next();
+            let local = cols.next().unwrap_or("").to_ascii_uppercase();
+            let _remote = cols.next();
+            let state = cols.next().unwrap_or("");
+            if state == "0A" && local.ends_with(&suffix) {
+                Some(local)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn port_is_listening(port: u16) -> bool {
     let Ok(table) = fs::read_to_string("/proc/net/tcp") else {
         return false;
@@ -817,6 +840,193 @@ fn relays_ffmpeg_publish_to_a_local_sink() {
     );
     assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
     assert!(sink_status.success(), "ffmpeg sink failed\n{context}");
+    assert_playable(&dir.join("sink.flv"), &context);
+}
+
+#[test]
+fn non_loopback_ingest_without_a_key_refuses_to_start() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ingest-key-required");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&data).unwrap();
+    let bin = env!("CARGO_BIN_EXE_streambot");
+    let data_arg = data.display().to_string();
+    let mut bot = Proc::spawn(
+        bin,
+        &[
+            "--data-dir",
+            &data_arg,
+            "--listen",
+            "0.0.0.0:1935",
+            "--http",
+            "127.0.0.1:0",
+        ],
+        &dir,
+    );
+    let status = bot.wait_timeout(Duration::from_secs(5));
+    let start = Instant::now();
+    let err = loop {
+        let err = bot.stderr();
+        if err.contains("STREAMBOT_INGEST_KEY") || start.elapsed() > Duration::from_secs(2) {
+            break err;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("refusing to bind ingest on 0.0.0.0:1935: a non-loopback address requires --ingest-key or STREAMBOT_INGEST_KEY"),
+        "{err}"
+    );
+}
+
+#[test]
+fn default_loopback_ingest_relays_without_a_key() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("default-ingest");
+    fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("sink.flv"));
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&data).unwrap();
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/out");
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "30");
+    {
+        let _hold = bind_lock();
+        let listener = bind_local(1935);
+        lock_reservations().insert(1935, listener);
+    }
+    let data_arg = data.display().to_string();
+    let bin = env!("CARGO_BIN_EXE_streambot");
+    let bot = spawn_bound(1935, || {
+        Proc::spawn(
+            bin,
+            &[
+                "--data-dir",
+                &data_arg,
+                "--http",
+                "127.0.0.1:0",
+                "--dest",
+                &sink_url,
+            ],
+            &dir,
+        )
+    });
+    let locals = tcp_locals(1935);
+    assert!(
+        locals.iter().any(|local| local.starts_with("0100007F:")),
+        "default ingest was not on 127.0.0.1:1935: {locals:?}\n{}",
+        bot.stderr()
+    );
+    assert!(
+        locals.iter().all(|local| !local.starts_with("00000000:")),
+        "default ingest listened on every interface: {locals:?}"
+    );
+    let mut publisher = spawn_publisher(&dir, "rtmp://127.0.0.1:1935/live/cam", "6");
+    let publish_status = publisher.wait_timeout(Duration::from_secs(30));
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let context = format!(
+        "streambot:\n{}\npublish:\n{}\nsink:\n{}",
+        bot.stderr(),
+        publisher.stderr(),
+        sink.stderr()
+    );
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(sink_status.success(), "ffmpeg sink failed\n{context}");
+    assert_playable(&dir.join("sink.flv"), &context);
+}
+
+#[test]
+fn ingest_key_rejects_the_wrong_name_and_hides_it_from_the_log() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ingest-key");
+    fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("sink.flv"));
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&data);
+    fs::create_dir_all(&data).unwrap();
+    let right = "ingest-ok-4c8e1a77b0d39f22";
+    let wrong = "ingest-bad-91ab06de55c34810";
+    let app = "zbapp77c0ffee";
+    let ingest = free_port();
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/out");
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "60");
+    let listen = format!("0.0.0.0:{ingest}");
+    let data_arg = data.display().to_string();
+    let bin = env!("CARGO_BIN_EXE_streambot");
+    let mut bot = spawn_bound(ingest, || {
+        Proc::spawn_env(
+            bin,
+            &[
+                "--data-dir",
+                &data_arg,
+                "--listen",
+                &listen,
+                "--http",
+                "127.0.0.1:0",
+                "--ingest-key",
+                right,
+                "--dest",
+                &sink_url,
+            ],
+            &dir,
+            &[("RUST_LOG", "trace")],
+        )
+    });
+    let wrong_url = format!("rtmp://127.0.0.1:{ingest}/{app}/{wrong}");
+    let mut rejected = spawn_publisher(&dir, &wrong_url, "2");
+    let rejected_status = rejected.wait_timeout(Duration::from_secs(20));
+    assert!(
+        !rejected_status.success(),
+        "wrong ingest key was accepted\n{}",
+        rejected.stderr()
+    );
+    let start = Instant::now();
+    let early = loop {
+        let log = bot.stderr();
+        if log.contains("ingest publish rejected") || start.elapsed() > Duration::from_secs(2) {
+            break log;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        early.contains("ingest publish rejected"),
+        "rejected publish was not logged\n{early}"
+    );
+    assert!(
+        !early.contains(right) && !early.contains(wrong) && !early.contains(app),
+        "ingest name leaked after reject\n{early}"
+    );
+    assert!(
+        file_len(&dir.join("sink.flv")) < 1_000,
+        "sink received bytes from a rejected publish"
+    );
+    let right_url = format!("rtmp://127.0.0.1:{ingest}/{app}/{right}");
+    let mut publisher = spawn_publisher(&dir, &right_url, "6");
+    let publish_status = publisher.wait_timeout(Duration::from_secs(30));
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let (stdout, stderr) = bot.finish();
+    let logs = format!("{stdout}{stderr}");
+    assert!(
+        logs.contains("streambot: ingest connect"),
+        "connect was not logged\n{logs}"
+    );
+    assert!(
+        !logs.contains("ingest connect app="),
+        "raw app name was logged\n{logs}"
+    );
+    assert!(
+        !logs.contains(right) && !logs.contains(wrong) && !logs.contains(app),
+        "ingest name leaked in streambot logs\n{logs}"
+    );
+    let context = format!("streambot:\n{logs}\npublish:\n{}", publisher.stderr());
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(
+        sink_status.success(),
+        "ffmpeg sink failed\n{}",
+        sink.stderr()
+    );
     assert_playable(&dir.join("sink.flv"), &context);
 }
 
@@ -1601,6 +1811,7 @@ fn disabling_one_saved_destination_stops_only_that_output() {
                     bind: "127.0.0.1:0".parse().unwrap(),
                     token: None,
                 },
+                None,
             )
             .await
             {

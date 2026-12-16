@@ -1,4 +1,4 @@
-use crate::model::{redact_stream_url, scrub, Secret};
+use crate::model::{constant_time_eq, redact_stream_url, scrub, Secret};
 use crate::presets;
 use crate::status::{Board, RelaySwitch, Snapshot};
 use crate::store::Store;
@@ -134,18 +134,7 @@ fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
 }
 
 fn token_eq(expected: &str, got: &str) -> bool {
-    let a = expected.as_bytes();
-    let b = got.as_bytes();
-    let mut diff = a.len() ^ b.len();
-    for (left, right) in a.iter().zip(b.iter()) {
-        diff |= (*left ^ *right) as usize;
-    }
-    let longer = if a.len() > b.len() { a } else { b };
-    let shared = a.len().min(b.len());
-    for byte in &longer[shared..] {
-        diff |= *byte as usize;
-    }
-    diff == 0
+    constant_time_eq(expected, got)
 }
 
 async fn index() -> impl IntoResponse {
@@ -571,6 +560,12 @@ mod tests {
         assert!(page.contains("class=\"sb-app\""));
         assert!(page.contains("Stream Bot"));
         assert!(page.contains(">Go live<"));
+        assert!(page.contains(">Pause sending<"));
+        assert!(page.contains("Resume sending"));
+        assert!(page.contains("Disconnected from Stream Bot. Retrying…"));
+        assert!(page.contains("Live on "));
+        assert!(page.contains("Set OBS to H.264, keyframe every 2s, no B-frames."));
+        assert!(!page.contains("id=\"relay-state\""));
         assert!(page.contains("id=\"cam-btn\""));
         assert!(page.contains("id=\"live-start\""));
         assert!(page.contains("id=\"area-btn\""));

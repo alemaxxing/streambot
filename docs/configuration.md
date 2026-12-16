@@ -12,11 +12,25 @@ A flag overrides the environment variable for the same setting. You can repeat a
 
 ### --listen
 
-The RTMP ingest address, as `host:port` or `[ipv6]:port`. The default is `0.0.0.0:1935`. The environment variable is `STREAMBOT_LISTEN`.
+The RTMP ingest address, as `host:port` or `[ipv6]:port`. The default is `127.0.0.1:1935`. The environment variable is `STREAMBOT_LISTEN`.
 
-`0.0.0.0` accepts publishers on every interface. `127.0.0.1` keeps ingest on this machine. The process does not check the RTMP application name or the stream key. A publisher on this machine uses `rtmp://127.0.0.1:1935/live` with stream key `live`. Those two values are the convention. Any other application name and any other stream key are accepted too. A second publisher is rejected until the first one disconnects.
+`127.0.0.1` and `::1` are loopback. A loopback address starts with or without an ingest key. `0.0.0.0`, `::`, and any other address require `--ingest-key` or `STREAMBOT_INGEST_KEY`. For `0.0.0.0:1935` with no key the process prints `refusing to bind ingest on 0.0.0.0:1935: a non-loopback address requires --ingest-key or STREAMBOT_INGEST_KEY` and exits 2.
+
+A publisher on this machine uses `rtmp://127.0.0.1:1935/live`. The stream name is the ingest key when one is set. Any application name is accepted. A second publisher is rejected until the first one disconnects.
 
 A missing value prints `missing value for --listen`. A value that is not a socket address prints `bad listen address` and the value.
+
+### --ingest-key
+
+The stream name a publisher must send. The environment variable is `STREAMBOT_INGEST_KEY`.
+
+You pass one string. Stream Bot trims whitespace from both ends. An empty string after trimming counts as no key. This flag replaces the environment variable.
+
+On a loopback `--listen` address the key is optional. When it is set, a publish whose stream name does not match is rejected with `NetStream.Publish.BadName` and the description `stream key rejected`. The process logs `streambot: ingest publish rejected`. That line does not include the stream name. The connect log is `streambot: ingest connect` and does not include the application name. On any other address, startup exits 2 when the key is missing. The error is the sentence under `--listen`.
+
+A missing value prints `missing value for --ingest-key`.
+
+OBS on the same machine, with no key set, can use stream key `live`. When you set this key, put that same value in the OBS stream key field.
 
 ### --http
 
@@ -69,7 +83,7 @@ Prints usage and exits 2. `-h` does the same thing.
 
 ```text
 streambot: show usage
-usage: streambot [--listen 0.0.0.0:1935] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest rtmp://host:1935/app/key ...]
+usage: streambot [--listen 127.0.0.1:1935] [--ingest-key KEY] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest rtmp://host:1935/app/key ...]
 ```
 
 An unknown argument prints `unknown argument` and the argument, then the same usage line, and exits 2.
@@ -84,7 +98,11 @@ Each variable below is read from the process environment. A matching flag wins, 
 
 ### STREAMBOT_LISTEN
 
-Same as `--listen`. The default when unset is `0.0.0.0:1935`. The Docker image sets `0.0.0.0:1935`.
+Same as `--listen`. The default when unset is `127.0.0.1:1935`. The Docker image sets `0.0.0.0:1935`, so the image requires `STREAMBOT_INGEST_KEY`.
+
+### STREAMBOT_INGEST_KEY
+
+Same as `--ingest-key`. Unset means no ingest key. A value that is empty or only whitespace means no key. The Docker image does not set this variable. The process exits if the image bind is left on `0.0.0.0:1935` and this variable is empty.
 
 ### STREAMBOT_HTTP
 
@@ -126,7 +144,7 @@ Stream Bot reads the file on the first RTMPS connection and keeps that result un
 
 | Port | What binds it | Default |
 | --- | --- | --- |
-| 1935 | RTMP ingest | `0.0.0.0:1935`, from `--listen` |
+| 1935 | RTMP ingest | `127.0.0.1:1935`, from `--listen` |
 | 8080 | Dashboard HTTP | `127.0.0.1:8080`, from `--http` |
 | ephemeral | Browser UDP | `0.0.0.0:0`, from `STREAMBOT_WHIP_UDP` |
 | 5004/udp | Browser UDP in the Docker image | `0.0.0.0:5004` |
@@ -172,6 +190,8 @@ The image sets these variables and does not set the others:
 | `STREAMBOT_HTTP` | `0.0.0.0:8080` |
 | `STREAMBOT_WHIP_UDP` | `0.0.0.0:5004` |
 | `STREAMBOT_DATA_DIR` | `/data` |
+
+The image does not set `STREAMBOT_DASHBOARD_TOKEN` or `STREAMBOT_INGEST_KEY`. Both are required, because those sockets bind on `0.0.0.0`.
 
 The process runs as uid 65532 and gid 65532. `/data` is the volume. A directory you bind-mount has to be writable by that user. Run commands are in [Docker](docker.md).
 

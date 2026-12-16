@@ -15,12 +15,12 @@ cargo run --release
 The first run compiles the release binary before it listens. Cargo prints `Compiling` and `Finished` lines while it does that, then a `Running` line. Leave this terminal open. When Stream Bot is listening, its own lines are:
 
 ```text
-listening 0.0.0.0:1935
+listening 127.0.0.1:1935
 dashboard http://127.0.0.1:8080
 whip udp 0.0.0.0:<port>
 ```
 
-`<port>` is chosen on each start. Ingest is `rtmp://127.0.0.1:1935/live`. The ingest stream key is `live`. Stream Bot does not check that key. It accepts one publisher.
+`<port>` is chosen on each start. Ingest is `rtmp://127.0.0.1:1935/live`. The ingest stream key in this pass is `live`. The default loopback bind does not require an ingest key. Set `STREAMBOT_INGEST_KEY` when you want that stream name checked. A listen address outside loopback requires that key. Stream Bot accepts one publisher.
 
 ## Open the dashboard
 

@@ -87,6 +87,6 @@ Fix. Open http://127.0.0.1:8080. Click Stop, or stop OBS, and click Go live agai
 
 Symptom. OBS on a second machine fails to connect. Stream Bot on this machine is listening, and OBS on this machine works with `rtmp://127.0.0.1:1935/live`.
 
-Cause. `127.0.0.1` on the second machine is that machine, not the one running Stream Bot. The ingest port is open on `0.0.0.0:1935` unless you changed `--listen`. A firewall can still block it. The dashboard stays on `127.0.0.1:8080` unless you set `--http` and a token.
+Cause. `127.0.0.1` on the second machine is that machine, not the one running Stream Bot. The default ingest bind is `127.0.0.1:1935`, so another machine cannot open it. A firewall can still block a bind you open on purpose. The dashboard stays on `127.0.0.1:8080` unless you set `--http` and a token.
 
-Fix. In OBS, set Server to `rtmp://<this-machine>:1935/live` and keep the stream key `live`. `<this-machine>` is an address the second machine can route to. Leave the dashboard on loopback unless you mean to expose it. Binding the dashboard beyond loopback requires `STREAMBOT_DASHBOARD_TOKEN`. That rule is in [Security](security.md).
+Fix. Restart Stream Bot with `--listen 0.0.0.0:1935` and `--ingest-key` set to a long random string. In OBS, set Server to `rtmp://<this-machine>:1935/live` and set Stream Key to that same string. `<this-machine>` is an address the second machine can route to. Leave the dashboard on loopback unless you mean to expose it. Binding the dashboard beyond loopback requires `STREAMBOT_DASHBOARD_TOKEN`. Both rules are in [Security](security.md).

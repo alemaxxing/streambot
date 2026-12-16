@@ -16,7 +16,7 @@ Set Stream Key to `live`.
 
 Click OK.
 
-Use that server when OBS is on the same machine as Stream Bot. Stream Bot listens on `0.0.0.0:1935` by default, and it does not check this stream key. A second publisher is rejected until the first one disconnects. OBS on another machine is in [Fix a failed stream](../troubleshooting.md).
+Use that server when OBS is on the same machine as Stream Bot. The default listen address is `127.0.0.1:1935`. On that loopback address Stream Bot does not require an ingest key, so stream key `live` is accepted. Set `STREAMBOT_INGEST_KEY` when you want the stream name checked, and put the same value in Stream Key. A second publisher is rejected until the first one disconnects. OBS on another machine is in [Fix a failed stream](../troubleshooting.md).
 
 ## Set the shared profile
 
