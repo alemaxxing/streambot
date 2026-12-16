@@ -68,6 +68,7 @@ test("cropStream matches the chosen region", { timeout: 60000 }, async () => {
     await page.setViewport({ width: 800, height: 600, deviceScaleFactor: 1 });
     await page.goto(origin, { waitUntil: "load" });
     const result = await page.evaluate(runInPage);
+    assert.ok(result.areaFps >= 24, "area fps " + result.areaFps);
     assert.equal(result.white.settings.width, 80, JSON.stringify(result.white));
     assert.equal(result.white.settings.height, 40, JSON.stringify(result.white));
     assert.equal(result.white.width, 80);
@@ -132,6 +133,28 @@ async function runInPage() {
   const audio = dest.stream.getAudioTracks()[0];
   const sourceVideo = patternStream.getVideoTracks()[0];
   const input = new MediaStream([sourceVideo, audio]);
+
+  const pace = await cropStream(input, null, { fps: 30 });
+  const paceVideo = document.createElement("video");
+  paceVideo.muted = true;
+  paceVideo.playsInline = true;
+  paceVideo.srcObject = pace;
+  paceVideo.style.cssText = "position:fixed;left:0;top:0;width:160px;height:90px";
+  document.body.appendChild(paceVideo);
+  await paceVideo.play();
+  let paceFrames = 0;
+  const paceStart = performance.now();
+  await new Promise((resolve) => {
+    const step = () => {
+      paceFrames++;
+      if (performance.now() - paceStart >= 2000) resolve();
+      else paceVideo.requestVideoFrameCallback(step);
+    };
+    paceVideo.requestVideoFrameCallback(step);
+  });
+  const areaFps = paceFrames / 2;
+  pace.getVideoTracks().forEach((track) => track.stop());
+  paceVideo.remove();
 
   async function sample(track) {
     const video = document.createElement("video");
@@ -294,6 +317,7 @@ async function runInPage() {
   contained.stream.getTracks().forEach((track) => track.stop());
 
   return {
+    areaFps,
     white,
     red,
     audioLiveAfterOutputStop,

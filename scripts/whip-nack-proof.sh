@@ -59,7 +59,7 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 
-NODE_PATH="$PLAY/node_modules" STREAMBOT_FAKE_VIDEO="$VIDEO" \
+NODE_PATH="$PLAY/node_modules" STREAMBOT_FAKE_VIDEO="$VIDEO" STREAMBOT_REQUIRE_NACK=1 \
   node "$ROOT/scripts/whip-nack-browser.cjs" "http://127.0.0.1:${HTTP}/" 8000 \
   >"$WORK/browser.log" 2>&1 || true
 

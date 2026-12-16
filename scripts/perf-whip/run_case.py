@@ -685,6 +685,18 @@ def main():
         result["decode_error_lines"] = errlines
         result["keyframes"] = keyframe_stats(tail.records)
         result["flv_video_tags"] = len(tail.records)
+        if len(tail.records) >= 2:
+            def sink_rate(records):
+                span_ms = records[-1][1] - records[0][1]
+                if span_ms <= 0:
+                    return None, None
+                payload = sum(size for (_w, _ts, size, _k) in records)
+                return round(payload * 8 * 1000 / span_ms), round((len(records) - 1) * 1000 / span_ms, 2)
+            result["sink_video_bps"], result["sink_video_fps"] = sink_rate(tail.records)
+            start_ts = tail.records[0][1]
+            steady_recs = [r for r in tail.records if r[1] >= start_ts + 5000]
+            if len(steady_recs) >= 2:
+                result["sink_video_bps_steady"], result["sink_video_fps_steady"] = sink_rate(steady_recs)
         if args.grey:
             result["picture"] = grey_and_freeze(flv)
         if args.stamp:
@@ -728,6 +740,10 @@ def main():
             result["video_bps_median"] = median([s["video_bps"] for s in series])
             result["video_bps_min"] = min((s["video_bps"] for s in series), default=None)
             result["video_bps_max"] = max((s["video_bps"] for s in series), default=None)
+            settled = [s for s in series if s["wh"] == series[-1]["wh"]]
+            result["video_bps_settled"] = median([s["video_bps"] for s in settled]) if settled else None
+            result["settled_samples"] = len(settled)
+            result["settled_fps"] = median([s["fps"] for s in settled if isinstance(s["fps"], (int, float))]) if settled else None
             if series:
                 last = series[-1]
                 result["final_nack"] = last["nack"]

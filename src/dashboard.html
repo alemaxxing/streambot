@@ -206,8 +206,9 @@ function buildRows(status) {
 function paint(status) {
   const ingest = document.getElementById("ingest");
   const kind = status.ingest.source ? status.ingest.source + " · " : "";
+  const warnings = (status.ingest.warnings || []).join("; ");
   ingest.textContent = status.ingest.publishing
-    ? "Publishing · " + kind + formatBits(status.ingest.bitrate)
+    ? "Publishing · " + kind + formatBits(status.ingest.bitrate) + (warnings ? " · " + warnings : "")
     : "Idle";
   ingest.classList.toggle("is-live", !!status.ingest.publishing);
   document.getElementById("relay-state").textContent = status.relaying ? "running" : "stopped";
@@ -405,6 +406,17 @@ function setOnAir(on) {
   if (badge) badge.hidden = !on;
 }
 
+function displayVideo() {
+  return { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+}
+
+function videoConstraint(id) {
+  const value = document.getElementById(id).value;
+  const video = displayVideo();
+  if (value) video.deviceId = { exact: value };
+  return video;
+}
+
 function deviceConstraint(id) {
   const value = document.getElementById(id).value;
   if (!value) return true;
@@ -509,6 +521,30 @@ function setPreview(stream) {
   });
 }
 
+async function silentAudioTrack() {
+  if (live.ctx) {
+    try { await live.ctx.close(); } catch (err) {}
+    live.ctx = null;
+  }
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  let ctx;
+  try {
+    ctx = new Ctx({ sampleRate: 48000 });
+  } catch (err) {
+    ctx = new Ctx();
+  }
+  if (ctx.resume) await ctx.resume();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  gain.gain.value = 0;
+  const dest = ctx.createMediaStreamDestination();
+  osc.connect(gain);
+  gain.connect(dest);
+  osc.start();
+  live.ctx = ctx;
+  return dest.stream.getAudioTracks()[0];
+}
+
 function mixAudio(tracks) {
   const ctx = new AudioContext();
   const dest = ctx.createMediaStreamDestination();
@@ -537,10 +573,11 @@ async function useCamera() {
   stopPreview();
   const audio = document.getElementById("mic-on").checked ? deviceConstraint("mic-device") : false;
   const stream = await navigator.mediaDevices.getUserMedia({
-    video: deviceConstraint("cam-device"),
+    video: videoConstraint("cam-device"),
     audio: audio
   });
   if (stream.getAudioTracks()[0]) live.mic = stream.getAudioTracks()[0];
+  live.kind = "camera";
   setPreview(stream);
   selectSource("cam-btn");
   await fillDevices();
@@ -552,11 +589,11 @@ async function captureDisplay() {
     throw new Error("open this page on http://127.0.0.1 or http://localhost");
   }
   try {
-    return await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    return await navigator.mediaDevices.getDisplayMedia({ video: displayVideo(), audio: true });
   } catch (err) {
     const name = err && err.name;
     if (name === "NotSupportedError" || name === "NotAllowedError" || name === "AbortError") {
-      return navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      return navigator.mediaDevices.getDisplayMedia({ video: displayVideo(), audio: false });
     }
     throw err;
   }
@@ -586,6 +623,7 @@ async function useScreen() {
   await stopBroadcast();
   stopPreview();
   await previewDisplay(await captureDisplay());
+  live.kind = "screen";
   selectSource("screen-btn");
   liveNote("");
 }
@@ -599,6 +637,7 @@ async function useArea() {
   areaPicker = mod.attachAreaPicker(preview, {
     onChange: function (rect) { window.__areaRect = rect; }
   });
+  live.kind = "area";
   live.area = true;
   window.__areaRect = null;
   selectSource("area-btn");
@@ -673,6 +712,7 @@ async function goLive() {
     }
   }
   if (live.mic) live.mic.enabled = document.getElementById("mic-on").checked;
+  if (!audio) audio = await silentAudioTrack();
   if (live.area) {
     const mod = await import("/area-capture.js");
     const rect = areaPicker ? areaPicker.rect() : null;
@@ -690,6 +730,8 @@ async function goLive() {
     window.__areaRect = rect;
   }
   if (!video) throw new Error("no video");
+  const screenish = live.kind === "screen" || live.kind === "area";
+  if ("contentHint" in video) video.contentHint = screenish ? "detail" : "motion";
   const pc = new RTCPeerConnection({ iceServers: [] });
   live.pc = pc;
   const outbound = live.cropped || stream;
@@ -703,7 +745,14 @@ async function goLive() {
     try {
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-      params.encodings[0].maxBitrate = 2500000;
+      params.encodings[0].minBitrate = 3500000;
+      params.encodings[0].maxBitrate = 3500000;
+      params.degradationPreference = screenish ? "maintain-resolution" : "maintain-framerate";
+      window.__senderEncoding = {
+        minBitrate: params.encodings[0].minBitrate,
+        maxBitrate: params.encodings[0].maxBitrate,
+        degradationPreference: params.degradationPreference
+      };
       await sender.setParameters(params);
     } catch (err) {
       // The browser applies a default bitrate when this call is rejected.

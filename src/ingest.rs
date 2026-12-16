@@ -1,5 +1,5 @@
 use crate::rtmp;
-use crate::session::{Fanout, MediaKind};
+use crate::session::{is_video_keyframe, Fanout, MediaKind};
 use crate::source::{Claim, SourceKind, SourceSlot};
 use crate::status::Board;
 use bytes::Bytes;
@@ -23,6 +23,7 @@ struct Conn {
     joins: mpsc::Sender<Weak<Fanout>>,
     fanout: Option<Arc<Fanout>>,
     board: Arc<Board>,
+    watch: PlatformWatch,
 }
 
 pub async fn serve(
@@ -67,6 +68,7 @@ async fn connection(
         joins,
         fanout: None,
         board,
+        watch: PlatformWatch::new(),
     };
     conn.write_results(initial).await?;
     if !remaining.is_empty() {
@@ -212,10 +214,13 @@ impl Conn {
         Ok(())
     }
 
-    fn push(&self, kind: MediaKind, timestamp: RtmpTimestamp, payload: Bytes) {
+    fn push(&mut self, kind: MediaKind, timestamp: RtmpTimestamp, payload: Bytes) {
         let Some(fanout) = &self.fanout else {
             return;
         };
+        if self.watch.observe(kind, timestamp.value, &payload) {
+            self.board.set_ingest_warnings(self.watch.messages());
+        }
         fanout.push(crate::session::MediaPacket {
             kind,
             timestamp: timestamp.value,
@@ -233,5 +238,127 @@ impl Conn {
             }
         }
         Ok(())
+    }
+}
+
+/// Platform rules for an RTMP passthrough. Warn only; the bytes are not rewritten.
+struct PlatformWatch {
+    last_key: Option<u32>,
+    long_gop: bool,
+    not_aac: bool,
+    bad_rate: bool,
+}
+
+impl PlatformWatch {
+    fn new() -> Self {
+        Self {
+            last_key: None,
+            long_gop: false,
+            not_aac: false,
+            bad_rate: false,
+        }
+    }
+
+    fn observe(&mut self, kind: MediaKind, timestamp: u32, payload: &[u8]) -> bool {
+        let before = (self.long_gop, self.not_aac, self.bad_rate);
+        match kind {
+            MediaKind::Video => self.note_video(timestamp, payload),
+            MediaKind::Audio => self.note_audio(payload),
+            MediaKind::Script => {}
+        }
+        before != (self.long_gop, self.not_aac, self.bad_rate)
+    }
+
+    fn note_video(&mut self, timestamp: u32, payload: &[u8]) {
+        if !is_video_keyframe(payload) {
+            return;
+        }
+        if let Some(prev) = self.last_key {
+            if timestamp > prev && timestamp - prev > 4_000 {
+                self.long_gop = true;
+            }
+        }
+        self.last_key = Some(timestamp);
+    }
+
+    fn note_audio(&mut self, payload: &[u8]) {
+        if payload.len() < 2 {
+            return;
+        }
+        let format = payload[0] >> 4;
+        if format != 10 {
+            self.not_aac = true;
+            return;
+        }
+        if payload[1] != 0 || payload.len() < 4 {
+            return;
+        }
+        match aac_sample_rate(&payload[2..]) {
+            Some(44_100) | Some(48_000) => {}
+            Some(_) => self.bad_rate = true,
+            None => {}
+        }
+    }
+
+    fn messages(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.long_gop {
+            out.push("keyframe interval is over 4s".into());
+        }
+        if self.not_aac {
+            out.push("audio is not AAC".into());
+        }
+        if self.bad_rate {
+            out.push("audio sample rate is not 44.1 or 48 kHz".into());
+        }
+        out
+    }
+}
+
+fn aac_sample_rate(asc: &[u8]) -> Option<u32> {
+    if asc.len() < 2 {
+        return None;
+    }
+    let bits = (u16::from(asc[0]) << 8) | u16::from(asc[1]);
+    let index = (bits >> 7) & 0x0f;
+    const RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    RATES.get(index as usize).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video_key() -> Vec<u8> {
+        vec![0x17, 0x01, 0, 0, 0, 0x65]
+    }
+
+    #[test]
+    fn a_long_gop_and_bad_audio_are_warnings_only() {
+        let mut watch = PlatformWatch::new();
+        assert!(!watch.observe(MediaKind::Video, 0, &video_key()));
+        assert!(!watch.observe(MediaKind::Video, 2_000, &video_key()));
+        assert!(watch.messages().is_empty());
+        assert!(watch.observe(MediaKind::Video, 7_000, &video_key()));
+        assert_eq!(
+            watch.messages(),
+            vec!["keyframe interval is over 4s".to_string()]
+        );
+        // MP3, 44 kHz, 16-bit, stereo.
+        assert!(watch.observe(MediaKind::Audio, 0, &[0x2f, 0x01]));
+        assert!(watch.messages().iter().any(|m| m == "audio is not AAC"));
+        let mut aac = PlatformWatch::new();
+        // AAC-LC, 48 kHz, stereo sequence header.
+        assert!(!aac.observe(MediaKind::Audio, 0, &[0xaf, 0x00, 0x11, 0x90]));
+        assert!(aac.messages().is_empty());
+        // AAC-LC, 22.05 kHz.
+        assert!(aac.observe(MediaKind::Audio, 0, &[0xaf, 0x00, 0x13, 0x90]));
+        assert_eq!(
+            aac.messages(),
+            vec!["audio sample rate is not 44.1 or 48 kHz".to_string()]
+        );
     }
 }

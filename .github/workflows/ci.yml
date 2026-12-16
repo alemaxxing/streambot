@@ -63,6 +63,8 @@ jobs:
         run: ./scripts/browser-proof.sh
       - name: WHIP RTX and NACK
         run: ./scripts/whip-nack-proof.sh
+      - name: Platform profile
+        run: ./scripts/platform-proof.sh
 
   site:
     runs-on: ubuntu-latest

@@ -100,6 +100,7 @@ pub(crate) struct Board {
     /// 0 idle, 1 RTMP, 2 browser.
     source: AtomicU8,
     ingest_meter: Mutex<SlidingBytes>,
+    ingest_warnings: Mutex<Vec<String>>,
     dests: Mutex<HashMap<u64, Entry>>,
     next_gen: AtomicU64,
 }
@@ -117,6 +118,7 @@ impl Board {
             relay,
             source: AtomicU8::new(0),
             ingest_meter: Mutex::new(SlidingBytes::default()),
+            ingest_warnings: Mutex::new(Vec::new()),
             dests: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
         }
@@ -132,6 +134,16 @@ impl Board {
         if prev != 0 && next == 0 {
             self.ingest_meter().clear();
         }
+        if next != 1 {
+            self.set_ingest_warnings(Vec::new());
+        }
+    }
+
+    pub(crate) fn set_ingest_warnings(&self, warnings: Vec<String>) {
+        *self
+            .ingest_warnings
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = warnings;
     }
 
     fn publishing(&self) -> bool {
@@ -219,12 +231,18 @@ impl Board {
             .iter()
             .map(|dest| dest_snap(dest, relaying, publishing, dests.get(&dest.id)))
             .collect();
+        let warnings = self
+            .ingest_warnings
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
         Snapshot {
             relaying,
             ingest: IngestSnap {
                 publishing,
                 source: self.source_kind(),
                 bitrate: ingest_bitrate,
+                warnings,
             },
             destinations,
         }
@@ -313,6 +331,7 @@ pub(crate) struct IngestSnap {
     pub publishing: bool,
     pub source: Option<SourceKind>,
     pub bitrate: u64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
