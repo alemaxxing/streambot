@@ -345,11 +345,20 @@ try:
             rows.append((float(parts[0]), int(parts[1])))
 except FileNotFoundError:
     rows = []
-while len(rows) >= 2 and rows[-1][1] <= rows[-2][1]:
-    rows.pop()
-# The sample that first sees the final timestamp usually lands after the
-# encoder has already stopped, so it is not a live window.
-if len(rows) >= 3:
+# A destination stays up for a few seconds after the encoder stops. The
+# file then sits on one timestamp until the socket closes and the muxer
+# flushes a last frame. That plateau is not a live window. A stall in the
+# middle, followed by more than a couple of frames, still counts.
+stall = next(
+    (i for i in range(1, len(rows)) if rows[i][1] <= rows[i - 1][1]),
+    None,
+)
+if stall is not None and rows[-1][1] - rows[stall - 1][1] <= 100:
+    plateau = rows[stall - 1][1]
+    rows = [row for row in rows[:stall] if row[1] < plateau]
+elif len(rows) >= 3:
+    # The sample that first sees the final timestamp usually lands after the
+    # encoder has already stopped.
     final = rows[-1][1]
     live = [row for row in rows if row[1] < final]
     if len(live) >= 2:

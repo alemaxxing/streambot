@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -535,6 +535,9 @@ where
                         }
                         stats.note_video(&packet);
                         queue_media(&mut outgoing, &mut session, &packet)?;
+                        // Finish a writable packet before the next one is read, or
+                        // that next packet is treated as a stall.
+                        drive_now(&mut *writer, &mut outgoing, meter).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         note(dest, "dropping to the next keyframe");
@@ -556,8 +559,12 @@ where
                                     stats.note_video(&packet);
                                     queue_media(&mut outgoing, &mut session, &packet)?;
                                     wrote_key = true;
-                                    need_keyframe = false;
-                                    asked = false;
+                                    drive_now(&mut *writer, &mut outgoing, meter).await?;
+                                    if outgoing.is_none() {
+                                        wrote_key = false;
+                                        need_keyframe = false;
+                                        asked = false;
+                                    }
                                 }
                             }
                             None => {
@@ -643,6 +650,23 @@ fn queue_media(
     Ok(())
 }
 
+/// Write whatever the socket will take right now. A full window returns without
+/// waiting, so a wedged destination cannot sit in `write_all`.
+async fn drive_now<W>(
+    sock: &mut W,
+    outgoing: &mut Option<Outgoing>,
+    meter: Option<&Meter>,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    std::future::poll_fn(|cx| match poll_outgoing(sock, outgoing, meter, cx) {
+        Poll::Pending => Poll::Ready(Ok(())),
+        Poll::Ready(result) => Poll::Ready(result.map(|_| ())),
+    })
+    .await
+}
+
 /// Finish one step of the in-flight message. `true` means the message is fully
 /// written. `false` means some bytes landed and the socket then blocked, so the
 /// caller can restart the write timeout from that progress. A full window with
@@ -660,43 +684,53 @@ where
         let Ok(mut sock) = writer.try_lock() else {
             return Poll::Pending;
         };
-        let Some(buf) = outgoing.as_mut() else {
-            return Poll::Ready(Ok(true));
-        };
-        if buf.bytes.is_empty() {
+        poll_outgoing(&mut *sock, outgoing, meter, cx)
+    })
+    .await
+}
+
+fn poll_outgoing<W>(
+    sock: &mut W,
+    outgoing: &mut Option<Outgoing>,
+    meter: Option<&Meter>,
+    cx: &mut Context<'_>,
+) -> Poll<Result<bool, String>>
+where
+    W: AsyncWrite + Unpin,
+{
+    let Some(buf) = outgoing.as_mut() else {
+        return Poll::Ready(Ok(true));
+    };
+    if buf.bytes.is_empty() {
+        *outgoing = None;
+        return Poll::Ready(Ok(true));
+    }
+    let mut wrote = false;
+    loop {
+        if buf.pos >= buf.bytes.len() {
             *outgoing = None;
             return Poll::Ready(Ok(true));
         }
-        let mut wrote = false;
-        loop {
-            if buf.pos >= buf.bytes.len() {
-                *outgoing = None;
-                return Poll::Ready(Ok(true));
+        match Pin::new(&mut *sock).poll_write(cx, &buf.bytes[buf.pos..]) {
+            Poll::Pending => {
+                if buf.pos > 0 && buf.progress.elapsed() > WRITE_TIMEOUT {
+                    return Poll::Ready(Err("destination write timed out".into()));
+                }
+                if wrote {
+                    return Poll::Ready(Ok(false));
+                }
+                return Poll::Pending;
             }
-            match Pin::new(&mut *sock).poll_write(cx, &buf.bytes[buf.pos..]) {
-                Poll::Pending => {
-                    if buf.pos > 0 && buf.progress.elapsed() > WRITE_TIMEOUT {
-                        return Poll::Ready(Err("destination write timed out".into()));
-                    }
-                    if wrote {
-                        return Poll::Ready(Ok(false));
-                    }
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err("destination closed".into())),
-                Poll::Ready(Ok(n)) => {
-                    buf.pos += n;
-                    buf.progress = Instant::now();
-                    note_meter(meter, n);
-                    wrote = true;
-                }
-                Poll::Ready(Err(err)) => {
-                    return Poll::Ready(Err(format!("destination write: {err}")));
-                }
+            Poll::Ready(Ok(0)) => return Poll::Ready(Err("destination closed".into())),
+            Poll::Ready(Ok(n)) => {
+                buf.pos += n;
+                buf.progress = Instant::now();
+                note_meter(meter, n);
+                wrote = true;
             }
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(format!("destination write: {err}"))),
         }
-    })
-    .await
+    }
 }
 
 /// Holds output to the media clock. A catch-up after a stall rebases instead of
