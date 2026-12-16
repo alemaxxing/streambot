@@ -261,6 +261,116 @@ assert_keyframes() {
     || fail "$label keyframe gap ${gap}s is more than 4 seconds"
 }
 
+# pts must track wall clock, video bitrate must track ingest, and AAC must
+# stay present. samples is "wall_seconds video_ms audio_ms" lines.
+assert_clock() {
+  local file=$1 label=$2 samples=$3
+  python3 - "$file" "$label" "$samples" "$WORK/bot.err" <<'PY'
+import os, sys
+path, label, samples, log = sys.argv[1:5]
+
+def tags(kind):
+    data = open(path, "rb").read()
+    out = []
+    i = 13
+    while i + 11 <= len(data):
+        size = int.from_bytes(data[i + 1 : i + 4], "big")
+        ts = int.from_bytes(data[i + 4 : i + 7], "big") | (data[i + 7] << 24)
+        nxt = i + 11 + size + 4
+        if nxt > len(data):
+            break
+        payload = data[i + 11 : i + 11 + size]
+        # Skip the AVC/AAC sequence header. It shares the first media timestamp.
+        if data[i] == kind and not (len(payload) >= 2 and payload[1] in (0, 2)):
+            out.append((ts, size))
+        i = nxt
+    return out
+
+video = tags(9)
+audio = tags(8)
+if len(video) < 30:
+    sys.exit(f"{label} has {len(video)} video tags")
+pts = [ts for ts, _ in video]
+for a, b in zip(pts, pts[1:]):
+    if b < a:
+        sys.exit(f"{label} video pts went backwards {a} -> {b}")
+    if b == a:
+        sys.exit(f"{label} duplicate video pts {b}")
+if not audio:
+    sys.exit(f"{label} has no audio tags")
+apts = [ts for ts, _ in audio]
+for a, b in zip(apts, apts[1:]):
+    if b < a:
+        sys.exit(f"{label} audio pts went backwards {a} -> {b}")
+    if b == a:
+        sys.exit(f"{label} duplicate audio pts {b}")
+span = pts[-1] - pts[0]
+windows = max(1, span // 10000)
+for w in range(windows):
+    lo, hi = pts[0] + w * 10000, pts[0] + (w + 1) * 10000
+    count = sum(1 for ts in apts if lo <= ts < hi)
+    if count == 0:
+        sys.exit(f"{label} audio gap in window {lo}-{hi} ms")
+rows = []
+try:
+    for line in open(samples):
+        parts = line.split()
+        if len(parts) >= 2:
+            rows.append((float(parts[0]), int(parts[1])))
+except FileNotFoundError:
+    rows = []
+while len(rows) >= 2 and rows[-1][1] <= rows[-2][1]:
+    rows.pop()
+# The sample that first sees the final timestamp usually lands after the
+# encoder has already stopped, so it is not a live window.
+if len(rows) >= 3:
+    final = rows[-1][1]
+    live = [row for row in rows if row[1] < final]
+    if len(live) >= 2:
+        rows = live
+worst = 0.0
+checked = 0
+for i, (wall, ts) in enumerate(rows):
+    for wall2, ts2 in rows[i + 1 :]:
+        dw = wall2 - wall
+        if dw < 9.5:
+            continue
+        if dw > 12:
+            break
+        ratio = ((ts2 - ts) / 1000.0) / dw
+        worst = max(worst, ratio)
+        checked += 1
+        if ratio > 1.05 or ratio < 0.97:
+            sys.exit(f"{label} media/wall {ratio:.3f} over {dw:.1f}s ({ts}->{ts2})")
+if rows and checked == 0 and rows[-1][0] - rows[0][0] >= 9.5:
+    dw = rows[-1][0] - rows[0][0]
+    ratio = ((rows[-1][1] - rows[0][1]) / 1000.0) / dw
+    worst = ratio
+    if ratio > 1.05 or ratio < 0.97:
+        sys.exit(f"{label} media/wall {ratio:.3f} over {dw:.1f}s")
+rates = []
+for line in open(log, errors="replace"):
+    key = "video_bps="
+    if key in line:
+        try:
+            rates.append(int(line.split(key, 1)[1].split()[0]))
+        except ValueError:
+            pass
+vbytes = sum(size for _, size in video)
+vrate = vbytes * 8 / max((pts[-1] - pts[0]) / 1000.0, 0.001)
+ingest = (sum(rates) / len(rates)) if rates else 0
+print(
+    f"{label} clock worst={worst:.3f} windows={checked} "
+    f"video_bps={vrate:.0f} ingest_video_bps={ingest} "
+    f"video_packets={len(video)} audio_packets={len(audio)}"
+)
+if ingest > 0 and os.path.exists(samples):
+    rel = abs(vrate - ingest) / ingest
+    if rel > 0.15:
+        sys.exit(f"{label} video bitrate {vrate:.0f} is {rel:.0%} off ingest {ingest}")
+PY
+}
+
 grep_keys() {
   local file=$1
   local key
@@ -483,9 +593,42 @@ LATE_KEY="browser-late-55aa04e7c3b218d5"
 LATE_FILE="$WORK/late.flv"
 NODE_PATH="$PLAY/node_modules" \
   STREAMBOT_RESIZE_AFTER_MS=6000 \
-  node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" camera 18000 \
+  node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" camera 24000 \
   >"$LOGS/gop.log" 2>&1 &
 GOP_NODE=$!
+python3 - "${GOP_FILES[1]}" "$LOGS/gop1.pace" <<'PY' &
+import sys, time
+path, outp = sys.argv[1], sys.argv[2]
+def last_ts(data, kind):
+    if len(data) < 13:
+        return None
+    i = 13
+    last = None
+    while i + 11 <= len(data):
+        size = int.from_bytes(data[i + 1 : i + 4], "big")
+        ts = int.from_bytes(data[i + 4 : i + 7], "big") | (data[i + 7] << 24)
+        nxt = i + 11 + size + 4
+        if nxt > len(data):
+            break
+        if data[i] == kind:
+            last = ts
+        i = nxt
+    return last
+with open(outp, "w") as out:
+    t0 = time.time()
+    while time.time() - t0 < 40:
+        try:
+            data = open(path, "rb").read()
+        except FileNotFoundError:
+            data = b""
+        video = last_ts(data, 9)
+        audio = last_ts(data, 8)
+        if video is not None:
+            out.write(f"{time.time() - t0:.3f} {video} {audio if audio is not None else -1}\n")
+            out.flush()
+        time.sleep(2)
+PY
+PACE_PID=$!
 # Preview plus ICE takes a couple of seconds; then stay live for 5s before the late sink.
 sleep 8
 start_sink late "$LATE_PORT" "$LATE_KEY" "$LATE_FILE"
@@ -499,6 +642,28 @@ for i in $(seq 1 30); do
   sleep 0.1
 done
 [[ "$late_ok" -eq 1 ]] || fail "late sink had no video within 3 seconds"
+# Drop one sink and let the relay dial it again while the publish continues.
+# setsid makes that pid the process group, so the listener has to die with it
+# or the port still looks open and the new ffmpeg never accepts.
+kill -- "-${SINK_PIDS[0]}" 2>/dev/null || kill "${SINK_PIDS[0]}" 2>/dev/null || true
+wait "${SINK_PIDS[0]}" 2>/dev/null || true
+for i in $(seq 1 30); do
+  if ! port_listening "${GOP_PORTS[0]}"; then
+    break
+  fi
+  sleep 0.1
+done
+RE_FILE="$WORK/reconnect.flv"
+start_sink reconnect "${GOP_PORTS[0]}" "${GOP_KEYS[0]}" "$RE_FILE"
+re_ok=0
+for i in $(seq 1 80); do
+  if [[ "$(file_len "$RE_FILE")" -gt 4000 ]]; then
+    re_ok=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "$re_ok" -eq 1 ]] || fail "reconnected sink had no video"
 wait "$GOP_NODE" || {
   cat "$LOGS/gop.log" >&2 || true
   fail "gop publish failed"
@@ -520,6 +685,13 @@ assert_playable "$RTMPS_FILE" "rtmps"
 assert_keyframes "$RTMPS_FILE" "rtmps"
 assert_playable "$LATE_FILE" "late"
 assert_keyframes "$LATE_FILE" "late"
+assert_playable "$RE_FILE" "reconnect"
+assert_keyframes "$RE_FILE" "reconnect"
+kill "$PACE_PID" 2>/dev/null || true
+wait "$PACE_PID" 2>/dev/null || true
+assert_clock "${GOP_FILES[1]}" "gop1" "$LOGS/gop1.pace"
+assert_clock "$LATE_FILE" "late" "$LOGS/missing.pace"
+assert_clock "$RE_FILE" "reconnect" "$LOGS/missing.pace"
 kill "$TLS_PID" 2>/dev/null || true
 for key in "${GOP_KEYS[@]}" "$RTMPS_KEY" "$LATE_KEY"; do
   if grep -q "$key" "$WORK/bot.err" "$WORK/bot.out"; then

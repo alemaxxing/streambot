@@ -201,6 +201,84 @@ fn spawn_listening_sink(dir: &Path, file: &str, url: &str, timeout: &str) -> Pro
     }
 }
 
+fn spawn_fast_publisher(dir: &Path, url: &str, seconds: &str) -> Proc {
+    Proc::spawn(
+        "ffmpeg",
+        &[
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-readrate",
+            "4",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+            "-t",
+            seconds,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-f",
+            "flv",
+            url,
+        ],
+        dir,
+    )
+}
+
+fn last_video_pts(path: &Path) -> f64 {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ffprobe pts");
+    String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .filter_map(|line| {
+            line.split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .fold(0.0, f64::max)
+}
+
 fn spawn_publisher(dir: &Path, url: &str, seconds: &str) -> Proc {
     Proc::spawn(
         "ffmpeg",
@@ -480,6 +558,99 @@ fn relays_ffmpeg_publish_to_a_local_sink() {
     assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
     assert!(sink_status.success(), "ffmpeg sink failed\n{context}");
     assert_playable(&dir.join("sink.flv"), &context);
+}
+
+#[test]
+fn a_fast_publisher_is_not_forwarded_faster_than_realtime() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pace");
+    fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("pace.flv"));
+
+    let ingest = free_port();
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/out");
+    let mut sink = spawn_listening_sink(&dir, "pace.flv", &sink_url, "30");
+    let listen = format!("127.0.0.1:{ingest}");
+    let bot = spawn_bot(&dir, &listen, &[sink_url]);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_fast_publisher(&dir, &publish_url, "8");
+
+    let started = Instant::now();
+    wait_len(&dir.join("pace.flv"), 8_000, Duration::from_secs(10));
+    let mut pts = 0.0;
+    let mut wall = 0.0;
+    while started.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(400));
+        pts = last_video_pts(&dir.join("pace.flv"));
+        wall = started.elapsed().as_secs_f64();
+        if pts > wall * 1.05 + 0.4 {
+            break;
+        }
+    }
+    let context = format!(
+        "pts {pts:.3} wall {wall:.3}\nstreambot:\n{}\npublish:\n{}\nsink:\n{}",
+        bot.stderr(),
+        publisher.stderr(),
+        sink.stderr()
+    );
+    assert!(
+        pts <= wall * 1.05 + 0.4,
+        "media time ran ahead of the wall clock\n{context}"
+    );
+    assert!(pts > 0.5, "sink got no video\n{context}");
+    let _ = publisher.wait_timeout(Duration::from_secs(20));
+    let _ = sink.wait_timeout(Duration::from_secs(15));
+    let file = dir.join("pace.flv");
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,codec_type",
+            "-of",
+            "csv=p=0",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ffprobe");
+    let codecs = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        codecs.contains("h264") && codecs.contains("aac"),
+        "paced file is missing h264 or aac\n{codecs}\n{context}"
+    );
+    let video = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_frames",
+            "-show_entries",
+            "frame=pts_time,pict_type",
+            "-of",
+            "csv=p=0",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ffprobe video");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut last = -1.0;
+    let mut count = 0;
+    for line in String::from_utf8_lossy(&video.stdout).lines() {
+        let field = line.split(',').next().unwrap_or("").trim();
+        let Ok(ts) = field.parse::<f64>() else {
+            continue;
+        };
+        assert!(ts + 0.001 >= last, "video pts went backwards at {ts}");
+        assert!(
+            seen.insert((ts * 1000.0).round() as i64),
+            "duplicate video pts {ts}"
+        );
+        last = ts;
+        count += 1;
+    }
+    assert!(count > 30, "only {count} paced video packets");
 }
 
 #[test]
