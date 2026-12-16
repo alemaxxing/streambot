@@ -3164,6 +3164,7 @@ fn cli_dest_key_from_the_environment_is_not_in_argv() {
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "8");
     let publish_status = publisher.wait_timeout(Duration::from_secs(40));
+    stop_bot(&mut bot);
     let sink_status = sink.wait_timeout(Duration::from_secs(20));
     let (stdout, stderr) = bot.finish();
     let logs = format!("{stdout}{stderr}");

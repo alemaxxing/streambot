@@ -52,7 +52,7 @@ jobs:
           - shard: 2
             count: 4
           - shard: 3
-            count: 6
+            count: 7
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
