@@ -97,11 +97,21 @@ text = open(sys.argv[1], encoding="utf-8").read().splitlines()
 line = next(l for l in text if l.startswith("SETTINGS "))
 body = json.loads(line[len("SETTINGS "):])
 assert body["maxBitrate"] == 3500000, body
-assert body["askedMinBitrate"] == 3500000, body
 assert body["askedMaxBitrate"] == 3500000, body
+assert body["askedScaleResolutionDownBy"] == 1, body
+assert body["scaleResolutionDownBy"] == 1, body
 assert body["contentHint"] == "motion", body
-assert body["degradationPreference"] == "maintain-framerate", body
+assert body["degradationPreference"] == "maintain-resolution", body
 assert body["width"] == 1280 and body["height"] == 720, body
+answers = [line[len("ANSWER "):] for line in text if line.startswith("ANSWER ")]
+pinned = [
+    line for line in answers
+    if "x-google-start-bitrate=3500" in line
+    and "x-google-min-bitrate=3500" in line
+    and "x-google-max-bitrate=3500" in line
+]
+assert pinned, answers
+assert all("apt=" not in line for line in pinned), pinned
 print("sender settings ok", body)
 PY
 

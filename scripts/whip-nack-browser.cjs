@@ -60,11 +60,12 @@ const videoFile = process.env.STREAMBOT_FAKE_VIDEO || "";
       const track = sender.track;
       const media = track.getSettings ? track.getSettings() : {};
       const asked = window.__senderEncoding || {};
+      const encoding = params.encodings && params.encodings[0] ? params.encodings[0] : {};
       return {
-        askedMinBitrate: asked.minBitrate || 0,
         askedMaxBitrate: asked.maxBitrate || 0,
-        maxBitrate: params.encodings && params.encodings[0] ? params.encodings[0].maxBitrate : 0,
-        minBitrate: params.encodings && params.encodings[0] ? params.encodings[0].minBitrate : 0,
+        askedScaleResolutionDownBy: asked.scaleResolutionDownBy || 0,
+        maxBitrate: encoding.maxBitrate || 0,
+        scaleResolutionDownBy: encoding.scaleResolutionDownBy || 0,
         degradationPreference: params.degradationPreference || "",
         contentHint: track.contentHint || "",
         width: media.width || 0,

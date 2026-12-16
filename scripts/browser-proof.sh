@@ -4,7 +4,9 @@
 # than five seconds. Then stop the browser source and check the destinations
 # return to waiting_for_source. An area crop of a shared screen is published
 # to three more sinks and checked at the cropped resolution. A full-frame
-# screen capture is attempted afterwards.
+# screen capture is attempted afterwards. A 1280x720 camera is then published
+# for at least 30 seconds and every video frame is checked.
+# `./scripts/browser-proof.sh steady` runs only that 720p check.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,6 +21,9 @@ NODE_PID=""
 GOP_NODE=""
 PACE_PID=""
 TLS_PID=""
+STEADY_BOT=""
+STEADY_SINK=""
+STEADY_NODE=""
 SINK_PIDS=()
 
 fail() {
@@ -67,6 +72,9 @@ stop_pid() {
 
 cleanup() {
   local pid
+  stop_pid "${STEADY_NODE:-}"
+  stop_pid "${STEADY_SINK:-}"
+  stop_pid "${STEADY_BOT:-}"
   stop_pid "${NODE_PID:-}"
   stop_pid "${GOP_NODE:-}"
   stop_pid "${PACE_PID:-}"
@@ -81,6 +89,9 @@ cleanup() {
   PACE_PID=""
   TLS_PID=""
   BOT_PID=""
+  STEADY_NODE=""
+  STEADY_SINK=""
+  STEADY_BOT=""
 }
 trap cleanup EXIT
 
@@ -454,6 +465,174 @@ grep_keys() {
     fi
   done
 }
+
+# Headless Chromium, a fake 1280x720 30 fps camera, one local sink, at least
+# 30 seconds. Every video frame is 1280x720, no video gap is over 500 ms,
+# average fps is at least 27, and the first 5 seconds are at least 2 Mbps.
+run_steady_camera() {
+  local video="$WORK/steady-720.y4m"
+  local file="$WORK/steady.flv"
+  local port http ingest data key code sink_count i
+  key="browser-steady-key-720p30aa11"
+  port="$(free_port)"
+  http="$(free_port)"
+  ingest="$(free_port)"
+  data="$WORK/steady-data"
+  mkdir -p "$data"
+  echo "steady: writing 1280x720 camera"
+  # testsrc2 has enough detail to spend a 3.5 Mbps target. A flat test card
+  # stays under 1 Mbps even when Chrome's target is 3.5 Mbps.
+  ffmpeg -nostdin -hide_banner -loglevel error \
+    -f lavfi -i "testsrc2=size=1280x720:rate=30" \
+    -t 2 -pix_fmt yuv420p -f yuv4mpegpipe "$video" \
+    || fail "could not write the 720p camera file"
+  sink_count=${#SINK_PIDS[@]}
+  start_sink steady "$port" "$key" "$file"
+  STEADY_SINK="${SINK_PIDS[$sink_count]}"
+  if (( sink_count == 0 )); then
+    SINK_PIDS=()
+  else
+    SINK_PIDS=("${SINK_PIDS[@]:0:$sink_count}")
+  fi
+  STREAMBOT_WHIP_UDP=127.0.0.1:0 STREAMBOT_WHIP_IP=127.0.0.1 \
+    "$BIN" --listen "127.0.0.1:${ingest}" --http "127.0.0.1:${http}" --data-dir "$data" \
+    >"$WORK/steady-bot.out" 2>"$WORK/steady-bot.err" &
+  STEADY_BOT=$!
+  for i in $(seq 1 50); do
+    if curl -sf "http://127.0.0.1:${http}/api/status" >/dev/null; then
+      break
+    fi
+    if ! kill -0 "$STEADY_BOT" 2>/dev/null; then
+      fail "steady streambot exited before the dashboard answered"
+    fi
+    sleep 0.1
+  done
+  curl -sf "http://127.0.0.1:${http}/api/status" >/dev/null \
+    || fail "steady dashboard did not answer on ${http}"
+  code="$(curl -s -o "$WORK/steady-add.json" -w "%{http_code}" -X POST "http://127.0.0.1:${http}/api/destinations" \
+    -H "content-type: application/json" \
+    -d "{\"name\":\"steady\",\"url\":\"rtmp://127.0.0.1:${port}/live\",\"key\":\"${key}\"}")"
+  if [[ "$code" != "201" ]]; then
+    cat "$WORK/steady-add.json" >&2 || true
+    fail "could not add the steady sink"
+  fi
+  NODE_PATH="$PLAY/node_modules" \
+    STREAMBOT_FAKE_VIDEO="$video" \
+    STREAMBOT_STEADY=1 \
+    node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${http}/" camera 36000 \
+    >"$LOGS/steady.log" 2>&1 || {
+      cat "$LOGS/steady.log" >&2 || true
+      tail -n 40 "$WORK/steady-bot.err" >&2 || true
+      fail "steady camera publish failed"
+    }
+  cat "$LOGS/steady.log"
+  stop_pid "$STEADY_BOT"
+  STEADY_BOT=""
+  for i in $(seq 1 50); do
+    if ! kill -0 "$STEADY_SINK" 2>/dev/null; then
+      break
+    fi
+    sleep 0.2
+  done
+  stop_pid "$STEADY_SINK"
+  STEADY_SINK=""
+  [[ -s "$file" ]] || fail "steady sink file is empty"
+  if ! python3 - "$file" "$LOGS/steady.log" << 'PY'
+import json, subprocess, sys
+path, log = sys.argv[1], sys.argv[2]
+raw = subprocess.check_output([
+    "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames",
+    "-show_entries", "frame=pts_time,width,height,pkt_size",
+    "-of", "json", path,
+], text=True)
+frames = []
+for frame in json.loads(raw).get("frames", []):
+    pts_s = frame.get("pts_time")
+    if pts_s in (None, "", "N/A"):
+        continue
+    size_s = frame.get("pkt_size")
+    size = 0 if size_s in (None, "", "N/A") else int(size_s)
+    frames.append((float(pts_s), int(frame["width"]), int(frame["height"]), size))
+if len(frames) < 2:
+    sys.exit(f"steady has {len(frames)} video frames")
+span = frames[-1][0] - frames[0][0]
+fps = (len(frames) - 1) / span if span > 0 else 0.0
+max_gap = 0.0
+changes = 0
+sizes = []
+prev = None
+for pts, w, h, _size in frames:
+    label = f"{w}x{h}"
+    if not sizes or sizes[-1] != label:
+        sizes.append(label)
+    if prev is not None:
+        gap = pts - prev[0]
+        if gap > max_gap:
+            max_gap = gap
+        if (w, h) != (prev[1], prev[2]):
+            changes += 1
+    prev = (pts, w, h)
+t0 = frames[0][0]
+first = sum(size for pts, _w, _h, size in frames if t0 <= pts < t0 + 5.0)
+first_bps = first * 8 / 5.0
+bad_res = sum(1 for _pts, w, h, _size in frames if w != 1280 or h != 720)
+print(
+    f"steady frames={len(frames)} duration_s={span:.3f} "
+    f"resolution_changes={changes} sizes={','.join(sizes)} "
+    f"max_gap_ms={max_gap * 1000:.1f} fps={fps:.2f} first5_bps={first_bps:.0f} "
+    f"bad_frames={bad_res}"
+)
+errors = []
+if span < 30:
+    errors.append(f"duration {span:.3f}s is under 30s")
+if bad_res:
+    errors.append(f"{bad_res} frames are not 1280x720 ({','.join(sizes)})")
+if changes:
+    errors.append(f"{changes} resolution changes")
+if max_gap > 0.5:
+    errors.append(f"max gap {max_gap * 1000:.1f}ms is over 500ms")
+if fps < 27:
+    errors.append(f"fps {fps:.2f} is under 27")
+if first_bps < 2_000_000:
+    errors.append(f"first 5s bitrate {first_bps:.0f} bps is under 2 Mbps")
+if errors:
+    sys.exit("steady camera: " + "; ".join(errors))
+text = open(log, encoding="utf-8").read().splitlines()
+status = next((item for item in text if item.startswith("steady-status ")), "")
+if not status:
+    sys.exit("steady log has no steady-status line")
+body = json.loads(status[len("steady-status "):])
+print("steady-status", json.dumps(body, sort_keys=True))
+if body.get("width") != 1280 or body.get("height") != 720:
+    sys.exit(f"status size {body.get('width')}x{body.get('height')}")
+if (body.get("fps") or 0) < 27:
+    sys.exit(f"status fps {body.get('fps')}")
+shown = body.get("text") or ""
+if "1280" not in shown or "720" not in shown or "fps" not in shown:
+    sys.exit(f"ingest line {shown!r}")
+if body.get("hidden"):
+    sys.exit("ingest line is hidden")
+font = (body.get("fontFamily") or "").lower()
+if "mono" not in font:
+    sys.exit(f"ingest font {body.get('fontFamily')!r}")
+if body.get("fontSize") != "12px":
+    sys.exit(f"ingest font size {body.get('fontSize')!r}")
+print("steady camera ok")
+PY
+  then
+    tail -n 40 "$WORK/steady-bot.err" >&2 || true
+    fail "steady camera check failed"
+  fi
+  if grep -q "$key" "$WORK/steady-bot.err" "$WORK/steady-bot.out" "$LOGS/steady.log"; then
+    fail "steady stream key leaked"
+  fi
+}
+
+if [[ "${1:-}" == "steady" ]]; then
+  run_steady_camera
+  echo "steady camera proof ok"
+  exit 0
+fi
 
 PORTS=()
 FILES=()
@@ -864,5 +1043,8 @@ fi
 if grep -q "$SCREEN_KEY" "$WORK/bot.err" "$WORK/bot.out" "$DATA/destinations.json"; then
   fail "screen stream key leaked"
 fi
+
+run_steady_camera
+echo "steady camera proof ok"
 
 echo "browser proof ok"

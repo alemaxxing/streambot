@@ -160,6 +160,19 @@ function formatLiveBitrate(bits) {
   return tenthMbps(bits).toFixed(1) + " Mbps";
 }
 
+function formatFps(fps) {
+  if (typeof fps !== "number" || !(fps > 0)) return "";
+  var tenths = Math.round(fps * 10) / 10;
+  if (Math.abs(tenths - Math.round(tenths)) < 0.001) return String(Math.round(tenths)) + " fps";
+  return tenths.toFixed(1) + " fps";
+}
+
+function videoLine(ingest) {
+  if (!ingest || !ingest.publishing || !ingest.width || !ingest.height) return "";
+  var fps = formatFps(ingest.fps);
+  return ingest.width + "\u00d7" + ingest.height + (fps ? " " + fps : "");
+}
+
 function warningStep(item) {
   if (item === "keyframe interval is over 4s") {
     return "Set OBS to H.264, keyframe every 2s, no B-frames.";
@@ -372,8 +385,21 @@ function paint(status) {
     const step = warningStep(item);
     return step ? item + ". " + step : item;
   }).join(" ");
-  ingest.hidden = !warnings;
-  ingest.textContent = warnings;
+  const videoText = videoLine(status.ingest);
+  ingest.replaceChildren();
+  if (videoText) {
+    const video = document.createElement("span");
+    video.className = "sb-ingest-video";
+    video.textContent = videoText;
+    ingest.append(video);
+  }
+  if (warnings) {
+    if (videoText) ingest.append(document.createTextNode(" "));
+    const warn = document.createElement("span");
+    warn.textContent = warnings;
+    ingest.append(warn);
+  }
+  ingest.hidden = !videoText && !warnings;
   const relayBtn = document.getElementById("relay-btn");
   relayBtn.dataset.relaying = status.relaying ? "1" : "0";
   relayBtn.textContent = status.relaying ? "Pause sending" : "Resume sending";
@@ -1115,12 +1141,12 @@ async function goLive() {
     try {
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-      params.encodings[0].minBitrate = 3500000;
       params.encodings[0].maxBitrate = 3500000;
-      params.degradationPreference = screenish ? "maintain-resolution" : "maintain-framerate";
+      params.encodings[0].scaleResolutionDownBy = 1;
+      params.degradationPreference = "maintain-resolution";
       window.__senderEncoding = {
-        minBitrate: params.encodings[0].minBitrate,
         maxBitrate: params.encodings[0].maxBitrate,
+        scaleResolutionDownBy: params.encodings[0].scaleResolutionDownBy,
         degradationPreference: params.degradationPreference
       };
       await sender.setParameters(params);

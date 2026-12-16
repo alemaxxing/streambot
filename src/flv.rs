@@ -325,6 +325,24 @@ fn amf_number(out: &mut Vec<u8>, value: f64) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
+/// Width and height from an FLV AVC sequence header (the codec config tag).
+pub(crate) fn avc_sequence_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
+    if payload.len() < 11 || payload[0] & 0x0f != 7 || payload[1] != 0 {
+        return None;
+    }
+    let rec = &payload[5..];
+    if rec.first().copied() != Some(1) || rec.len() < 8 {
+        return None;
+    }
+    let n_sps = (rec[5] & 0x1f) as usize;
+    if n_sps == 0 {
+        return None;
+    }
+    let len = u16::from_be_bytes([rec[6], rec[7]]) as usize;
+    let sps = rec.get(8..8 + len)?;
+    sps_dimensions(sps)
+}
+
 fn sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
     let rbsp = rbsp_from(sps);
     if rbsp.len() < 4 {
@@ -499,6 +517,30 @@ mod tests {
         assert!(changed
             .iter()
             .any(|packet| is_video_keyframe(&packet.payload)));
+    }
+
+    #[test]
+    fn a_720p_sequence_header_reports_1280x720() {
+        let sps = [
+            0x67, 0x42, 0xc0, 0x1f, 0xd9, 0x00, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00, 0x00, 0x03,
+            0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x83, 0x24, 0x80,
+        ];
+        let pps = [0x68, 0xcb, 0x83, 0xcb, 0x20];
+        let idr = [0x65, 0x88, 0x84];
+        let mut raw = vec![0, 0, 0, 1];
+        raw.extend_from_slice(&sps);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&pps);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&idr);
+        let mut video = VideoAssembler::new();
+        let packets = video.push(&raw, 0, true);
+        let header = packets
+            .iter()
+            .find(|packet| is_video_sequence(&packet.payload))
+            .expect("sequence header");
+        assert_eq!(avc_sequence_dimensions(&header.payload), Some((1280, 720)));
+        assert_eq!(video.dimensions(), Some((1280, 720)));
     }
 
     #[test]

@@ -115,6 +115,13 @@ body.sb-app #ingest:not([hidden]) {
   white-space: normal;
 }
 
+.sb-ingest-video {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .sb-card {
   background: var(--bg-card);
   border: 1px solid var(--line);
