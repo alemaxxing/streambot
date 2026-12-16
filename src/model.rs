@@ -3,9 +3,11 @@ use serde::{Serialize, Serializer};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// A stream key or other credential. `Debug` and `Display` never show the value.
-#[derive(Clone, PartialEq, Eq)]
+/// A stream key, ingest key, or dashboard token. `Debug` and `Display` never
+/// show the value. Drop zeroes the bytes.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Secret(String);
 
 impl Secret {
@@ -759,6 +761,25 @@ mod tests {
         assert!(!secret.matches("super-secret-key-extra"));
         assert!(!secret.matches("super-secret-ke"));
         assert!(!secret.matches(""));
+    }
+
+    #[test]
+    fn secret_and_dashboard_token_zeroize_their_bytes() {
+        fn cleared(value: &str) {
+            let mut secret = Secret::new(value);
+            let ptr = secret.expose().as_ptr();
+            let len = secret.expose().len();
+            secret.zeroize();
+            assert_eq!(secret.expose(), "");
+            assert_eq!(secret.to_string(), "[redacted]");
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            assert!(
+                bytes.iter().all(|byte| *byte == 0),
+                "{value} was not zeroed"
+            );
+        }
+        cleared("super-secret-key");
+        cleared("dashboard-token-from-flag");
     }
 
     #[test]

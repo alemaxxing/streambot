@@ -121,6 +121,12 @@ impl WhipHub {
             .slot
             .claim(SourceKind::Browser, &self.board)
             .ok_or(WhipError::Busy)?;
+        let fanout = Fanout::new();
+        fanout.push(metadata_packet(None, None));
+        if crate::session::enqueue_publish(&self.joins, &fanout).is_err() {
+            drop(claim);
+            return Err(WhipError::Bad("relay is not receiving publishes".into()));
+        }
         let (stop_tx, stop_rx) = watch::channel(false);
         let gen = self.gen.fetch_add(1, Ordering::Relaxed);
         for line in sdp.lines() {
@@ -132,17 +138,18 @@ impl WhipHub {
                 eprintln!("streambot: whip answer {line}");
             }
         }
-        let hub = Arc::clone(self);
-        let joins = self.joins.clone();
+        let hub = Arc::downgrade(self);
         let board = Arc::clone(&self.board);
         let task = tokio::spawn(async move {
-            let result = drive(rtc, endpoints, joins, board, claim, stop_rx).await;
+            let result = drive(rtc, endpoints, fanout, board, claim, stop_rx).await;
             if let Err(err) = &result {
                 eprintln!("streambot: browser source ended: {err}");
             } else {
                 eprintln!("streambot: browser source ended");
             }
-            hub.finish(gen);
+            if let Some(hub) = hub.upgrade() {
+                hub.finish(gen);
+            }
         });
         {
             let mut live = self.lock();
@@ -190,6 +197,14 @@ impl WhipHub {
                 drop(run.stop);
                 drop(run.task);
             }
+        }
+    }
+}
+
+impl Drop for WhipHub {
+    fn drop(&mut self) {
+        if let Some(running) = self.lock().take() {
+            running.task.abort();
         }
     }
 }
@@ -418,14 +433,16 @@ fn is_stun(buf: &[u8]) -> bool {
     buf.len() >= 20 && buf[4..8] == [0x21, 0x12, 0xa4, 0x42]
 }
 
-fn spawn_readers(endpoints: &[Endpoint]) -> (mpsc::Receiver<Inbound>, Vec<JoinHandle<()>>) {
+fn spawn_readers(
+    endpoints: &[Endpoint],
+) -> (mpsc::Receiver<Inbound>, Vec<crate::task::AbortOnDrop<()>>) {
     let (tx, rx) = mpsc::channel(256);
     let mut tasks = Vec::new();
     for endpoint in endpoints {
         let sock = Arc::clone(&endpoint.sock);
         let destination = endpoint.candidate;
         let tx = tx.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::task::AbortOnDrop::spawn(async move {
             let mut buf = vec![0u8; 2048];
             while let Ok((n, source)) = sock.recv_from(&mut buf).await {
                 if tx
@@ -471,7 +488,7 @@ struct Session {
     endpoints: Vec<Endpoint>,
     video_mid: Option<Mid>,
     video: VideoAssembler,
-    audio: AudioAssembler,
+    audio: Option<AudioAssembler>,
     fanout: Arc<Fanout>,
     board: Arc<Board>,
     want_pli: bool,
@@ -492,16 +509,11 @@ struct Session {
 async fn drive(
     rtc: Rtc,
     endpoints: Vec<Endpoint>,
-    joins: mpsc::Sender<Weak<Fanout>>,
+    fanout: Arc<Fanout>,
     board: Arc<Board>,
     claim: Claim,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let fanout = Fanout::new();
-    fanout.push(metadata_packet(None, None));
-    if joins.try_send(Arc::downgrade(&fanout)).is_err() {
-        eprintln!("streambot: relay is not receiving publishes");
-    }
     let notify = fanout.keyframe_notify();
     let (mut inbound, readers) = spawn_readers(&endpoints);
     let mut session = Session {
@@ -509,7 +521,7 @@ async fn drive(
         endpoints,
         video_mid: None,
         video: VideoAssembler::new(),
-        audio: AudioAssembler::new()?,
+        audio: Some(AudioAssembler::new()?),
         fanout,
         board,
         want_pli: true,
@@ -598,9 +610,7 @@ async fn drive(
             }
         }
     };
-    for reader in readers {
-        reader.abort();
-    }
+    drop(readers);
     drop(session.fanout);
     drop(claim);
     result
@@ -645,7 +655,7 @@ impl Session {
                         eprintln!("streambot: whip send: {err}");
                     }
                 }
-                Output::Event(event) => self.on_event(event),
+                Output::Event(event) => self.on_event(event).await,
             }
         }
     }
@@ -664,7 +674,31 @@ impl Session {
         self.last_rate = Instant::now();
     }
 
-    fn on_event(&mut self, event: Event) {
+    /// Opus decode and AAC encode run on the blocking pool.
+    async fn transcode_opus(&mut self, packet: &[u8]) -> Vec<crate::session::MediaPacket> {
+        let Some(mut audio) = self.audio.take() else {
+            return Vec::new();
+        };
+        let owned = packet.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            let packets = audio.push(&owned);
+            (audio, packets)
+        })
+        .await
+        {
+            Ok((audio, packets)) => {
+                self.audio = Some(audio);
+                packets
+            }
+            Err(_) => {
+                eprintln!("streambot: opus packet dropped");
+                self.audio = AudioAssembler::new().ok();
+                Vec::new()
+            }
+        }
+    }
+
+    async fn on_event(&mut self, event: Event) {
         match event {
             Event::MediaAdded(added) => {
                 if added.kind == RtcKind::Video {
@@ -708,7 +742,7 @@ impl Session {
                 let packets = if codec == Codec::H264 {
                     self.video.push(&data.data, ms, data.is_keyframe())
                 } else if codec == Codec::Opus {
-                    self.audio.push(&data.data)
+                    self.transcode_opus(&data.data).await
                 } else {
                     Vec::new()
                 };
