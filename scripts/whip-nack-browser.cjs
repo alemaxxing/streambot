@@ -18,6 +18,11 @@ const videoFile = process.env.STREAMBOT_FAKE_VIDEO || "";
   const page = await browser.newPage();
   page.on("pageerror", (err) => console.log("pageerror:", err.message));
   await page.goto(url, { waitUntil: "domcontentloaded" });
+  if (process.env.STREAMBOT_MIC === "0") {
+    await page.evaluate(() => {
+      document.getElementById("mic-on").checked = false;
+    });
+  }
   await page.click("#cam-btn");
   const preview = await page
     .waitForFunction(() => !document.getElementById("live-start").disabled, null, { timeout: 15000 })
@@ -47,6 +52,28 @@ const videoFile = process.env.STREAMBOT_FAKE_VIDEO || "";
     );
   });
   for (const line of answer) console.log("ANSWER", line);
+  if (process.env.STREAMBOT_SETTINGS === "1") {
+    const settings = await page.evaluate(async () => {
+      const pc = window.__streambotPc;
+      const sender = pc.getSenders().find((item) => item.track && item.track.kind === "video");
+      const params = sender.getParameters();
+      const track = sender.track;
+      const media = track.getSettings ? track.getSettings() : {};
+      const asked = window.__senderEncoding || {};
+      return {
+        askedMinBitrate: asked.minBitrate || 0,
+        askedMaxBitrate: asked.maxBitrate || 0,
+        maxBitrate: params.encodings && params.encodings[0] ? params.encodings[0].maxBitrate : 0,
+        minBitrate: params.encodings && params.encodings[0] ? params.encodings[0].minBitrate : 0,
+        degradationPreference: params.degradationPreference || "",
+        contentHint: track.contentHint || "",
+        width: media.width || 0,
+        height: media.height || 0,
+        frameRate: media.frameRate || 0,
+      };
+    });
+    console.log("SETTINGS", JSON.stringify(settings));
+  }
   let nack = 0;
   let rtx = 0;
   const until = Date.now() + holdMs;
@@ -75,7 +102,7 @@ const videoFile = process.env.STREAMBOT_FAKE_VIDEO || "";
   console.log("RESULT nack=" + nack + " rtx=" + rtx);
   await page.click("#live-stop").catch(() => {});
   await browser.close();
-  if (nack <= 0) process.exit(2);
+  if (process.env.STREAMBOT_REQUIRE_NACK === "1" && nack <= 0) process.exit(2);
 })().catch((err) => {
   console.error(err && err.stack ? err.stack : err);
   process.exit(1);

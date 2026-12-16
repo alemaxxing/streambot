@@ -524,7 +524,7 @@ async fn drive(
         last_stun: None,
         remb_bytes: 0,
         remb_at: Instant::now(),
-        remb_bps: 1_500_000,
+        remb_bps: 4_000_000,
     };
     let result = loop {
         if !session.rtc.is_alive() {
@@ -611,7 +611,7 @@ impl Session {
         let Some(mid) = self.video_mid else {
             return;
         };
-        let bps = self.remb_bps.clamp(1_000_000, 2_500_000);
+        let bps = self.remb_bps.clamp(1_000_000, 4_000_000);
         if let Some(stream) = self.rtc.direct_api().stream_rx_by_mid(mid, None) {
             stream.request_remb(Bitrate::bps(bps));
         }
@@ -624,7 +624,7 @@ impl Session {
         }
         let elapsed = self.remb_at.elapsed().as_millis().max(1) as u64;
         let rate = self.remb_bytes.saturating_mul(8).saturating_mul(1000) / elapsed;
-        let want = rate.saturating_mul(2).clamp(1_000_000, 2_500_000);
+        let want = rate.saturating_mul(2).clamp(1_000_000, 4_000_000);
         self.remb_bps = if self.remb_bytes == 0 {
             self.remb_bps
         } else {

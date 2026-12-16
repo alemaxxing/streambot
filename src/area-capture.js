@@ -317,11 +317,16 @@ export async function cropStream(displayStream, rect, options) {
   for (let i = 0; i < audios.length; i++) output.addTrack(audios[i]);
 
   let stopped = false;
-  let rafId = 0;
+  let frameId = 0;
+  let frameKind = "";
   const stopOutput = () => {
     if (stopped) return;
     stopped = true;
-    cancelAnimationFrame(rafId);
+    if (frameKind === "video" && typeof video.cancelVideoFrameCallback === "function") {
+      video.cancelVideoFrameCallback(frameId);
+    } else if (frameKind === "raf") {
+      cancelAnimationFrame(frameId);
+    }
     sourceTrack.removeEventListener("ended", stopOutput);
     const produced = output.getVideoTracks();
     for (let i = 0; i < produced.length; i++) {
@@ -344,9 +349,20 @@ export async function cropStream(displayStream, rect, options) {
       return;
     }
     draw();
-    rafId = requestAnimationFrame(tick);
+    schedule();
   };
-  rafId = requestAnimationFrame(tick);
+  const schedule = () => {
+    if (stopped) return;
+    // Follow the source frames. requestAnimationFrame is the display clock.
+    if (typeof video.requestVideoFrameCallback === "function") {
+      frameKind = "video";
+      frameId = video.requestVideoFrameCallback(() => tick());
+    } else {
+      frameKind = "raf";
+      frameId = requestAnimationFrame(tick);
+    }
+  };
+  schedule();
   sourceTrack.addEventListener("ended", stopOutput);
   const produced = output.getVideoTracks();
   for (let i = 0; i < produced.length; i++) produced[i].addEventListener("ended", stopOutput);
