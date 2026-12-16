@@ -4,7 +4,8 @@
 #   ci-relay-filter.sh rest      every test except those shards
 #
 # Shard weights are the run 49844280874 durations minus the 10s source gap
-# each locked test used to wait out. See tests/relay.rs stop_bot.
+# each locked test used to wait out. See tests/common/mod.rs stop_bot.
+# The relay integration tests live in fanout, reconnect, ingest, and destinations.
 set -euo pipefail
 
 # ~88s, plus the idle-publisher and pending-accept waits
@@ -73,7 +74,7 @@ case "$mode" in
   3) names=("${shard3[@]}") ;;
   rest)
     all=("${shard0[@]}" "${shard1[@]}" "${shard2[@]}" "${shard3[@]}")
-    printf 'all() - (binary(/^relay$/) & (%s))\n' "$(union "${all[@]}")"
+    printf 'all() - (binary(/^(fanout|reconnect|ingest|destinations)$/) & (%s))\n' "$(union "${all[@]}")"
     exit 0
     ;;
   *)
@@ -82,4 +83,4 @@ case "$mode" in
     ;;
 esac
 
-printf 'binary(/^relay$/) & (%s)\n' "$(union "${names[@]}")"
+printf 'binary(/^(fanout|reconnect|ingest|destinations)$/) & (%s)\n' "$(union "${names[@]}")"

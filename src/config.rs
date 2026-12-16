@@ -25,7 +25,7 @@ pub struct Config {
 
 /// Values read from the environment. Tests pass this instead of the process environment.
 #[derive(Default)]
-pub struct Env {
+pub(crate) struct Env {
     pub listen: Option<String>,
     pub dest: Option<String>,
     pub data_dir: Option<String>,
@@ -41,7 +41,7 @@ pub struct Env {
 
 impl Env {
     /// Read every variable the process understands. This is the only `std::env` call site.
-    pub fn from_process() -> Self {
+    pub(crate) fn from_process() -> Self {
         Self {
             listen: std::env::var("STREAMBOT_LISTEN").ok(),
             dest: std::env::var("STREAMBOT_DEST").ok(),
@@ -111,7 +111,7 @@ impl Config {
         Self::parse(args, &env, |name| std::env::var(name).ok())
     }
 
-    pub fn parse(
+    pub(crate) fn parse(
         args: impl Iterator<Item = String>,
         env: &Env,
         mut keys: impl FnMut(&str) -> Option<String>,
