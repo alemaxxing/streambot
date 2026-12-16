@@ -1,0 +1,47 @@
+---
+import Mark from "./Mark.astro";
+import StarLink from "./StarLink.astro";
+import { githubStars } from "../data/stars";
+
+interface Props {
+  current?: "docs";
+}
+
+const { current } = Astro.props;
+const stars = await githubStars();
+---
+
+<header class="header" id="top">
+  <a class="brand" href="/">
+    <Mark />
+    Stream Bot
+  </a>
+  <nav class="nav" aria-label="Site">
+    <a href="/#how">How it works</a>
+    <a href="/#platforms">Platforms</a>
+    <a href="/#features">Features</a>
+    <a href="/#why">Why self-host</a>
+    <a href="/docs" aria-current={current === "docs" ? "page" : undefined}>Docs</a>
+  </nav>
+  <StarLink stars={stars} variant="secondary" />
+</header>
+<script>
+  const counts = document.querySelectorAll("[data-stars]");
+  if (counts.length) {
+    fetch("https://api.github.com/repos/alemaxxing/streambot", {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": "streambot-site",
+      },
+    })
+      .then((res) => (res.ok ? res.json() : Promise.reject(res)))
+      .then((data) => {
+        if (typeof data.stargazers_count !== "number") return;
+        const text = String(data.stargazers_count);
+        counts.forEach((el) => {
+          el.textContent = text;
+        });
+      })
+      .catch(() => {});
+  }
+</script>

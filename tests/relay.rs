@@ -1,11 +1,12 @@
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use streambot::{Dashboard, Secret, Store};
@@ -60,13 +61,30 @@ impl Proc {
     }
 
     fn read_line(&mut self) -> String {
-        let mut line = String::new();
-        self.stdout
-            .as_mut()
-            .unwrap()
-            .read_line(&mut line)
-            .expect("stdout");
-        line
+        const LIMIT: Duration = Duration::from_secs(15);
+        let mut stdout = self.stdout.take().expect("stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            let result = stdout.read_line(&mut line);
+            let _ = tx.send((stdout, line, result));
+        });
+        match rx.recv_timeout(LIMIT) {
+            Ok((stdout, line, result)) => {
+                self.stdout = Some(stdout);
+                result.unwrap_or_else(|err| panic!("stdout: {err}\n{}", self.stderr()));
+                line
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!(
+                    "stdout produced no line within {LIMIT:?}\n{}",
+                    self.stderr()
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("stdout reader stopped\n{}", self.stderr());
+            }
+        }
     }
 
     fn try_exited(&mut self) -> bool {
@@ -108,7 +126,7 @@ impl Proc {
     fn finish(&mut self) -> (String, String) {
         self.stop();
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            join_within(reader, Duration::from_secs(2));
         }
         let stderr = self.stderr();
         let mut stdout = String::new();
@@ -123,9 +141,20 @@ impl Drop for Proc {
     fn drop(&mut self) {
         self.stop();
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            join_within(reader, Duration::from_secs(2));
         }
     }
+}
+
+fn join_within(handle: JoinHandle<()>, limit: Duration) {
+    let start = Instant::now();
+    while !handle.is_finished() {
+        if start.elapsed() >= limit {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
 }
 
 fn ffmpeg_lock() -> MutexGuard<'static, ()> {
@@ -133,12 +162,129 @@ fn ffmpeg_lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+fn bind_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn reservations() -> &'static Mutex<HashMap<u16, TcpListener>> {
+    static RESERVED: LazyLock<Mutex<HashMap<u16, TcpListener>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &RESERVED
+}
+
+fn lock_reservations() -> MutexGuard<'static, HashMap<u16, TcpListener>> {
+    reservations().lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Bind `127.0.0.1:port`, retrying when the port is still in use.
+fn bind_local(port: u16) -> TcpListener {
+    let addr = (Ipv4Addr::LOCALHOST, port);
+    let mut last = None;
+    for _ in 0..20 {
+        match TcpListener::bind(addr) {
+            Ok(listener) => return listener,
+            Err(err) if err.kind() == ErrorKind::AddrInUse => {
+                last = Some(err);
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("bind 127.0.0.1:{port}: {err}"),
+        }
+    }
+    panic!("bind 127.0.0.1:{port}: {}", last.expect("addr in use"));
+}
+
+// Keep the listener until release_port. Dropping it early lets the next
+// bind(:0) take the same port.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let _guard = bind_lock();
+    let listener = bind_local(0);
+    let port = listener.local_addr().expect("local addr").port();
+    lock_reservations().insert(port, listener);
+    port
+}
+
+fn release_port(port: u16) {
+    lock_reservations().remove(&port);
+}
+
+/// A port with nothing listening. Used for destinations that must refuse.
+fn closed_port() -> u16 {
+    let port = free_port();
+    release_port(port);
+    port
+}
+
+fn take_listener(port: u16) -> TcpListener {
+    let _guard = bind_lock();
+    if let Some(listener) = lock_reservations().remove(&port) {
+        return listener;
+    }
+    bind_local(port)
+}
+
+fn listen_port(listen: &str) -> u16 {
+    listen
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+        .unwrap_or(0)
+}
+
+fn url_port(url: &str) -> u16 {
+    let Some(rest) = url.split("://").nth(1) else {
+        return 0;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    host.rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+        .unwrap_or(0)
+}
+
+fn addr_in_use(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("address already in use") || lower.contains("eaddrinuse")
+}
+
+fn port_is_listening(port: u16) -> bool {
+    let Ok(table) = fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    let local_v4 = format!("0100007F:{port:04X}");
+    let local_any = format!("00000000:{port:04X}");
+    table.lines().skip(1).any(|line| {
+        let mut cols = line.split_whitespace();
+        let _slot = cols.next();
+        let local = cols.next().unwrap_or("");
+        let _remote = cols.next();
+        let state = cols.next().unwrap_or("");
+        state == "0A"
+            && (local.eq_ignore_ascii_case(&local_v4) || local.eq_ignore_ascii_case(&local_any))
+    })
+}
+
+#[test]
+fn reserved_ports_stay_held_until_release() {
+    let first = free_port();
+    let second = free_port();
+    assert_ne!(first, second);
+    assert!(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, first)).is_err(),
+        "reserved port {first} accepted another bind"
+    );
+    assert!(
+        port_is_listening(first),
+        "reserved port {first} was not listening"
+    );
+    release_port(first);
+    release_port(second);
+    let start = Instant::now();
+    while port_is_listening(first) && start.elapsed() < Duration::from_secs(1) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !port_is_listening(first),
+        "released port {first} still listening"
+    );
 }
 
 fn file_len(path: &Path) -> u64 {
@@ -186,18 +332,43 @@ fn spawn_sink(dir: &Path, file: &str, url: &str, timeout: &str) -> Proc {
     )
 }
 
+fn wait_until_listening(port: u16, proc: &mut Proc, limit: Duration) -> bool {
+    if port == 0 {
+        thread::sleep(Duration::from_millis(250));
+        return !proc.try_exited();
+    }
+    let start = Instant::now();
+    loop {
+        if proc.try_exited() {
+            return false;
+        }
+        if port_is_listening(port) {
+            return true;
+        }
+        if start.elapsed() > limit {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn spawn_listening_sink(dir: &Path, file: &str, url: &str, timeout: &str) -> Proc {
+    let port = url_port(url);
+    let _guard = bind_lock();
+    if port != 0 {
+        release_port(port);
+    }
     let start = Instant::now();
     loop {
         let mut sink = spawn_sink(dir, file, url, timeout);
-        thread::sleep(Duration::from_millis(250));
-        if !sink.try_exited() {
+        if wait_until_listening(port, &mut sink, Duration::from_secs(2)) {
             return sink;
         }
         let log = sink.stderr();
         if start.elapsed() > Duration::from_secs(5) {
             panic!("sink did not listen on {url}\n{log}");
         }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -401,20 +572,35 @@ fn bot_args(listen: &str, data: &Path, dests: &[String]) -> Vec<String> {
     args
 }
 
-fn expect_listening(bot: &mut Proc) -> String {
-    let listening = bot.read_line();
-    assert!(
-        listening.starts_with("listening "),
-        "streambot did not bind: {listening} {}",
-        bot.stderr()
-    );
-    listening
-}
-
 fn spawn_bot(dir: &Path, listen: &str, dests: &[String]) -> Proc {
     let data = dir.join("data");
     fs::create_dir_all(&data).unwrap();
     spawn_saved(dir, listen, &data, dests, &[])
+}
+
+/// Release `port` and spawn. Retry when the child reports `EADDRINUSE`.
+///
+/// The bind lock is held until the child has printed `listening`, so another
+/// test's `bind(:0)` cannot take the port in the gap.
+fn spawn_bound(port: u16, mut spawn: impl FnMut() -> Proc) -> Proc {
+    let _guard = bind_lock();
+    if port != 0 {
+        release_port(port);
+    }
+    let mut last = String::new();
+    for _ in 0..8 {
+        let mut proc = spawn();
+        let line = proc.read_line();
+        if line.starts_with("listening ") {
+            return proc;
+        }
+        thread::sleep(Duration::from_millis(50));
+        last = format!("{line}{}", proc.stderr());
+        if !addr_in_use(&last) {
+            panic!("streambot did not bind: {last}");
+        }
+    }
+    panic!("streambot did not bind: {last}");
 }
 
 fn spawn_saved(
@@ -425,11 +611,12 @@ fn spawn_saved(
     env: &[(&str, &str)],
 ) -> Proc {
     let args = bot_args(listen, data, dests);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let bin = env!("CARGO_BIN_EXE_streambot");
-    let mut bot = Proc::spawn_env(bin, &refs, dir, env);
-    let _ = expect_listening(&mut bot);
-    bot
+    let port = listen_port(listen);
+    spawn_bound(port, || {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Proc::spawn_env(bin, &refs, dir, env)
+    })
 }
 
 fn bytes_contain(path: &Path, needle: &str) -> bool {
@@ -1045,7 +1232,7 @@ impl PauseProxy {
     fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            join_within(handle, Duration::from_secs(2));
         }
     }
 }
@@ -1057,8 +1244,11 @@ impl Drop for PauseProxy {
 }
 
 fn spawn_pause_proxy(upstream: u16) -> PauseProxy {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let listener = {
+        let _guard = bind_lock();
+        bind_local(0)
+    };
+    let port = listener.local_addr().expect("pause proxy port").port();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let forwarded_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1066,8 +1256,30 @@ fn spawn_pause_proxy(upstream: u16) -> PauseProxy {
     let pause_flag = Arc::clone(&pause);
     let forwarded_flag = Arc::clone(&forwarded_count);
     let handle = thread::spawn(move || {
-        let (mut client, _) = listener.accept().unwrap();
-        let mut up = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, upstream)).unwrap();
+        listener
+            .set_nonblocking(true)
+            .unwrap_or_else(|err| panic!("pause proxy nonblocking: {err}"));
+        let (mut client, _) = loop {
+            if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(err)
+                    if err.kind() == ErrorKind::WouldBlock
+                        || err.kind() == ErrorKind::Interrupted =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!("pause proxy accept: {err}"),
+            }
+        };
+        let upstream_addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, upstream));
+        let mut up = std::net::TcpStream::connect_timeout(&upstream_addr, Duration::from_secs(5))
+            .unwrap_or_else(|err| panic!("pause proxy connect {upstream}: {err}"));
+        client
+            .set_nonblocking(false)
+            .unwrap_or_else(|err| panic!("pause proxy blocking: {err}"));
         client
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
@@ -1115,6 +1327,18 @@ fn spawn_pause_proxy(upstream: u16) -> PauseProxy {
         stop,
         handle: Some(handle),
     }
+}
+
+#[test]
+fn pause_proxy_drop_returns_when_nothing_connected() {
+    let proxy = spawn_pause_proxy(9);
+    let started = Instant::now();
+    drop(proxy);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "dropping a pause proxy with no client took {elapsed:?}"
+    );
 }
 
 fn video_keyframes(path: &Path) -> usize {
@@ -1239,7 +1463,7 @@ fn stream_keys_never_appear_in_trace_logs() {
     let live_key = "trace-live-key-6b1d0e44c9aa8811";
     let dead_key = "trace-dead-key-a83f57c012bb2299";
     let sink_port = free_port();
-    let dead_port = free_port();
+    let dead_port = closed_port();
     {
         let store = Store::open(&data).unwrap();
         store
@@ -1285,8 +1509,8 @@ fn stream_keys_never_appear_in_trace_logs() {
         "stream key leaked in streambot logs\n{logs}"
     );
     assert!(
-        logs.contains(&format!("rtmp://127.0.0.1:{dead_port}/live")),
-        "dead destination url was not logged\n{logs}"
+        logs.contains("Can't reach the server. Check the URL and port."),
+        "dead destination error was not logged\n{logs}"
     );
     assert!(!logs.contains(&format!("/{dead_key}")) && !logs.contains(&format!("/{live_key}")));
     let context = format!("streambot:\n{logs}\npublish:\n{}", publisher.stderr());
@@ -1340,22 +1564,28 @@ fn disabling_one_saved_destination_stops_only_that_output() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let relay_store = Arc::clone(&store);
     let listen = format!("127.0.0.1:{ingest}").parse().unwrap();
-    runtime.spawn(async move {
-        if let Err(err) = streambot::run(
-            listen,
-            relay_store,
-            Vec::new(),
-            Dashboard {
-                bind: "127.0.0.1:0".parse().unwrap(),
-                token: None,
-            },
-        )
-        .await
-        {
-            eprintln!("streambot: {err}");
-        }
-    });
-    wait_tcp(ingest);
+    {
+        // This process binds the port itself. Drop the reservation first, and
+        // hold the bind lock until the accept path is up.
+        let _bind = bind_lock();
+        release_port(ingest);
+        runtime.spawn(async move {
+            if let Err(err) = streambot::run(
+                listen,
+                relay_store,
+                Vec::new(),
+                Dashboard {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    token: None,
+                },
+            )
+            .await
+            {
+                eprintln!("streambot: {err}");
+            }
+        });
+        wait_tcp(ingest);
+    }
 
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "45");
@@ -1993,7 +2223,7 @@ fn dashboard_never_exposes_stream_keys() {
     let replaced = "dash-trace-next-91c4e0aa7781bb00";
     let preset_key = "dash-trace-preset-c0ffee77aa19b001";
     let sink_port = free_port();
-    let dead_port = free_port();
+    let dead_port = closed_port();
     let _ = fs::remove_file(dir.join("redact.flv"));
     let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/{live_key}");
     let mut sink = spawn_listening_sink(&dir, "redact.flv", &sink_url, "30");
@@ -2153,7 +2383,8 @@ fn dashboard_token_required_off_loopback() {
     );
 
     let token = "dash-token-5f03aa91c0e74b18";
-    let listen = format!("127.0.0.1:{}", free_port());
+    let port = free_port();
+    let listen = format!("127.0.0.1:{port}");
     let args = [
         "--data-dir".to_string(),
         data.display().to_string(),
@@ -2167,13 +2398,7 @@ fn dashboard_token_required_off_loopback() {
         "rtmp://127.0.0.1:9/live/not-the-dashboard-token".to_string(),
     ];
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut bot = Proc::spawn(bin, &refs, &dir);
-    let listening = bot.read_line();
-    assert!(
-        listening.starts_with("listening "),
-        "{listening} {}",
-        bot.stderr()
-    );
+    let mut bot = spawn_bound(port, || Proc::spawn(bin, &refs, &dir));
     let base = dashboard_base(&mut bot);
     let denied = http_call("GET", &format!("{base}/api/status"), None, None, &[]);
     assert_eq!(denied.status, 401, "{}", denied.body);
@@ -2374,7 +2599,7 @@ impl Drop for TlsProxy {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            join_within(thread, Duration::from_secs(3));
         }
     }
 }
@@ -2480,6 +2705,10 @@ fn pem_key(path: &Path) -> PrivateKeyDer<'static> {
 
 fn spawn_tls_proxy(cert: &Path, key: &Path, sink_port: u16) -> TlsProxy {
     let port = free_port();
+    let listener = take_listener(port);
+    listener
+        .set_nonblocking(true)
+        .unwrap_or_else(|err| panic!("nonblocking tls listener: {err}"));
     let certs = pem_certs(cert);
     let key = pem_key(key);
     let (stop, stop_rx) = tokio::sync::oneshot::channel();
@@ -2488,7 +2717,8 @@ fn spawn_tls_proxy(cert: &Path, key: &Path, sink_port: u16) -> TlsProxy {
             .enable_all()
             .build()
             .expect("tls proxy runtime");
-        runtime.block_on(tls_proxy(port, certs, key, sink_port, stop_rx));
+        runtime.block_on(tls_proxy(listener, certs, key, sink_port, stop_rx));
+        runtime.shutdown_timeout(Duration::from_secs(2));
     });
     let start = Instant::now();
     loop {
@@ -2508,7 +2738,7 @@ fn spawn_tls_proxy(cert: &Path, key: &Path, sink_port: u16) -> TlsProxy {
 }
 
 async fn tls_proxy(
-    port: u16,
+    listener: TcpListener,
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     sink_port: u16,
@@ -2523,9 +2753,8 @@ async fn tls_proxy(
         .with_single_cert(certs, key)
         .expect("tls cert");
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .await
-        .unwrap_or_else(|err| panic!("bind tls proxy {port}: {err}"));
+    let listener = tokio::net::TcpListener::from_std(listener)
+        .unwrap_or_else(|err| panic!("tls listener: {err}"));
     loop {
         tokio::select! {
             biased;
@@ -2710,7 +2939,7 @@ fn a_missing_name_is_reported_without_waiting_for_a_keyframe() {
         if connecting.is_none() && log.contains("destination dest-1 connecting") {
             connecting = Some(Instant::now());
         }
-        if log.contains("Name or service not known") {
+        if log.contains("Can't find streambot-") {
             reported = Some(Instant::now());
             break;
         }
@@ -2753,7 +2982,7 @@ fn a_blackhole_hits_backoff_at_the_connect_timeout() {
         if connecting.is_none() && log.contains("destination dest-1 connecting") {
             connecting = Some(Instant::now());
         }
-        if timed_out.is_none() && log.contains("connect to rtmp://192.0.2.1:1935/live timed out") {
+        if timed_out.is_none() && log.contains("The server didn't answer") {
             timed_out = Some(Instant::now());
             break;
         }

@@ -1,0 +1,22 @@
+---
+import Mark from "./Mark.astro";
+import { authorX, licenseApache, licenseMit, repoUrl } from "../data/facts";
+---
+
+<footer class="footer">
+  <p class="footer-brand">
+    <Mark />
+    Stream Bot
+  </p>
+  <ul>
+    <li><a href={repoUrl}>GitHub</a></li>
+    <li><a href="/docs">Docs</a></li>
+    <li><a href={authorX}>built by @iamavalex</a></li>
+    <li>
+      License: <a href={licenseMit}>MIT</a> OR <a href={licenseApache}>Apache-2.0</a>
+    </li>
+    <li><a href="/llms.txt">llms.txt</a></li>
+    <li><a href="/llms-full.txt">llms-full.txt</a></li>
+    <li><a href="/fonts/OFL.txt">Geist font license</a></li>
+  </ul>
+</footer>

@@ -891,11 +891,23 @@ body.sb-app #server {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
-  color: var(--text-dim);
   overflow-wrap: anywhere;
 }
 
-body.sb-app td.bitrate.is-live {
+body.sb-app #server,
+body.sb-app td.url {
+  color: var(--text-dim);
+}
+
+body.sb-app table.sb-destinations td.error {
+  color: var(--danger);
+}
+
+body.sb-app table.sb-destinations td.bitrate {
+  color: var(--text-faint);
+}
+
+body.sb-app table.sb-destinations td.bitrate.is-live {
   color: var(--text);
 }
 
@@ -904,14 +916,11 @@ body.sb-app td.state {
   white-space: nowrap;
   font-size: var(--text-xs);
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--text-dim);
 }
 
 body.sb-app .state.live { color: var(--live); }
-body.sb-app .state.backoff,
-body.sb-app td.error { color: var(--danger); }
+body.sb-app .state.backoff { color: var(--danger); }
 body.sb-app .state.connecting,
 body.sb-app .state.waiting,
 body.sb-app .state.waiting_for_source { color: var(--text-dim); }

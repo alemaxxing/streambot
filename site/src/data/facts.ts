@@ -19,9 +19,25 @@ docker run --name streambot --rm \\
   -v streambot-data:/data \\
   streambot`,
   compose: "docker compose up --build",
+  cargoRun: "cargo run --release",
   cargo: `cargo build --release
 ./target/release/streambot`,
 } as const;
+
+export const selfHost = [
+  {
+    title: "Your keys stay on your machine",
+    body: "Stream keys are encrypted at rest with XChaCha20-Poly1305. Logs and the status API show [redacted], not the key.",
+  },
+  {
+    title: "Free",
+    body: "The price is 0. The license is MIT OR Apache-2.0. You pay for the computer and the bandwidth you upload.",
+  },
+  {
+    title: "No account",
+    body: "You run the binary. There is no sign-up and no separate control service.",
+  },
+] as const;
 
 export const platforms = [
   {
@@ -170,7 +186,7 @@ export const faq = [
   },
   {
     q: "How is this different from hosted multistreaming?",
-    a: "Stream Bot is a self-hosted restream alternative. It runs on a computer you control, it is free, and your stream keys stay there. A hosted service runs the relay for you, usually behind an account and a plan, and you give that service your stream keys.",
+    a: "Stream Bot runs on a computer you control. It is free, and your stream keys stay there. A hosted service runs the relay for you, usually behind an account and a plan, and you give that service your stream keys.",
   },
   {
     q: "Can I go live from the browser?",
@@ -265,7 +281,7 @@ export function robotsTxt(origin: string): string {
   return `${groups}\n\nSitemap: ${origin}/sitemap-index.xml\n`;
 }
 
-export function llmsTxt(origin: string): string {
+export function llmsTxt(origin: string, docs: LlmsDoc[] = []): string {
   return `# Stream Bot
 
 > Stream Bot (streambot) is free, self-hosted multistreaming software. It relays one RTMP ingest, unchanged, to each RTMP or RTMPS destination you enable.
@@ -278,8 +294,9 @@ Stream Bot is one Rust binary and one Docker image. There is no account. The pri
 - [Repository](${repoUrl}): source for alemaxxing/streambot
 - [X](${authorX}): built by @iamavalex
 - [GitHub](${authorGithub}): Alex (alemaxxing)
-- [Full facts](${origin}/llms-full.txt): platforms, commands, comparison, and FAQ
-
+- [Docs](${origin}/docs): install, configuration, and reference
+- [Full facts](${origin}/llms-full.txt): platforms, commands, comparison, FAQ, and the docs
+${docsSection(origin, docs)}
 ## Facts
 
 - Display name: Stream Bot
@@ -316,7 +333,13 @@ Replace choose-a-long-token with a long random string before you start.
 ${commands.compose}
 \`\`\`
 
-Cargo binary:
+Local binary, from a checkout of the repository:
+
+\`\`\`
+${commands.cargoRun}
+\`\`\`
+
+Or build it, then run it:
 
 \`\`\`
 ${commands.cargo}
@@ -324,7 +347,22 @@ ${commands.cargo}
 `;
 }
 
-export function llmsFull(origin: string): string {
+export type LlmsDoc = {
+  href: string;
+  title: string;
+  description: string;
+  body: string;
+};
+
+function docsSection(origin: string, docs: LlmsDoc[]): string {
+  if (!docs.length) return "\n";
+  const lines = docs.map(
+    (doc) => `- [${doc.title}](${origin}${doc.href}): ${doc.description}`,
+  );
+  return `\n## Docs\n\n${lines.join("\n")}\n`;
+}
+
+export function llmsFull(origin: string, docs: LlmsDoc[] = []): string {
   const platformLines = platforms
     .map((platform) => `- ${platform.name}: ${platform.detail}`)
     .join("\n");
@@ -336,7 +374,11 @@ export function llmsFull(origin: string): string {
     .join("\n");
   const faqLines = faq.map((item) => `### ${item.q}\n\n${item.a}`).join("\n\n");
 
-  return `${llmsTxt(origin)}
+  const docText = docs
+    .map((doc) => `## ${doc.title}\n\n${origin}${doc.href}\n\n${doc.body.trim()}`)
+    .join("\n\n");
+
+  return `${llmsTxt(origin, docs)}
 ## What it does
 
 One publisher connects to streambot. Stream Bot forwards that same stream to every destination you leave enabled. A second publisher is rejected until the first one disconnects. Nothing is transcoded.
@@ -351,7 +393,7 @@ ${platformLines}
 
 ## Self-hosted vs hosted multistreaming
 
-Stream Bot is a self-hosted restream alternative. A hosted multistreaming service runs the relay on its own servers. This comparison states how Stream Bot behaves, and describes the hosted category without claiming a specific vendor's price or limit.
+Stream Bot runs on a computer you control. A hosted multistreaming service runs the relay on its own servers. This comparison states how Stream Bot behaves, and describes the hosted category without claiming a specific vendor's price or limit.
 
 ${compareLines}
 
@@ -369,7 +411,7 @@ ${faqLines}
 
 ## License
 
-MIT OR Apache-2.0. Texts: ${licenseMit} and ${licenseApache}.
+MIT OR Apache-2.0. Copyright 2026 Alexandros Avlastimidis. Texts: ${licenseMit} and ${licenseApache}.
 Author: Alex (@iamavalex), ${authorX}, ${authorGithub}.
-`;
+${docText ? `\n${docText}\n` : ""}`;
 }

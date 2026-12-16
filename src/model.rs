@@ -71,9 +71,11 @@ impl Destination {
         let lookup = tokio::net::lookup_host((host.as_str(), port));
         let mut addrs = tokio::time::timeout(Duration::from_secs(10), lookup)
             .await
-            .map_err(|_| format!("resolve {host} timed out"))?
-            .map_err(|e| format!("resolve {host}: {e}"))?;
-        addrs.next().ok_or_else(|| format!("no address for {host}"))
+            .map_err(|_| explain_destination_error(&format!("resolve {host} timed out")))?
+            .map_err(|e| explain_destination_error(&format!("resolve {host}: {e}")))?;
+        addrs
+            .next()
+            .ok_or_else(|| explain_destination_error(&format!("no address for {host}")))
     }
 }
 
@@ -214,17 +216,16 @@ fn host_port(url: &str) -> Result<(String, u16), String> {
 pub(crate) fn normalize_publish_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
-    let (scheme, rest) =
-        split_scheme(raw).ok_or("destination url must be rtmp:// or rtmps://host[:port]/app")?;
+    let (scheme, rest) = split_scheme(raw).ok_or("Server must start with rtmp:// or rtmps://.")?;
     let (authority, path) = rest
         .split_once('/')
-        .ok_or("destination url must be rtmp:// or rtmps://host[:port]/app")?;
+        .ok_or("Server must start with rtmp:// or rtmps://.")?;
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() > 1 {
+        return Err("Put the server in Server and the key in Stream key.".into());
+    }
     if parts.len() != 1 {
-        return Err(
-            "destination url must be rtmp:// or rtmps://host[:port]/app; pass the stream key separately"
-                .into(),
-        );
+        return Err("destination url must be rtmp:// or rtmps://host[:port]/app".into());
     }
     let (host, port) = host_port_authority(authority, default_port(scheme))?;
     Ok(format!("{scheme}://{host}:{port}/{}", parts[0]))
@@ -258,6 +259,66 @@ pub(crate) fn scrub(text: &str, secret: &Secret) -> String {
     } else {
         text.replace(key, "[redacted]")
     }
+}
+
+pub(crate) fn explain_destination_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("close_notify") {
+        return "The server closed the secure connection. Check the key and server.".to_string();
+    }
+    if lower.contains("netstream.publish.badname") || lower.contains("publish rejected") {
+        return "The destination rejected the stream key. Check the key. Stream Bot keeps retrying."
+            .to_string();
+    }
+    if let Some(host) = dns_host(raw) {
+        return format!("Can't find {host}. Check the server URL.");
+    }
+    if is_connect_timeout(&lower) {
+        return "The server didn't answer. Check the server URL and port.".to_string();
+    }
+    if lower.contains("connection refused") || lower.contains("actively refused") {
+        return "Can't reach the server. Check the URL and port.".to_string();
+    }
+    if lower.contains("destination closed")
+        || lower.contains("peer closed")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("destination ended the publish")
+    {
+        return "The server stopped accepting the stream. Stream Bot is retrying.".to_string();
+    }
+    if lower.contains("connect rejected") {
+        return "The server refused the connection. Stream Bot is retrying.".to_string();
+    }
+    raw.to_string()
+}
+
+fn dns_host(raw: &str) -> Option<&str> {
+    let rest = raw
+        .strip_prefix("resolve ")
+        .or_else(|| raw.strip_prefix("no address for "))?;
+    let host = if let Some((host, _)) = rest.split_once(" timed out") {
+        host
+    } else if let Some((host, _)) = rest.split_once(':') {
+        host
+    } else {
+        rest
+    };
+    let host = host.split_whitespace().next().unwrap_or("").trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn is_connect_timeout(lower: &str) -> bool {
+    if lower.contains("write timed out") {
+        return false;
+    }
+    lower.contains("handshake timed out")
+        || lower.contains("timed out waiting for the destination")
+        || (lower.contains("connect") && lower.contains("timed out"))
 }
 
 fn host_port_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
@@ -327,7 +388,13 @@ mod tests {
             normalize_publish_url("rtmps://live.example/app").unwrap(),
             "rtmps://live.example:443/app"
         );
-        assert!(normalize_publish_url("rtmps://live.example/app/topsecret").is_err());
+        assert_eq!(
+            normalize_publish_url("https://example.com/live").unwrap_err(),
+            "Server must start with rtmp:// or rtmps://."
+        );
+        let keyed = normalize_publish_url("rtmps://live.example/app/topsecret").unwrap_err();
+        assert_eq!(keyed, "Put the server in Server and the key in Stream key.");
+        assert!(!keyed.contains("topsecret"));
         let tls = Destination {
             id: 1,
             name: "edge".into(),
@@ -360,6 +427,56 @@ mod tests {
         assert_eq!(dest.url, "rtmp://localhost:1935/live");
         assert!(parse_destination("rtmps://localhost/live/key").is_err());
         assert!(parse_destination("rtmp://localhost/live").is_err());
+    }
+
+    #[test]
+    fn destination_errors_are_plain_sentences_without_the_key() {
+        let key = "super-secret-key";
+        let secret = Secret::new(key);
+        let rejected =
+            "The destination rejected the stream key. Check the key. Stream Bot keeps retrying.";
+        let silent = "The server didn't answer. Check the server URL and port.";
+        let stopped = "The server stopped accepting the stream. Stream Bot is retrying.";
+        let cases = [
+            (
+                "resolve cdn.example: failed to lookup address information: Name or service not known",
+                "Can't find cdn.example. Check the server URL.",
+            ),
+            (
+                "resolve cdn.example timed out",
+                "Can't find cdn.example. Check the server URL.",
+            ),
+            (
+                "no address for cdn.example",
+                "Can't find cdn.example. Check the server URL.",
+            ),
+            ("publish rejected (NetStream.Publish.BadName)", rejected),
+            ("NetStream.Publish.BadName", rejected),
+            ("handshake timed out", silent),
+            ("connect to rtmp://192.0.2.1:1935/live timed out", silent),
+            ("timed out waiting for the destination", silent),
+            (
+                "connect to rtmp://127.0.0.1:9/live: Connection refused (os error 111)",
+                "Can't reach the server. Check the URL and port.",
+            ),
+            ("destination closed", stopped),
+            ("destination closed before publish", stopped),
+            ("peer closed during handshake", stopped),
+            (
+                "tls handshake: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
+                "The server closed the secure connection. Check the key and server.",
+            ),
+        ];
+        for (raw, want) in cases {
+            let noisy = format!("{raw} {key}");
+            let got = explain_destination_error(&scrub(&noisy, &secret));
+            assert_eq!(got, want, "{raw}");
+            assert!(!got.contains(key), "{got}");
+            assert!(!got.contains("docs.rs"), "{got}");
+            assert!(!explain_destination_error(&noisy).contains(key), "{raw}");
+            assert_eq!(explain_destination_error(&got), got);
+        }
+        assert!(!explain_destination_error("destination write timed out").contains("didn't answer"));
     }
 
     #[test]
