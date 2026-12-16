@@ -1655,6 +1655,7 @@ dependencies = [
  "filmcraft-aac",
  "futures-util",
  "kodecs-rtmp",
+ "libc",
  "opus-decoder",
  "rand 0.10.5",
  "rustls",
