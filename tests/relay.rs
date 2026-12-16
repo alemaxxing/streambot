@@ -116,6 +116,11 @@ impl Proc {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // Drain stderr before the caller reads it. The pipe closes when the
+        // child exits, and the reader thread exits on EOF.
+        if let Some(reader) = self.reader.take() {
+            join_within(reader, Duration::from_secs(2));
+        }
     }
 
     fn stderr(&self) -> String {
@@ -578,6 +583,16 @@ fn spawn_bot(dir: &Path, listen: &str, dests: &[String]) -> Proc {
     spawn_saved(dir, listen, &data, dests, &[])
 }
 
+/// Stop the bot once this test has finished with the live publish.
+///
+/// The relay keeps each destination session open for the source gap after the
+/// publisher disconnects. The sink ffmpeg exits only when that session closes,
+/// so leaving the bot up adds about 10s after the assertions. Tests that check
+/// the hold itself do that before calling this.
+fn stop_bot(bot: &mut Proc) {
+    bot.stop();
+}
+
 /// Release `port` and spawn. Retry when the child reports `EADDRINUSE`.
 ///
 /// The bind lock is held until the child has printed `listening`, so another
@@ -787,11 +802,12 @@ fn relays_ffmpeg_publish_to_a_local_sink() {
     let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/out");
     let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "30");
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(&dir, &listen, &[sink_url]);
+    let mut bot = spawn_bot(&dir, &listen, &[sink_url]);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "10");
 
     let publish_status = publisher.wait_timeout(Duration::from_secs(40));
+    stop_bot(&mut bot);
     let sink_status = sink.wait_timeout(Duration::from_secs(20));
     let context = format!(
         "streambot:\n{}\npublish:\n{}\nsink:\n{}",
@@ -816,7 +832,7 @@ fn a_fast_publisher_is_not_forwarded_faster_than_realtime() {
     let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/out");
     let mut sink = spawn_listening_sink(&dir, "pace.flv", &sink_url, "30");
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(&dir, &listen, &[sink_url]);
+    let mut bot = spawn_bot(&dir, &listen, &[sink_url]);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_fast_publisher(&dir, &publish_url, "8");
 
@@ -844,6 +860,7 @@ fn a_fast_publisher_is_not_forwarded_faster_than_realtime() {
     );
     assert!(pts > 0.5, "sink got no video\n{context}");
     let _ = publisher.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
     let _ = sink.wait_timeout(Duration::from_secs(15));
     let file = dir.join("pace.flv");
     let probe = Command::new("ffprobe")
@@ -919,11 +936,12 @@ fn relays_ffmpeg_publish_to_three_sinks() {
         .map(|(url, file)| spawn_listening_sink(&dir, file, url, "30"))
         .collect();
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(&dir, &listen, &urls);
+    let mut bot = spawn_bot(&dir, &listen, &urls);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "8");
 
     let publish_status = publisher.wait_timeout(Duration::from_secs(40));
+    stop_bot(&mut bot);
     let mut sink_status = Vec::new();
     for sink in &mut sinks {
         sink_status.push(sink.wait_timeout(Duration::from_secs(20)));
@@ -967,7 +985,7 @@ fn reconnects_a_killed_sink_without_stalling_the_others() {
         .map(|(url, file)| spawn_listening_sink(&dir, file, url, "90"))
         .collect();
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(&dir, &listen, &urls);
+    let mut bot = spawn_bot(&dir, &listen, &urls);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "32");
 
@@ -1008,6 +1026,7 @@ fn reconnects_a_killed_sink_without_stalling_the_others() {
     );
 
     let publish_status = publisher.wait_timeout(Duration::from_secs(50));
+    stop_bot(&mut bot);
     let sink0_status = sinks[0].wait_timeout(Duration::from_secs(20));
     let sink1_status = sinks[1].wait_timeout(Duration::from_secs(20));
     let sink2_status = sink2.wait_timeout(Duration::from_secs(20));
@@ -1052,7 +1071,7 @@ fn five_source_restarts_keep_monotonic_timestamps() {
     let _ = fs::remove_file(&file);
     let mut sink = spawn_listening_sink(&dir, "restart.flv", &sink_url, "180");
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(&dir, &listen, &[sink_url]);
+    let mut bot = spawn_bot(&dir, &listen, &[sink_url]);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "2");
     wait_len(&file, 20_000, Duration::from_secs(15));
@@ -1094,6 +1113,7 @@ fn five_source_restarts_keep_monotonic_timestamps() {
         }
     }
     let publish_status = publisher.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
     let sink_status = sink.wait_timeout(Duration::from_secs(20));
     let context = format!(
         "streambot:\n{}\npublish:\n{}\nsink:\n{}",
@@ -1136,7 +1156,7 @@ fn a_paused_reader_resumes_on_a_keyframe_without_reconnect() {
     let mut fast = spawn_listening_sink(&dir, "fast.flv", &fast_url, "90");
     let mut proxy = spawn_pause_proxy(slow_upstream);
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(
+    let mut bot = spawn_bot(
         &dir,
         &listen,
         &[
@@ -1202,6 +1222,7 @@ fn a_paused_reader_resumes_on_a_keyframe_without_reconnect() {
     );
     proxy.stop();
     let publish_status = publisher.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
     let slow_status = slow.wait_timeout(Duration::from_secs(20));
     let fast_status = fast.wait_timeout(Duration::from_secs(20));
     assert!(publish_status.success(), "publish failed\n{context}");
@@ -1428,10 +1449,11 @@ fn persisted_destination_relays_after_restart() {
     let _ = fs::remove_file(dir.join("sink.flv"));
     let sink_url = format!("{url}/{key}");
     let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "30");
-    let bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "8");
     let publish_status = publisher.wait_timeout(Duration::from_secs(40));
+    stop_bot(&mut bot);
     let sink_status = sink.wait_timeout(Duration::from_secs(20));
     let context = format!(
         "streambot:\n{}\npublish:\n{}\nsink:\n{}",
@@ -1501,6 +1523,7 @@ fn stream_keys_never_appear_in_trace_logs() {
         thread::sleep(Duration::from_millis(200));
     }
     let publish_status = publisher.wait_timeout(Duration::from_secs(40));
+    stop_bot(&mut bot);
     let sink_status = sink.wait_timeout(Duration::from_secs(20));
     let (stdout, stderr) = bot.finish();
     let logs = format!("{stdout}{stderr}");
@@ -1620,9 +1643,11 @@ fn disabling_one_saved_destination_stops_only_that_output() {
     );
 
     let publish_status = publisher.wait_timeout(Duration::from_secs(55));
+    // This relay runs in-process. Drop it so the sinks are not held for the
+    // source gap after the publisher has stopped.
+    runtime.shutdown_timeout(Duration::from_millis(200));
     let sink1_status = sink1.wait_timeout(Duration::from_secs(20));
     let sink0_status = sink0b.wait_timeout(Duration::from_secs(20));
-    runtime.shutdown_timeout(Duration::from_secs(2));
     let context = format!(
         "publish:\n{}\nsink1:\n{}\nsink0:\n{}",
         publisher.stderr(),
@@ -1922,6 +1947,7 @@ fn dashboard_relays_three_destinations_added_over_http() {
     );
     assert_no_keys(&snap.to_string(), &keys);
     let publish_status = publisher.wait_timeout(Duration::from_secs(30));
+    stop_bot(&mut bot);
     let mut sink_status = Vec::new();
     for sink in &mut sinks {
         sink_status.push(sink.wait_timeout(Duration::from_secs(20)));
@@ -2023,6 +2049,7 @@ fn dashboard_backoff_when_a_sink_dies_then_live_again() {
     assert_no_keys(&back.to_string(), &keys);
     wait_len(&dir.join("b2b.flv"), 20_000, Duration::from_secs(15));
     let _ = publisher.wait_timeout(Duration::from_secs(60));
+    stop_bot(&mut bot);
     let _ = restarted.wait_timeout(Duration::from_secs(15));
     assert_playable(
         &dir.join("b2b.flv"),
@@ -2127,6 +2154,7 @@ fn dashboard_toggle_disables_one_destination() {
     );
     wait_len(&dir.join("t0b.flv"), 20_000, Duration::from_secs(20));
     let _ = publisher.wait_timeout(Duration::from_secs(50));
+    stop_bot(&mut bot);
     let _ = sink1.wait_timeout(Duration::from_secs(15));
     let _ = sink0b.wait_timeout(Duration::from_secs(15));
     let context = format!("streambot:\n{}", bot.stderr());
@@ -2204,6 +2232,7 @@ fn dashboard_stop_drops_destinations_and_keeps_ingest() {
     );
     wait_len(&dir.join("stop2.flv"), 20_000, Duration::from_secs(15));
     let _ = publisher.wait_timeout(Duration::from_secs(45));
+    stop_bot(&mut bot);
     let _ = sink2.wait_timeout(Duration::from_secs(15));
     assert_playable(
         &dir.join("stop2.flv"),
@@ -2336,6 +2365,7 @@ fn dashboard_never_exposes_stream_keys() {
     );
     assert_no_keys(&combined, &keys);
     let _ = publisher.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
     let _ = sink.wait_timeout(Duration::from_secs(15));
     let (stdout, stderr) = bot.finish();
     assert_no_keys(&format!("{stdout}{stderr}"), &keys);
@@ -2864,6 +2894,7 @@ fn relays_ffmpeg_over_rtmps_and_a_bad_cert_is_a_destination_error() {
     assert_no_keys(&live.to_string(), &[key]);
     assert_no_keys(&failed.to_string(), &[key]);
     let publish_status = publisher.wait_timeout(Duration::from_secs(30));
+    stop_bot(&mut bot);
     let sink_status = sink.wait_timeout(Duration::from_secs(20));
     let context = format!(
         "streambot:\n{}\npublish:\n{}\nsink:\n{}\nstatus:\n{live}",
@@ -2889,7 +2920,7 @@ fn a_cli_destination_reports_a_nonzero_bitrate() {
     let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/out");
     let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "30");
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(&dir, &listen, &[sink_url]);
+    let mut bot = spawn_bot(&dir, &listen, &[sink_url]);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "8");
     let start = Instant::now();
@@ -2908,6 +2939,7 @@ fn a_cli_destination_reports_a_nonzero_bitrate() {
         thread::sleep(Duration::from_millis(200));
     }
     let _ = publisher.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
     let _ = sink.wait_timeout(Duration::from_secs(15));
     assert!(
         bitrate > 0,
@@ -2928,7 +2960,7 @@ fn a_missing_name_is_reported_without_waiting_for_a_keyframe() {
     let bad = "rtmp://streambot-missing.invalid:1935/live/missing".to_string();
     let mut sink = spawn_listening_sink(&dir, "sink.flv", &good, "30");
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(&dir, &listen, &[bad, good]);
+    let mut bot = spawn_bot(&dir, &listen, &[bad, good]);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let started = Instant::now();
     let mut publisher = spawn_publisher(&dir, &publish_url, "6");
@@ -2946,6 +2978,7 @@ fn a_missing_name_is_reported_without_waiting_for_a_keyframe() {
         thread::sleep(Duration::from_millis(20));
     }
     let _ = publisher.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
     let _ = sink.wait_timeout(Duration::from_secs(15));
     let began = connecting.expect("no connecting line");
     let ended = reported.unwrap_or_else(|| panic!("no resolve error\n{}", bot.stderr()));
@@ -2971,7 +3004,7 @@ fn a_blackhole_hits_backoff_at_the_connect_timeout() {
     let bad = "rtmp://192.0.2.1:1935/live/blackhole".to_string();
     let mut sink = spawn_listening_sink(&dir, "sink.flv", &good, "30");
     let listen = format!("127.0.0.1:{ingest}");
-    let bot = spawn_bot(&dir, &listen, &[bad, good]);
+    let mut bot = spawn_bot(&dir, &listen, &[bad, good]);
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_publisher(&dir, &publish_url, "14");
     let mut connecting = None;
@@ -2989,6 +3022,7 @@ fn a_blackhole_hits_backoff_at_the_connect_timeout() {
         thread::sleep(Duration::from_millis(50));
     }
     let _ = publisher.wait_timeout(Duration::from_secs(25));
+    stop_bot(&mut bot);
     let _ = sink.wait_timeout(Duration::from_secs(15));
     let began = connecting.expect("no connecting line");
     let ended = timed_out.unwrap_or_else(|| panic!("no timeout\n{}", bot.stderr()));
