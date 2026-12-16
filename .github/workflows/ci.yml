@@ -60,7 +60,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -68,6 +67,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Build
         run: cargo build --release
+      # Playwright lives under target/. A restored target/ can skip npm install.
       - name: Browser proof
         run: ./scripts/browser-proof.sh
       - name: WHIP RTX and NACK
