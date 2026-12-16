@@ -852,6 +852,95 @@ body.sb-app .sb-preview-stage::before {
   display: none;
 }
 
+body.sb-app .sb-preview-stage.is-empty {
+  width: min(100%, 320px);
+  background: var(--bg);
+}
+
+body.sb-app .sb-preview-stage.is-empty #preview {
+  display: none;
+}
+
+body.sb-app .sb-preview-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+}
+
+body.sb-app #allow-media {
+  margin-top: var(--space-3);
+}
+
+body.sb-app .sb-key-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+body.sb-app .sb-key-line .sb-field {
+  flex: 1;
+}
+
+body.sb-app #key-link {
+  flex: none;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  letter-spacing: 0;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+body.sb-app #key-link:hover {
+  color: var(--text);
+}
+
+body.sb-app .sb-obs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: var(--space-4);
+}
+
+body.sb-app .sb-obs-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+body.sb-app .sb-obs-label {
+  flex: none;
+  width: 5.5rem;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+}
+
+body.sb-app .sb-obs-row code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-size: var(--text-sm);
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+body.sb-app .sb-obs-note {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  letter-spacing: 0;
+  text-transform: none;
+}
+
 body.sb-app #preview {
   position: absolute;
   inset: 0;
@@ -941,6 +1030,8 @@ body.sb-app #server {
   font-size: 12px;
   color: var(--text-dim);
   overflow-wrap: anywhere;
+  letter-spacing: 0;
+  text-transform: none;
 }
 
 body.sb-app .sb-dest-actions button {
@@ -961,8 +1052,17 @@ body.sb-app .sb-dest-actions .remove:hover {
 
 body.sb-app .sb-go {
   display: flex;
-  justify-content: flex-end;
-  margin-top: var(--space-4);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px 12px;
+  margin-top: var(--space-3);
+}
+
+body.sb-app #live-why {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
 }
 
 body.sb-app .sb-go .sb-btn {
@@ -989,10 +1089,10 @@ body.sb-app .sb-go:has(#live-stop:not(:disabled)) #live-start {
   }
 
   body.sb-app .sb-go {
-    justify-content: stretch;
+    justify-content: flex-start;
   }
 
   body.sb-app .sb-go .sb-btn {
-    width: 100%;
+    width: auto;
   }
 }

@@ -94,7 +94,14 @@ curl -sS http://127.0.0.1:8080/api/status \
     "bitrate": 0,
     "warnings": []
   },
-  "destinations": []
+  "destinations": [],
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 1935,
+    "url": "rtmp://127.0.0.1:1935/live",
+    "key_required": false,
+    "key": "live"
+  }
 }
 ```
 
@@ -132,6 +139,22 @@ curl -sS http://127.0.0.1:8080/api/status \
 | `connecting` | A publisher is up and this destination is dialing, or it is waiting for the first keyframe. |
 | `live` | Bytes are being written. |
 | `backoff` | The last dial failed and the relay is waiting to try again. |
+
+`listen` is the RTMP address to paste into OBS. `host` is the bound address, or `127.0.0.1` when the bind is `0.0.0.0` or `::`. `port` is the bound port. `url` is `rtmp://` plus that host, the port, and `/live`. `key_required` is true when `--ingest-key` or `STREAMBOT_INGEST_KEY` is set. `key` is `live` when no ingest key is set. When an ingest key is set, `key` is omitted. The value is not in this object and not in `GET /api/events`.
+
+### GET /api/ingest-key
+
+Returns the ingest stream key for the OBS field. The TCP peer must be a loopback address. Any other peer gets 403:
+
+```json
+{"error":"ingest key is only shown on loopback"}
+```
+
+```json
+{"key":"live"}
+```
+
+`Cache-Control` is `no-store`. The token rules match the other API routes. The response is the configured ingest key when one is set, and `live` when it is not.
 
 ### GET /api/events
 
