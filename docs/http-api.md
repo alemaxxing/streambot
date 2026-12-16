@@ -65,7 +65,6 @@ One embedded file. Any other path, including a path that climbs out of the direc
 | `/assets/fonts/geist-sans-500.woff2` | `font/woff2` | `public, max-age=86400` |
 | `/assets/fonts/geist-sans-600.woff2` | `font/woff2` | `public, max-age=86400` |
 | `/assets/fonts/geist-mono-400.woff2` | `font/woff2` | `public, max-age=86400` |
-| `/assets/fonts/geist-mono-500.woff2` | `font/woff2` | `public, max-age=86400` |
 | `/assets/fonts/OFL.txt` | `text/plain; charset=utf-8` | `public, max-age=86400` |
 
 ## Status
