@@ -98,15 +98,22 @@ pub async fn run(
         Arc::clone(&board),
         whip_ip()?,
     )?;
+    let listen_info = http::ListenInfo::from_bound(rtmp_addr, ingest_key.clone());
     let app = http::router(
         Arc::clone(&store),
         Arc::clone(&board),
         Arc::clone(&relay),
         token,
         whip,
+        listen_info,
     );
     let dashboard_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(http, app).await {
+        if let Err(err) = axum::serve(
+            http,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
             eprintln!("streambot: dashboard stopped: {err}");
         }
     });

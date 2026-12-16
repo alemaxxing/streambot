@@ -26,7 +26,7 @@ whip udp 0.0.0.0:<port>
 
 Open http://127.0.0.1:8080.
 
-You see the title Stream Bot. The status line says Idle. The destinations table says No destinations. Relay says running.
+You see the title Stream Bot. The page says to add where you want to stream. YouTube is filled in.
 
 A loopback dashboard does not ask for a token. A token field means the dashboard is not bound to loopback. That case is in [Run Stream Bot with Docker](docker.md) and [Security](security.md).
 

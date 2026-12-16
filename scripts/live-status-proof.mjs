@@ -337,7 +337,7 @@ try {
   if (!ended || ended.ingest.publishing) {
     throw new Error("second tab did not stop the capture " + JSON.stringify(ended && ended.ingest));
   }
-  await page.waitForFunction(() => window.__streambotLive === "down", { timeout: 10000 });
+  await page.waitForFunction(() => window.__streambotLive === "down", { timeout: 10000, polling: 100 });
   report.stopped = ended.ingest;
   await shot(page, "stopped-on-first-tab");
 
