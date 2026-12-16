@@ -61,6 +61,8 @@ jobs:
         run: cargo build --release
       - name: Browser proof
         run: ./scripts/browser-proof.sh
+      - name: WHIP RTX and NACK
+        run: ./scripts/whip-nack-proof.sh
 
   site:
     runs-on: ubuntu-latest
