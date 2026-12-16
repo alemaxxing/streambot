@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{KeyframeRequestKind, MediaKind as RtcKind, Mid};
@@ -156,7 +157,7 @@ impl WhipHub {
             });
         }
         eprintln!("streambot: browser publish started");
-        Ok(sdp)
+        Ok(answer_for_chrome(&sdp))
     }
 
     pub async fn stop(&self) -> bool {
@@ -338,6 +339,23 @@ struct Inbound {
     bytes: Vec<u8>,
 }
 
+/// Chrome's delay controller treats ±50 ms of arrival jitter as a queue and
+/// pins the encoder near 30 kbps. REMB cannot raise that estimate: the sender
+/// uses min(GCC, REMB). `enable_bwe` estimates what we send, not what Chrome
+/// sends. Drop transport-cc from the answer so Chrome follows REMB, which we
+/// set from the measured receive rate.
+fn answer_for_chrome(sdp: &str) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.contains("transport-cc") || trimmed.contains("transport-wide-cc") {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 async fn bind_endpoints(
     primary: Arc<UdpSocket>,
     port: u16,
@@ -466,6 +484,9 @@ struct Session {
     logged_key: bool,
     last_rate: Instant,
     last_stun: Option<(SocketAddr, SocketAddr)>,
+    remb_bytes: u64,
+    remb_at: Instant,
+    remb_bps: u64,
 }
 
 async fn drive(
@@ -501,6 +522,9 @@ async fn drive(
         logged_key: false,
         last_rate: Instant::now(),
         last_stun: None,
+        remb_bytes: 0,
+        remb_at: Instant::now(),
+        remb_bps: 1_500_000,
     };
     let result = loop {
         if !session.rtc.is_alive() {
@@ -583,6 +607,34 @@ async fn drive(
 }
 
 impl Session {
+    fn emit_remb(&mut self) {
+        let Some(mid) = self.video_mid else {
+            return;
+        };
+        let bps = self.remb_bps.clamp(1_000_000, 2_500_000);
+        if let Some(stream) = self.rtc.direct_api().stream_rx_by_mid(mid, None) {
+            stream.request_remb(Bitrate::bps(bps));
+        }
+    }
+
+    fn note_receive(&mut self, video_len: u64) {
+        self.remb_bytes = self.remb_bytes.saturating_add(video_len);
+        if self.remb_at.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        let elapsed = self.remb_at.elapsed().as_millis().max(1) as u64;
+        let rate = self.remb_bytes.saturating_mul(8).saturating_mul(1000) / elapsed;
+        let want = rate.saturating_mul(2).clamp(1_000_000, 2_500_000);
+        self.remb_bps = if self.remb_bytes == 0 {
+            self.remb_bps
+        } else {
+            (self.remb_bps.saturating_mul(3).saturating_add(want)) / 4
+        };
+        self.remb_bytes = 0;
+        self.remb_at = Instant::now();
+        self.emit_remb();
+    }
+
     async fn drain(&mut self) -> Result<Instant, String> {
         loop {
             match self.rtc.poll_output().map_err(|err| err.to_string())? {
@@ -618,13 +670,16 @@ impl Session {
                 if added.kind == RtcKind::Video {
                     self.video_mid = Some(added.mid);
                     self.want_pli = true;
+                    self.emit_remb();
                 }
             }
             Event::MediaData(data) => {
                 self.board.ingest_add(data.data.len() as u64);
                 let codec = data.params.spec().codec;
                 if codec == Codec::H264 {
-                    self.video_bytes = self.video_bytes.saturating_add(data.data.len() as u64);
+                    let len = data.data.len() as u64;
+                    self.video_bytes = self.video_bytes.saturating_add(len);
+                    self.note_receive(len);
                     if !self.logged_video {
                         self.logged_video = true;
                         eprintln!(
@@ -683,6 +738,7 @@ impl Session {
             }
             Event::Connected => {
                 self.want_pli = true;
+                self.emit_remb();
                 eprintln!("streambot: whip dtls connected");
             }
             _ => {}
@@ -913,5 +969,16 @@ mod tests {
             candidate_ip(Some("[::1]:8080"), None),
             "::1".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn transport_cc_is_removed_and_rtx_stays() {
+        let sdp = "a=rtpmap:102 H264/90000\r\na=rtcp-fb:102 transport-cc\r\na=rtcp-fb:102 nack\r\na=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=102\r\na=extmap:3 urn:ietf:params:rtp-hdrext:sdes:transport-wide-cc\r\n";
+        let out = answer_for_chrome(sdp);
+        assert!(out.contains("rtx/90000"));
+        assert!(out.contains("apt=102"));
+        assert!(out.contains("nack"));
+        assert!(!out.contains("transport-cc"));
+        assert!(!out.contains("transport-wide-cc"));
     }
 }

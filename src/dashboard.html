@@ -623,10 +623,21 @@ function preferH264(pc) {
   });
   h264.sort(function (a, b) { return h264Rank(a) - h264Rank(b); });
   if (!h264.length) return;
+  // One video/rtx entry in the capability list is a template. Chrome writes
+  // apt= for every H264 it is paired with. Without it, the offer has no repair
+  // SSRC and the receiver suppresses NACKs.
+  const rtx = caps.codecs.filter(function (codec) {
+    return codec.mimeType.toLowerCase() === "video/rtx";
+  });
+  const chosen = [];
+  h264.forEach(function (codec) {
+    chosen.push(codec);
+    rtx.forEach(function (repair) { chosen.push(repair); });
+  });
   pc.getTransceivers().forEach(function (transceiver) {
     const track = transceiver.sender && transceiver.sender.track;
     if (track && track.kind === "video" && transceiver.setCodecPreferences) {
-      transceiver.setCodecPreferences(h264);
+      transceiver.setCodecPreferences(chosen);
     }
   });
 }
