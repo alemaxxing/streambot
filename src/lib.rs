@@ -37,6 +37,18 @@ pub fn dashboard_bind_allowed(bind: SocketAddr, token: Option<&str>) -> Result<(
     }
 }
 
+/// RTMP ingest bind. A non-loopback address requires `key`.
+pub fn ingest_bind_allowed(bind: SocketAddr, key: Option<&str>) -> Result<(), String> {
+    let has_key = key.is_some_and(|key| !key.is_empty());
+    if bind.ip().is_loopback() || has_key {
+        Ok(())
+    } else {
+        Err(format!(
+            "refusing to bind ingest on {bind}: a non-loopback address requires --ingest-key or STREAMBOT_INGEST_KEY"
+        ))
+    }
+}
+
 /// Run ingest, the relay, and the dashboard until ingest stops.
 ///
 /// `store` is the saved destination set. `ephemeral` is this process's
@@ -48,6 +60,7 @@ pub async fn run(
     store: Arc<Store>,
     ephemeral: Vec<Destination>,
     dashboard: Dashboard,
+    ingest_key: Option<Secret>,
 ) -> Result<(), String> {
     let token = dashboard.token.and_then(|token| {
         let token = token.trim().to_string();
@@ -58,6 +71,7 @@ pub async fn run(
         }
     });
     dashboard_bind_allowed(dashboard.bind, token.as_deref())?;
+    ingest_bind_allowed(listen, ingest_key.as_ref().map(Secret::expose))?;
     let relay = Arc::new(status::RelaySwitch::new());
     let board = Arc::new(status::Board::new(Arc::clone(&relay)));
     let slot = source::SourceSlot::new();
@@ -101,7 +115,7 @@ pub async fn run(
     let relay_task = tokio::spawn(async move {
         relay::run(store, ephemeral, rx, board, relayed).await;
     });
-    let result = ingest::serve(rtmp, tx, ingest_board, slot).await;
+    let result = ingest::serve(rtmp, tx, ingest_board, slot, ingest_key).await;
     dashboard_task.abort();
     relay_task.abort();
     let _ = dashboard_task.await;

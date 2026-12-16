@@ -7,6 +7,7 @@ IMAGE="${1:-streambot:ci}"
 ROOT="$(mktemp -d)"
 NAME="streambot-smoke-$$"
 KEY="ci-smoke-key-7f3c9a1e"
+INGEST_KEY="ci-ingest-key-b41e08c2"
 TOKEN="ci-dashboard-token"
 VOLUME="streambot-smoke-$$"
 SINK_PID=""
@@ -68,6 +69,20 @@ if ! grep -q "non-loopback" "$ROOT/notoken.err"; then
   fail "missing-token error did not mention a non-loopback bind"
 fi
 
+echo "smoke: image refuses a public ingest without an ingest key"
+set +e
+docker run --rm -e STREAMBOT_DASHBOARD_TOKEN="$TOKEN" "$IMAGE" \
+  >"$ROOT/nokey.out" 2>"$ROOT/nokey.err"
+nokey=$?
+set -e
+if [[ "$nokey" -eq 0 ]]; then
+  fail "container started without an ingest key"
+fi
+if ! grep -q "STREAMBOT_INGEST_KEY" "$ROOT/nokey.err"; then
+  cat "$ROOT/nokey.err" >&2
+  fail "missing-ingest-key error did not name STREAMBOT_INGEST_KEY"
+fi
+
 SINK_PORT="$(python3 - <<'PY'
 import socket
 s = socket.socket()
@@ -96,6 +111,7 @@ start_container() {
   docker run -d --name "$NAME" \
     --add-host=host.docker.internal:host-gateway \
     -e STREAMBOT_DASHBOARD_TOKEN="$TOKEN" \
+    -e STREAMBOT_INGEST_KEY="$INGEST_KEY" \
     -p "127.0.0.1::1935" \
     -p "127.0.0.1::8080" \
     -v "${VOLUME}:/data" \
@@ -169,7 +185,7 @@ if ! timeout 40 ffmpeg -nostdin -hide_banner -loglevel warning \
   -map 0:v:0 -map 1:a:0 \
   -c:v libx264 -pix_fmt yuv420p -preset ultrafast -tune zerolatency -g 30 \
   -c:a aac -ar 44100 -ac 2 -b:a 128k \
-  -f flv "rtmp://127.0.0.1:${INGEST_PORT}/live/cam" \
+  -f flv "rtmp://127.0.0.1:${INGEST_PORT}/live/${INGEST_KEY}" \
   >"$ROOT/pub.log" 2>&1
 then
   fail "ffmpeg publish failed"
@@ -220,6 +236,9 @@ fi
 logs="$(docker logs "$NAME" 2>&1 || true)"
 if grep -F -q -- "$KEY" <<<"$logs"; then
   fail "container logs contain the test key"
+fi
+if grep -F -q -- "$INGEST_KEY" <<<"$logs"; then
+  fail "container logs contain the ingest key"
 fi
 
 echo "smoke: ok (${size} bytes, uid ${uid})"

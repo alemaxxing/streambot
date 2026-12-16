@@ -3,11 +3,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use streambot::{
-    dashboard_bind_allowed, default_data_dir, parse_destinations, Dashboard, Destination, Store,
+    dashboard_bind_allowed, default_data_dir, ingest_bind_allowed, parse_destinations, Dashboard,
+    Destination, Secret, Store,
 };
 
 struct Config {
     listen: SocketAddr,
+    ingest_key: Option<Secret>,
     data_dir: PathBuf,
     destinations: Vec<Destination>,
     http: SocketAddr,
@@ -22,12 +24,13 @@ fn main() {
         env::var("STREAMBOT_DATA_DIR").ok(),
         env::var("STREAMBOT_HTTP").ok(),
         env::var("STREAMBOT_DASHBOARD_TOKEN").ok(),
+        env::var("STREAMBOT_INGEST_KEY").ok(),
     ) {
         Ok(config) => config,
         Err(err) => {
             eprintln!("streambot: {err}");
             eprintln!(
-                "usage: streambot [--listen 0.0.0.0:1935] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest rtmp://host:1935/app/key ...]"
+                "usage: streambot [--listen 127.0.0.1:1935] [--ingest-key KEY] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest rtmp://host:1935/app/key ...]"
             );
             std::process::exit(2);
         }
@@ -46,11 +49,14 @@ fn run(config: Config) -> Result<(), String> {
     };
     let ephemeral = config.destinations;
     let listen = config.listen;
+    let ingest_key = config.ingest_key;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(streambot::run(listen, store, ephemeral, dashboard))
+    runtime.block_on(streambot::run(
+        listen, store, ephemeral, dashboard, ingest_key,
+    ))
 }
 
 impl Config {
@@ -61,16 +67,21 @@ impl Config {
         data_dir_env: Option<String>,
         http_env: Option<String>,
         token_env: Option<String>,
+        ingest_key_env: Option<String>,
     ) -> Result<Self, String> {
-        let mut listen = listen_env.unwrap_or_else(|| "0.0.0.0:1935".into());
+        let mut listen = listen_env.unwrap_or_else(|| "127.0.0.1:1935".into());
         let mut http = http_env.unwrap_or_else(|| "127.0.0.1:8080".into());
         let mut token = token_env;
+        let mut ingest_key = ingest_key_env;
         let mut data_dir = data_dir_env;
         let mut dests = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--listen" => {
                     listen = args.next().ok_or("missing value for --listen")?;
+                }
+                "--ingest-key" => {
+                    ingest_key = Some(args.next().ok_or("missing value for --ingest-key")?);
                 }
                 "--http" => {
                     http = args.next().ok_or("missing value for --http")?;
@@ -102,7 +113,16 @@ impl Config {
                 Some(token)
             }
         });
+        let ingest_key = ingest_key.and_then(|key| {
+            let key = key.trim().to_string();
+            if key.is_empty() {
+                None
+            } else {
+                Some(Secret::new(key))
+            }
+        });
         dashboard_bind_allowed(http, token.as_deref())?;
+        ingest_bind_allowed(listen, ingest_key.as_ref().map(Secret::expose))?;
         let data_dir = match data_dir {
             Some(dir) => PathBuf::from(dir),
             None => default_data_dir()?,
@@ -121,6 +141,7 @@ impl Config {
         };
         Ok(Self {
             listen,
+            ingest_key,
             data_dir,
             destinations,
             http,
@@ -163,6 +184,7 @@ mod tests {
             None,
             dest_env.map(str::to_string),
             Some(empty_data_dir().display().to_string()),
+            None,
             None,
             None,
         )
@@ -222,6 +244,7 @@ mod tests {
             Some(ignored.display().to_string()),
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(config.data_dir, dir);
@@ -245,6 +268,7 @@ mod tests {
             Some(saved.display().to_string()),
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(config.destinations.is_empty());
@@ -265,6 +289,7 @@ mod tests {
             ]
             .into_iter()
             .map(str::to_string),
+            None,
             None,
             None,
             None,
@@ -293,6 +318,7 @@ mod tests {
             None,
             None,
             Some("  from-env  ".into()),
+            None,
         )
         .unwrap();
         assert!(config.http.ip().is_loopback());
@@ -317,8 +343,114 @@ mod tests {
             None,
             None,
             Some("from-env".into()),
+            None,
         )
         .unwrap();
         assert_eq!(config.token.as_deref(), Some("from-flag"));
+    }
+
+    #[test]
+    fn default_listen_is_loopback_and_a_public_bind_requires_an_ingest_key() {
+        let dir = empty_data_dir();
+        let config = Config::parse(
+            ["--data-dir", dir.to_str().unwrap()]
+                .into_iter()
+                .map(str::to_string),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            config.listen,
+            "127.0.0.1:1935".parse::<SocketAddr>().unwrap()
+        );
+        assert!(config.ingest_key.is_none());
+
+        let err = match Config::parse(
+            [
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--listen",
+                "0.0.0.0:1935",
+            ]
+            .into_iter()
+            .map(str::to_string),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("   ".into()),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("public ingest was accepted without a key"),
+        };
+        assert_eq!(
+            err,
+            "refusing to bind ingest on 0.0.0.0:1935: a non-loopback address requires --ingest-key or STREAMBOT_INGEST_KEY"
+        );
+
+        let config = Config::parse(
+            [
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--listen",
+                "192.0.2.10:1935",
+                "--ingest-key",
+                "from-flag",
+            ]
+            .into_iter()
+            .map(str::to_string),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("from-env".into()),
+        )
+        .unwrap();
+        let key = config.ingest_key.unwrap();
+        assert_eq!(key.expose(), "from-flag");
+        assert_eq!(key.to_string(), "[redacted]");
+
+        let config = Config::parse(
+            [
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--listen",
+                "[::1]:1935",
+            ]
+            .into_iter()
+            .map(str::to_string),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("  from-env  ".into()),
+        )
+        .unwrap();
+        assert!(config.listen.ip().is_loopback());
+        assert_eq!(config.ingest_key.unwrap().expose(), "from-env");
+
+        let missing = match Config::parse(
+            ["--data-dir", dir.to_str().unwrap(), "--ingest-key"]
+                .into_iter()
+                .map(str::to_string),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("--ingest-key without a value was accepted"),
+        };
+        assert_eq!(missing, "missing value for --ingest-key");
     }
 }

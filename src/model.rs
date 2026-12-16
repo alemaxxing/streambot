@@ -28,6 +28,22 @@ impl fmt::Display for Secret {
     }
 }
 
+/// Compare two secrets without returning at the first byte that differs.
+pub(crate) fn constant_time_eq(expected: &str, got: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = got.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for (left, right) in a.iter().zip(b.iter()) {
+        diff |= (*left ^ *right) as usize;
+    }
+    let longer = if a.len() > b.len() { a } else { b };
+    let shared = a.len().min(b.len());
+    for byte in &longer[shared..] {
+        diff |= *byte as usize;
+    }
+    diff == 0
+}
+
 /// Where one ingest is relayed. `url` is `rtmp://host:port/app` and does not include the key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Destination {

@@ -1,3 +1,4 @@
+use crate::model::{constant_time_eq, Secret};
 use crate::rtmp;
 use crate::session::{is_video_keyframe, Fanout, MediaKind};
 use crate::source::{Claim, SourceKind, SourceSlot};
@@ -24,6 +25,7 @@ struct Conn {
     fanout: Option<Arc<Fanout>>,
     board: Arc<Board>,
     watch: PlatformWatch,
+    key: Option<Secret>,
 }
 
 pub async fn serve(
@@ -31,6 +33,7 @@ pub async fn serve(
     joins: mpsc::Sender<Weak<Fanout>>,
     board: Arc<Board>,
     slot: Arc<SourceSlot>,
+    ingest_key: Option<Secret>,
 ) -> Result<(), String> {
     loop {
         let (sock, _) = listener
@@ -40,8 +43,9 @@ pub async fn serve(
         let slot = Arc::clone(&slot);
         let joins = joins.clone();
         let board = Arc::clone(&board);
+        let ingest_key = ingest_key.clone();
         tokio::spawn(async move {
-            if let Err(err) = connection(sock, slot, joins, board).await {
+            if let Err(err) = connection(sock, slot, joins, board, ingest_key).await {
                 eprintln!("streambot: ingest connection closed: {err}");
             }
         });
@@ -53,6 +57,7 @@ async fn connection(
     slot: Arc<SourceSlot>,
     joins: mpsc::Sender<Weak<Fanout>>,
     board: Arc<Board>,
+    ingest_key: Option<Secret>,
 ) -> Result<(), String> {
     let mut sock = sock;
     let _ = sock.set_nodelay(true);
@@ -69,6 +74,7 @@ async fn connection(
         fanout: None,
         board,
         watch: PlatformWatch::new(),
+        key: ingest_key,
     };
     conn.write_results(initial).await?;
     if !remaining.is_empty() {
@@ -124,9 +130,9 @@ impl Conn {
         let session = match (session, event) {
             (
                 ServerSessionAny::ConnectRequested(session),
-                ServerSessionEvent::ConnectionRequested { app_name, .. },
+                ServerSessionEvent::ConnectionRequested { .. },
             ) => {
-                eprintln!("streambot: ingest connect app={app_name}");
+                eprintln!("streambot: ingest connect");
                 let (session, results) =
                     session.accept_connect(elapsed).map_err(|e| e.to_string())?;
                 self.write_results(results).await?;
@@ -134,31 +140,44 @@ impl Conn {
             }
             (
                 ServerSessionAny::PublishRequested(session),
-                ServerSessionEvent::PublishStreamRequested { .. },
+                ServerSessionEvent::PublishStreamRequested { stream_key, .. },
             ) => {
-                let claim = self.slot.claim(SourceKind::Rtmp, &self.board);
-                if self.fanout.is_some() || claim.is_none() {
+                if self
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| !constant_time_eq(key.expose(), &stream_key))
+                {
+                    eprintln!("streambot: ingest publish rejected");
                     let (session, results) = session
-                        .reject_publish(
-                            "NetStream.Publish.BadName",
-                            "a publisher is already connected",
-                            elapsed,
-                        )
+                        .reject_publish("NetStream.Publish.BadName", "stream key rejected", elapsed)
                         .map_err(|e| e.to_string())?;
                     self.write_results(results).await?;
                     ServerSessionAny::Completed(session)
                 } else {
-                    self.held = claim;
-                    let (session, results) =
-                        session.accept_publish(elapsed).map_err(|e| e.to_string())?;
-                    self.write_results(results).await?;
-                    let fanout = Fanout::new();
-                    if self.joins.try_send(Arc::downgrade(&fanout)).is_err() {
-                        eprintln!("streambot: relay is not receiving publishes");
+                    let claim = self.slot.claim(SourceKind::Rtmp, &self.board);
+                    if self.fanout.is_some() || claim.is_none() {
+                        let (session, results) = session
+                            .reject_publish(
+                                "NetStream.Publish.BadName",
+                                "a publisher is already connected",
+                                elapsed,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.write_results(results).await?;
+                        ServerSessionAny::Completed(session)
+                    } else {
+                        self.held = claim;
+                        let (session, results) =
+                            session.accept_publish(elapsed).map_err(|e| e.to_string())?;
+                        self.write_results(results).await?;
+                        let fanout = Fanout::new();
+                        if self.joins.try_send(Arc::downgrade(&fanout)).is_err() {
+                            eprintln!("streambot: relay is not receiving publishes");
+                        }
+                        self.fanout = Some(fanout);
+                        eprintln!("streambot: ingest publish started");
+                        ServerSessionAny::Publishing(session)
                     }
-                    self.fanout = Some(fanout);
-                    eprintln!("streambot: ingest publish started");
-                    ServerSessionAny::Publishing(session)
                 }
             }
             (

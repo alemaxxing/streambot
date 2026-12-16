@@ -32,7 +32,7 @@ No. The first publisher wins. The other gets `a publisher is already connected` 
 
 ## Does Stream Bot check the ingest stream key?
 
-No. It does not check the application name either. The documented server is `rtmp://127.0.0.1:1935/live` and the documented key is `live`, so OBS, ffmpeg, and these pages match. Any other application name and any other stream key are accepted while that slot is free.
+On the default loopback address, no. Any stream name is accepted, and the application name is not checked. The documented server is `rtmp://127.0.0.1:1935/live` and the documented key is `live`, so OBS, ffmpeg, and these pages match. Set `STREAMBOT_INGEST_KEY` when you want the stream name checked. A listen address outside loopback requires that key. A mismatch is rejected and does not take the publisher slot.
 
 ## Where are stream keys stored?
 

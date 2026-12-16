@@ -1,18 +1,20 @@
 # Run Stream Bot with Docker
 
-You build the image in this repository and run it with a dashboard token. The container listens on every interface, so it exits when the token is missing. Publish the ports on `127.0.0.1` when other machines should not open the dashboard.
+You build the image in this repository and run it with a dashboard token and an ingest key. The container listens on every interface, so it exits when either value is missing. Publish the ports on `127.0.0.1` when other machines should not open the dashboard.
 
 You need Docker. The commands below are run from the repository directory.
 
 ## Build and run
 
-Pick a long token and start the container:
+Pick a long token and a long ingest key, then start the container:
 
 ```bash
 export STREAMBOT_DASHBOARD_TOKEN=choose-a-long-token
+export STREAMBOT_INGEST_KEY=choose-an-ingest-key
 docker build -t streambot .
 docker run --name streambot --rm \
   -e STREAMBOT_DASHBOARD_TOKEN \
+  -e STREAMBOT_INGEST_KEY \
   -p 127.0.0.1:1935:1935 \
   -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:5004:5004/udp \
@@ -20,7 +22,7 @@ docker run --name streambot --rm \
   streambot
 ```
 
-Replace `choose-a-long-token` with a long random string before you start. Leave this terminal open.
+Replace `choose-a-long-token` and `choose-an-ingest-key` with long random strings before you start. Leave this terminal open. OBS on the host uses that ingest key as its stream key.
 
 The image sets `STREAMBOT_LISTEN=0.0.0.0:1935`, `STREAMBOT_HTTP=0.0.0.0:8080`, `STREAMBOT_WHIP_UDP=0.0.0.0:5004`, and `STREAMBOT_DATA_DIR=/data`. The process log shows:
 
@@ -30,7 +32,7 @@ dashboard http://0.0.0.0:8080
 whip udp 0.0.0.0:5004
 ```
 
-An empty `STREAMBOT_DASHBOARD_TOKEN` makes the process exit. The error says a non-loopback address requires `--dashboard-token` or `STREAMBOT_DASHBOARD_TOKEN`.
+An empty `STREAMBOT_DASHBOARD_TOKEN` makes the process exit. The error says a non-loopback address requires `--dashboard-token` or `STREAMBOT_DASHBOARD_TOKEN`. An empty `STREAMBOT_INGEST_KEY` also makes the process exit. That error says a non-loopback address requires `--ingest-key` or `STREAMBOT_INGEST_KEY`.
 
 ## Open the dashboard
 
@@ -40,18 +42,19 @@ The page shows a token field because the process inside the container binds `0.0
 
 Requests without the token get HTTP 401 and `unauthorized`.
 
-OBS on the host uses server `rtmp://127.0.0.1:1935/live` and stream key `live`. The browser on the host uses the same dashboard URL. Port 5004/udp is the browser media port. [Send video from the browser](sources/browser.md) explains that path.
+OBS on the host uses server `rtmp://127.0.0.1:1935/live` and the ingest key you set. The browser on the host uses the same dashboard URL. Port 5004/udp is the browser media port. [Send video from the browser](sources/browser.md) explains that path.
 
 ## Compose
 
-With `STREAMBOT_DASHBOARD_TOKEN` exported, Compose builds and runs the same image. The Compose file publishes `1935/tcp`, `8080/tcp`, and `5004/udp` on `127.0.0.1`, and it mounts the `streambot-data` volume at `/data`.
+With `STREAMBOT_DASHBOARD_TOKEN` and `STREAMBOT_INGEST_KEY` exported, Compose builds and runs the same image. The Compose file sets `STREAMBOT_LISTEN` to `0.0.0.0:1935`, publishes `1935/tcp`, `8080/tcp`, and `5004/udp` on `127.0.0.1`, and mounts the `streambot-data` volume at `/data`.
 
 ```bash
 export STREAMBOT_DASHBOARD_TOKEN=choose-a-long-token
+export STREAMBOT_INGEST_KEY=choose-an-ingest-key
 docker compose up --build
 ```
 
-Compose refuses to start when `STREAMBOT_DASHBOARD_TOKEN` is unset.
+Compose refuses to start when `STREAMBOT_DASHBOARD_TOKEN` or `STREAMBOT_INGEST_KEY` is unset.
 
 ## Where the files go
 

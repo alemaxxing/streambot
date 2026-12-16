@@ -34,7 +34,7 @@ OBS or ffmpeg publishes RTMP to the ingest listener. A browser page posts an SDP
 
 ## One source
 
-The first claim wins. An RTMP publisher that arrives second is rejected with `NetStream.Publish.BadName` and the description `a publisher is already connected`. A browser offer that arrives second gets HTTP 409 with that same description. Play requests on the ingest socket are rejected. Dropping the publisher frees the slot.
+The first claim wins. An RTMP publisher that arrives second is rejected with `NetStream.Publish.BadName` and the description `a publisher is already connected`. When `STREAMBOT_INGEST_KEY` or `--ingest-key` is set, a publish with a different stream name is rejected with `NetStream.Publish.BadName` and the description `stream key rejected`. That rejection does not take the slot. A browser offer that arrives second gets HTTP 409 with `a publisher is already connected`. Play requests on the ingest socket are rejected. Dropping the publisher frees the slot.
 
 Both sources push the same fan-out. The relay does not grow a second path for the browser. A saved destination with the relay running and no source shows `waiting_for_source`. `connecting` means a source is up and that destination is dialing.
 
