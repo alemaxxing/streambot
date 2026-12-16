@@ -61,10 +61,16 @@ fn add_pem_roots(roots: &mut RootCertStore, path: &Path) -> Result<(), String> {
 pub(crate) async fn connect(host: &str, tcp: TcpStream) -> Result<TlsStream<TcpStream>, String> {
     let name =
         ServerName::try_from(host.to_string()).map_err(|_| "bad tls server name".to_string())?;
-    TlsConnector::from(config()?)
-        .connect(name, tcp)
-        .await
-        .map_err(|err| format!("tls handshake: {err}"))
+    match tokio::time::timeout(
+        crate::timeouts::TLS,
+        TlsConnector::from(config()?).connect(name, tcp),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err)) => Err(format!("tls handshake: {err}")),
+        Err(_) => Err("tls handshake timed out".into()),
+    }
 }
 
 #[cfg(test)]

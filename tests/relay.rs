@@ -588,6 +588,38 @@ fn spawn_publisher(dir: &Path, url: &str, seconds: &str) -> Proc {
     )
 }
 
+fn spawn_audio_publisher(dir: &Path, url: &str, seconds: &str) -> Proc {
+    Proc::spawn(
+        "ffmpeg",
+        &[
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100",
+            "-t",
+            seconds,
+            "-vn",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-f",
+            "flv",
+            url,
+        ],
+        dir,
+    )
+}
+
 fn bot_args(listen: &str, data: &Path, dests: &[String]) -> Vec<String> {
     let mut args = vec![
         "--data-dir".to_string(),
@@ -3310,4 +3342,456 @@ fn a_blackhole_hits_backoff_at_the_connect_timeout() {
         "blackhole backoff at {waited:?}, want about 10s\n{}",
         bot.stderr()
     );
+}
+
+fn publishing(snap: &serde_json::Value) -> bool {
+    snap["ingest"]["publishing"].as_bool() == Some(true)
+}
+
+fn freeze(pid: u32) {
+    let rc = unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+    assert_eq!(rc, 0, "sigstop {pid}: {}", std::io::Error::last_os_error());
+}
+
+/// Client handshake, then leave the socket open and idle.
+fn rtmp_handshake(stream: &mut std::net::TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut c0c1 = vec![0u8; 1537];
+    c0c1[0] = 3;
+    stream
+        .write_all(&c0c1)
+        .unwrap_or_else(|err| panic!("handshake write: {err}"));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let start = Instant::now();
+    while buf.len() < 1537 && start.elapsed() < Duration::from_secs(2) {
+        match stream.read(&mut tmp) {
+            Ok(0) => panic!("server closed during handshake"),
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+            {
+                if buf.len() >= 1537 {
+                    break;
+                }
+            }
+            Err(err) => panic!("handshake read: {err}"),
+        }
+    }
+    assert!(
+        buf.len() >= 1537,
+        "short server handshake ({} bytes)",
+        buf.len()
+    );
+    stream
+        .write_all(&buf[1..1537])
+        .unwrap_or_else(|err| panic!("c2 write: {err}"));
+}
+
+fn read_closed(stream: &mut std::net::TcpStream, limit: Duration) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .ok();
+    let start = Instant::now();
+    let mut buf = [0u8; 64];
+    while start.elapsed() < limit {
+        match stream.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock
+                    || err.kind() == ErrorKind::TimedOut
+                    || err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+struct SilentAccept {
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SilentAccept {
+    fn spawn() -> Self {
+        let listener = {
+            let _guard = bind_lock();
+            bind_local(0)
+        };
+        let port = listener.local_addr().expect("silent accept port").port();
+        listener
+            .set_nonblocking(true)
+            .unwrap_or_else(|err| panic!("silent accept nonblocking: {err}"));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((sock, _)) => held.push(sock),
+                    Err(err)
+                        if err.kind() == ErrorKind::WouldBlock
+                            || err.kind() == ErrorKind::Interrupted =>
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("silent accept: {err}"),
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for SilentAccept {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            join_within(handle, Duration::from_secs(2));
+        }
+    }
+}
+
+#[test]
+fn a_silent_publisher_releases_the_claim_and_the_next_publish_goes_live() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("idle-publisher");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sink.flv");
+    let key = "idle-out-key-4c91e0aa77b31f58";
+    let ingest = free_port();
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/{key}");
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "90");
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let base = dashboard_base(&mut bot);
+    let added = add_dest(
+        &base,
+        "out",
+        &format!("rtmp://127.0.0.1:{sink_port}/live"),
+        key,
+    );
+    assert_eq!(added.status, 201, "{}", added.body);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut first = spawn_publisher(&dir, &publish_url, "40");
+    wait_status(
+        &base,
+        |snap| publishing(snap) && dest(snap, "out")["state"] == "live",
+        Duration::from_secs(15),
+    );
+    let frozen = Instant::now();
+    freeze(first.id());
+    let released = wait_status(
+        &base,
+        |snap| !publishing(snap) && dest(snap, "out")["state"] == "waiting_for_source",
+        Duration::from_secs(14),
+    );
+    let idle = frozen.elapsed();
+    assert!(
+        idle > Duration::from_secs(8) && idle < Duration::from_secs(14),
+        "claim released at {idle:?}, want about 10s\n{released}"
+    );
+    first.stop();
+    let mark = file_len(&file);
+    let mut second = spawn_publisher(&dir, &publish_url, "8");
+    let live = wait_status(
+        &base,
+        |snap| publishing(snap) && dest(snap, "out")["state"] == "live",
+        Duration::from_secs(20),
+    );
+    wait_len(&file, mark + 8_000, Duration::from_secs(20));
+    let publish_status = second.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let context = format!(
+        "streambot:\n{}\nsecond:\n{}\nsink:\n{}\nstatus:\n{live}",
+        bot.stderr(),
+        second.stderr(),
+        sink.stderr()
+    );
+    assert_no_keys(&context, &[key]);
+    assert!(publish_status.success(), "second publish failed\n{context}");
+    assert!(sink_status.success(), "sink failed\n{context}");
+    assert_playable(&file, &context);
+}
+
+#[test]
+fn a_source_without_a_keyframe_errors_then_recovers() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-keyframe");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sink.flv");
+    let key = "nokey-out-key-91aa04e7c3b218d0";
+    let ingest = free_port();
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/{key}");
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "90");
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let base = dashboard_base(&mut bot);
+    let added = add_dest(
+        &base,
+        "out",
+        &format!("rtmp://127.0.0.1:{sink_port}/live"),
+        key,
+    );
+    assert_eq!(added.status, 201, "{}", added.body);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut audio = spawn_audio_publisher(&dir, &publish_url, "40");
+    wait_status(&base, publishing, Duration::from_secs(15));
+    let armed = Instant::now();
+    let erred = wait_status(
+        &base,
+        |snap| {
+            dest(snap, "out")["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("No keyframe from the source in 10s. Set OBS keyframe interval to 2s.")
+        },
+        Duration::from_secs(16),
+    );
+    let waited = armed.elapsed();
+    assert!(
+        waited > Duration::from_secs(8) && waited < Duration::from_secs(14),
+        "keyframe error at {waited:?}\n{erred}\n{}",
+        bot.stderr()
+    );
+    audio.stop();
+    // The keyframe wait dials in parallel, so this one-accept sink has already
+    // taken that connection and exited. Start it again for the real publish.
+    let _ = sink.wait_timeout(Duration::from_secs(5));
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "60");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "8");
+    let live = wait_status(
+        &base,
+        |snap| publishing(snap) && dest(snap, "out")["state"] == "live",
+        Duration::from_secs(20),
+    );
+    wait_len(&file, 8_000, Duration::from_secs(20));
+    let publish_status = publisher.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let context = format!(
+        "streambot:\n{}\npublish:\n{}\nsink:\n{}\nstatus:\n{live}",
+        bot.stderr(),
+        publisher.stderr(),
+        sink.stderr()
+    );
+    assert_no_keys(&context, &[key]);
+    assert!(
+        publish_status.success(),
+        "recovered publish failed\n{context}"
+    );
+    assert!(sink_status.success(), "sink failed\n{context}");
+    assert_playable(&file, &context);
+}
+
+#[test]
+fn a_silent_tls_handshake_errors_and_the_other_destination_stays_live() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tls-silent");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("good.flv");
+    let silent = SilentAccept::spawn();
+    let ingest = free_port();
+    let sink_port = free_port();
+    let good_key = "tls-good-key-4c91e0aa77b31f58";
+    let silent_key = "tls-silent-key-91aa04e7c3b218d0";
+    let good_url = format!("rtmp://127.0.0.1:{sink_port}/live");
+    let sink_url = format!("{good_url}/{good_key}");
+    let mut sink = spawn_listening_sink(&dir, "good.flv", &sink_url, "60");
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_saved(&dir, &listen, &data, &[], &[]);
+    let base = dashboard_base(&mut bot);
+    let added = add_dest(&base, "good", &good_url, good_key);
+    assert_eq!(added.status, 201, "{}", added.body);
+    let tls_url = format!("rtmps://127.0.0.1:{}/live", silent.port);
+    let added = add_dest(&base, "silent", &tls_url, silent_key);
+    assert_eq!(added.status, 201, "{}", added.body);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "18");
+    wait_status(&base, publishing, Duration::from_secs(15));
+    let armed = Instant::now();
+    let erred = wait_status(
+        &base,
+        |snap| {
+            dest(snap, "silent")["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("didn't answer")
+        },
+        Duration::from_secs(20),
+    );
+    let waited = armed.elapsed();
+    assert!(
+        waited > Duration::from_secs(8) && waited < Duration::from_secs(16),
+        "tls handshake error at {waited:?}\n{erred}\n{}",
+        bot.stderr()
+    );
+    let live = wait_status(
+        &base,
+        |snap| dest(snap, "good")["state"] == "live",
+        Duration::from_secs(10),
+    );
+    wait_len(&file, 8_000, Duration::from_secs(15));
+    let publish_status = publisher.wait_timeout(Duration::from_secs(25));
+    stop_bot(&mut bot);
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let context = format!(
+        "streambot:\n{}\npublish:\n{}\nsink:\n{}\nstatus:\n{live}",
+        bot.stderr(),
+        publisher.stderr(),
+        sink.stderr()
+    );
+    assert_no_keys(&context, &[good_key, silent_key]);
+    assert!(publish_status.success(), "publish failed\n{context}");
+    assert!(sink_status.success(), "good sink failed\n{context}");
+    assert_playable(&file, &context);
+    assert!(
+        !bot.stderr().contains("destination good backoff"),
+        "the live destination backed off\n{context}"
+    );
+}
+
+#[test]
+fn a_sink_that_stops_reading_hits_the_write_deadline() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("write-stall");
+    fs::create_dir_all(&dir).unwrap();
+    let slow_file = dir.join("slow.flv");
+    let fast_file = dir.join("fast.flv");
+    let _ = fs::remove_file(&slow_file);
+    let _ = fs::remove_file(&fast_file);
+    let ingest = free_port();
+    let slow_upstream = free_port();
+    let fast_port = free_port();
+    let slow_url = format!("rtmp://127.0.0.1:{slow_upstream}/live/slow");
+    let fast_url = format!("rtmp://127.0.0.1:{fast_port}/live/fast");
+    let mut slow = spawn_listening_sink(&dir, "slow.flv", &slow_url, "90");
+    let mut fast = spawn_listening_sink(&dir, "fast.flv", &fast_url, "90");
+    let mut proxy = spawn_pause_proxy(slow_upstream);
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_bot(
+        &dir,
+        &listen,
+        &[
+            format!("rtmp://127.0.0.1:{}/live/slow", proxy.port),
+            fast_url,
+        ],
+    );
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_fat_publisher(&dir, &publish_url, "45");
+    wait_len(&slow_file, 20_000, Duration::from_secs(15));
+    wait_len(&fast_file, 20_000, Duration::from_secs(5));
+    let fast_during = file_len(&fast_file);
+    proxy
+        .pause
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let paused = Instant::now();
+    let mut timed_out = false;
+    while paused.elapsed() < Duration::from_secs(30) {
+        let hit = bot
+            .stderr()
+            .lines()
+            .any(|line| line.contains("destination dest-1") && line.contains("write timed out"));
+        if hit {
+            timed_out = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let elapsed = paused.elapsed();
+    let fast_later = file_len(&fast_file);
+    assert!(timed_out, "write deadline did not fire\n{}", bot.stderr());
+    assert!(
+        elapsed > Duration::from_secs(8) && elapsed < Duration::from_secs(28),
+        "write deadline at {elapsed:?}, want about 15s after the reader stopped\n{}",
+        bot.stderr()
+    );
+    assert!(
+        fast_later > fast_during + 20_000,
+        "fast sink stopped ({fast_during} -> {fast_later})\n{}",
+        bot.stderr()
+    );
+    proxy.stop();
+    let publish_status = publisher.wait_timeout(Duration::from_secs(20));
+    stop_bot(&mut bot);
+    let _ = slow.wait_timeout(Duration::from_secs(15));
+    let fast_status = fast.wait_timeout(Duration::from_secs(20));
+    let context = format!("streambot:\n{}", bot.stderr());
+    assert!(publish_status.success(), "publish failed\n{context}");
+    assert!(
+        fast_status.success(),
+        "fast sink failed\n{}\n{context}",
+        fast.stderr()
+    );
+    assert_playable(&fast_file, &context);
+}
+
+#[test]
+fn pending_accepts_are_capped_and_idle_ones_close() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pending-accepts");
+    fs::create_dir_all(&dir).unwrap();
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let mut bot = spawn_bot(&dir, &listen, &[]);
+    let _base = dashboard_base(&mut bot);
+    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, ingest));
+    let mut held = Vec::new();
+    for n in 0..8 {
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .unwrap_or_else(|err| panic!("connect {n}: {err}"));
+        rtmp_handshake(&mut stream);
+        held.push(stream);
+    }
+    let armed = Instant::now();
+    let mut extra = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .unwrap_or_else(|err| panic!("extra connect: {err}"));
+    assert!(
+        read_closed(&mut extra, Duration::from_secs(1)),
+        "the connection past the cap stayed open\n{}",
+        bot.stderr()
+    );
+    assert!(
+        read_closed(&mut held[0], Duration::from_secs(14)),
+        "idle accept was not closed\n{}",
+        bot.stderr()
+    );
+    let idle = armed.elapsed();
+    assert!(
+        idle > Duration::from_secs(8) && idle < Duration::from_secs(14),
+        "pre-publish idle closed at {idle:?}\n{}",
+        bot.stderr()
+    );
+    assert!(
+        bot.stderr().contains("too many waiting to publish"),
+        "cap was not logged\n{}",
+        bot.stderr()
+    );
+    let logged = Instant::now();
+    let mut saw_idle = bot.stderr().contains("publish did not start");
+    while !saw_idle && logged.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(50));
+        saw_idle = bot.stderr().contains("publish did not start");
+    }
+    assert!(saw_idle, "idle close was not logged\n{}", bot.stderr());
+    stop_bot(&mut bot);
 }
