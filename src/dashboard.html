@@ -38,10 +38,11 @@
 </p>
 <p id="note" class="sb-note"></p>
 <h2>Go live from your browser</h2>
-<p class="hint">Pick a camera or share a screen, a window, or a tab. The share button uses the browser's own picker. System or tab audio is included when the browser offers it. Camera and screen capture need a secure page. http://127.0.0.1 and http://localhost count. A plain http address that is not loopback does not.</p>
+<p class="hint">Pick a camera, share a screen, or choose Area and drag a rectangle of that share. Share screen and Area use the browser's own picker. System or tab audio is included when the browser offers it. Camera and screen capture need a secure page. http://127.0.0.1 and http://localhost count. A plain http address that is not loopback does not.</p>
 <div class="actions sb-sources">
   <button type="button" id="cam-btn" class="sb-btn">Camera</button>
   <button type="button" id="screen-btn" class="sb-btn">Share screen</button>
+  <button type="button" id="area-btn" class="sb-btn">Area</button>
   <label>Camera <select id="cam-device" class="sb-field" aria-label="Camera"></select></label>
   <label>Mic <select id="mic-device" class="sb-field" aria-label="Microphone"></select></label>
   <label><input type="checkbox" id="mic-on" checked> Mic</label>
@@ -368,7 +369,8 @@ document.getElementById("save-token").addEventListener("click", function () {
   loadPresets();
 });
 
-let live = { stream: null, ctx: null, mic: null, pc: null };
+let live = { stream: null, ctx: null, mic: null, pc: null, area: false, cropped: null };
+let areaPicker = null;
 window.__streambotLive = "down";
 
 function liveNote(text) {
@@ -406,7 +408,32 @@ async function fillDevices() {
   fillSelect("mic-device", devices.filter(function (device) { return device.kind === "audioinput"; }));
 }
 
+function selectSource(id) {
+  ["cam-btn", "screen-btn", "area-btn"].forEach(function (item) {
+    const button = document.getElementById(item);
+    const on = item === id;
+    button.classList.toggle("is-selected", on);
+    button.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+}
+
+function stopCrop() {
+  if (!live.cropped) return;
+  live.cropped.getVideoTracks().forEach(function (track) { track.stop(); });
+  live.cropped = null;
+}
+
+function clearAreaPicker() {
+  if (areaPicker) {
+    areaPicker.destroy();
+    areaPicker = null;
+  }
+  live.area = false;
+}
+
 function stopPreview() {
+  clearAreaPicker();
+  stopCrop();
   if (live.stream) {
     live.stream.getTracks().forEach(function (track) { track.stop(); });
   }
@@ -423,6 +450,7 @@ async function stopBroadcast() {
   const pc = live.pc;
   const wasUp = window.__streambotLive === "up";
   live.pc = null;
+  stopCrop();
   if (pc) pc.close();
   if (wasUp) {
     const headers = {};
@@ -485,30 +513,29 @@ async function useCamera() {
   });
   if (stream.getAudioTracks()[0]) live.mic = stream.getAudioTracks()[0];
   setPreview(stream);
+  selectSource("cam-btn");
   await fillDevices();
   liveNote("");
 }
 
-async function useScreen() {
+async function captureDisplay() {
   if (!window.isSecureContext) {
     throw new Error("open this page on http://127.0.0.1 or http://localhost");
   }
-  await stopBroadcast();
-  stopPreview();
-  let display;
   try {
-    display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    return await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
   } catch (err) {
     const name = err && err.name;
     if (name === "NotSupportedError" || name === "NotAllowedError" || name === "AbortError") {
-      display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-    } else {
-      throw err;
+      return navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
     }
+    throw err;
   }
+}
+
+async function previewDisplay(display) {
   const video = display.getVideoTracks()[0];
   const sys = display.getAudioTracks()[0] || null;
-  if (sys) sys.__sys = true;
   const pieces = [];
   if (sys) pieces.push(sys);
   if (document.getElementById("mic-on").checked) {
@@ -524,7 +551,29 @@ async function useScreen() {
   if (pieces.length === 1) stream.addTrack(pieces[0]);
   if (pieces.length > 1) stream.addTrack(mixAudio(pieces));
   setPreview(stream);
+}
+
+async function useScreen() {
+  await stopBroadcast();
+  stopPreview();
+  await previewDisplay(await captureDisplay());
+  selectSource("screen-btn");
   liveNote("");
+}
+
+async function useArea() {
+  await stopBroadcast();
+  stopPreview();
+  await previewDisplay(await captureDisplay());
+  const mod = await import("/area-capture.js");
+  const preview = document.getElementById("preview");
+  areaPicker = mod.attachAreaPicker(preview, {
+    onChange: function (rect) { window.__areaRect = rect; }
+  });
+  live.area = true;
+  window.__areaRect = null;
+  selectSource("area-btn");
+  liveNote("Drag a rectangle on the preview, then Start.");
 }
 
 function h264Rank(codec) {
@@ -570,7 +619,7 @@ function waitIce(pc) {
 async function goLive() {
   const stream = live.stream;
   if (!stream) throw new Error("pick a camera or a screen first");
-  const video = stream.getVideoTracks()[0];
+  let video = stream.getVideoTracks()[0];
   if (!video) throw new Error("no video");
   await stopBroadcast();
   let audio = stream.getAudioTracks().filter(function (track) { return track.readyState === "live"; })[0] || null;
@@ -584,10 +633,28 @@ async function goLive() {
     }
   }
   if (live.mic) live.mic.enabled = document.getElementById("mic-on").checked;
+  if (live.area) {
+    const mod = await import("/area-capture.js");
+    const rect = areaPicker ? areaPicker.rect() : null;
+    const source = new MediaStream();
+    source.addTrack(video);
+    if (audio) source.addTrack(audio);
+    stopCrop();
+    const cropped = await mod.cropStream(source, rect, { fps: 30 });
+    live.cropped = cropped;
+    video = cropped.getVideoTracks()[0];
+    const croppedAudio = cropped.getAudioTracks()[0];
+    if (croppedAudio) audio = croppedAudio;
+    const settings = video && video.getSettings ? video.getSettings() : {};
+    window.__areaSize = { width: settings.width || 0, height: settings.height || 0 };
+    window.__areaRect = rect;
+  }
+  if (!video) throw new Error("no video");
   const pc = new RTCPeerConnection({ iceServers: [] });
   live.pc = pc;
-  pc.addTrack(video, stream);
-  if (audio) pc.addTrack(audio, new MediaStream([audio]));
+  const outbound = live.cropped || stream;
+  pc.addTrack(video, outbound);
+  if (audio) pc.addTrack(audio, live.cropped ? outbound : new MediaStream([audio]));
   preferH264(pc);
   const sender = pc.getSenders().filter(function (item) {
     return item.track && item.track.kind === "video";
@@ -644,6 +711,13 @@ document.getElementById("screen-btn").addEventListener("click", function () {
     window.__screenError = err.message || String(err);
     window.__streambotLive = "error";
     liveNote(window.__screenError);
+  });
+});
+
+document.getElementById("area-btn").addEventListener("click", function () {
+  useArea().catch(function (err) {
+    window.__streambotLive = "error";
+    liveNote(err.message || "area capture failed");
   });
 });
 

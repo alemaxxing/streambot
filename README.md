@@ -72,7 +72,7 @@ Drop the authorization header when you started the binary and did not set a toke
 
 Open the dashboard on http://127.0.0.1:8080 or http://localhost:8080. Camera and screen capture need a secure page. Those two names count. A plain `http://` address that is not loopback does not, and the browser will refuse the capture.
 
-Click Camera, or click Share screen and pick the entire screen, a window, or a tab in the browser's picker. Share screen includes system or tab audio when the browser offers it. The Mic box adds the microphone. A preview plays in the page. Click Start to send that preview to the destinations. Click Stop to end it.
+Click Camera, or click Share screen and pick the entire screen, a window, or a tab in the browser's picker. Click Area for the same share, then drag a rectangle on the preview. Share screen and Area include system or tab audio when the browser offers it. The Mic box adds the microphone. A preview plays in the page. Click Start to send that preview to the destinations. Area sends the rectangle instead of the whole share. Click Stop to end it.
 
 The page sends the video as H264 and the audio as Opus. streambot passes the video through and transcodes the audio to AAC. One source can publish at a time. Starting the browser while OBS is publishing is rejected, and the other way around is rejected too. Disconnect the one you are not using, then start the other.
 

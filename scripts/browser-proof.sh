@@ -2,7 +2,9 @@
 # Open the dashboard in headless Chromium, publish the fake camera to three
 # local RTMP sinks, and check that each file is playable H264 + AAC for more
 # than five seconds. Then stop the browser source and check the destinations
-# return to waiting_for_source. A screen capture is attempted afterwards.
+# return to waiting_for_source. An area crop of a shared screen is published
+# to three more sinks and checked at the cropped resolution. A full-frame
+# screen capture is attempted afterwards.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -208,7 +210,7 @@ assert_playable() {
   local probe dur
   probe="$(ffprobe -v error \
     -count_frames \
-    -show_entries stream=codec_name,codec_type,nb_read_frames:format=duration \
+    -show_entries stream=codec_name,codec_type,width,height,nb_read_frames:format=duration \
     -of default=noprint_wrappers=1 \
     "$file" 2>&1)" || fail "$label ffprobe failed: $probe"
   echo "$label ffprobe:"
@@ -287,6 +289,59 @@ if [[ -f "$DATA/destinations.json" ]]; then
 fi
 
 echo "camera proof ok"
+
+# Area crop of the shared screen. The rectangle is chosen in the page, and
+# each sink must come back as H264+AAC at that cropped size.
+stop_sinks
+AREA_KEYS=(
+  "browser-area-one-6d10aa91c4e280b7"
+  "browser-area-two-18e0c4b79a31d055"
+  "browser-area-three-c90e17ab42d6183f"
+)
+AREA_PORTS=()
+AREA_FILES=()
+for i in 0 1 2; do
+  AREA_PORTS+=("$(free_port)")
+  AREA_FILES+=("$WORK/area${i}.flv")
+  start_sink "area${i}" "${AREA_PORTS[$i]}" "${AREA_KEYS[$i]}" "${AREA_FILES[$i]}"
+  add_dest "area${i}" "${AREA_PORTS[$i]}" "${AREA_KEYS[$i]}"
+done
+
+NODE_PATH="$PLAY/node_modules" \
+  node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" area 9000 \
+  >"$LOGS/area.log" 2>&1 || {
+    cat "$LOGS/area.log" >&2 || true
+    fail "area publish failed"
+  }
+cat "$LOGS/area.log"
+AREA_W="$(awk '/^area-size /{print $2}' "$LOGS/area.log" | cut -d= -f2)"
+AREA_H="$(awk '/^area-size /{print $3}' "$LOGS/area.log" | cut -d= -f2)"
+if [[ -z "$AREA_W" || -z "$AREA_H" ]]; then
+  fail "area publish did not report a cropped size"
+fi
+echo "expected area ${AREA_W}x${AREA_H}"
+
+wait_sinks 20
+for i in 0 1 2; do
+  assert_playable "${AREA_FILES[$i]}" "area${i}"
+  got_w="$(awk -F= '/^width=/{print $2; exit}' "$LOGS/area${i}.probe")"
+  got_h="$(awk -F= '/^height=/{print $2; exit}' "$LOGS/area${i}.probe")"
+  if [[ "$got_w" != "$AREA_W" || "$got_h" != "$AREA_H" ]]; then
+    fail "area${i} is ${got_w}x${got_h}, expected ${AREA_W}x${AREA_H}"
+  fi
+  frames="$(awk -F= '/^codec_type=video/{v=1} v && /^nb_read_frames=/{print $2; exit}' "$LOGS/area${i}.probe")"
+  python3 -c 'import sys; raise SystemExit(0 if int(sys.argv[1]) > 0 else 1)' "$frames" \
+    || fail "area${i} has no video frames"
+  echo "area${i} ${got_w}x${got_h} frames=${frames}"
+done
+
+for key in "${AREA_KEYS[@]}"; do
+  if grep -q "$key" "$WORK/bot.err" "$WORK/bot.out"; then
+    fail "area stream key leaked"
+  fi
+done
+
+echo "area proof ok"
 
 # Screen capture is best-effort. Headless Chromium often has no desktop to share.
 stop_sinks
