@@ -168,7 +168,8 @@ a {
   white-space: nowrap;
 }
 
-.nav a:hover {
+.nav a:hover,
+.nav a[aria-current="page"] {
   color: var(--text);
   text-decoration: underline;
 }
@@ -360,11 +361,52 @@ h1 {
   color: var(--text-dim);
 }
 
+.steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  list-style: none;
+  padding: 0;
+  margin-top: 24px;
+  counter-reset: step;
+}
+
+.steps li {
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  counter-increment: step;
+}
+
+.steps li::before {
+  content: counter(step);
+  display: block;
+  margin-bottom: 8px;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.steps h3 {
+  margin-top: 0;
+}
+
+.steps p {
+  margin-top: 8px;
+  color: var(--text-dim);
+  font-size: 0.9375rem;
+}
+
 .cards {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
   margin-top: 24px;
+}
+
+.cards-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .card {
@@ -375,6 +417,7 @@ h1 {
 }
 
 .card h3 {
+  margin-top: 0;
   font-size: 1.0625rem;
 }
 
@@ -523,13 +566,149 @@ td {
 p code,
 li code,
 dd code,
-td code {
+td code,
+.prose :not(pre) > code {
   font-family: var(--font-mono);
   font-size: 0.92em;
   background: var(--bg-input);
   border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0 4px;
+}
+
+.shell-docs {
+  width: min(1120px, 100%);
+}
+
+.docs {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 40px;
+  padding-top: 32px;
+}
+
+.docs-nav ul {
+  list-style: none;
+  padding: 0;
+}
+
+.docs-nav a {
+  display: block;
+  padding: 6px 0;
+  color: var(--text-dim);
+  font-size: 0.875rem;
+  text-decoration: none;
+}
+
+.docs-nav a:hover,
+.docs-nav a[aria-current="page"] {
+  color: var(--text);
+}
+
+.prose {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.prose > :first-child {
+  margin-top: 0;
+}
+
+.prose h1 {
+  max-width: none;
+  font-size: clamp(1.75rem, 4vw, 2.25rem);
+}
+
+.prose h2,
+.prose h3,
+.prose h4 {
+  margin-top: 1.75rem;
+}
+
+.prose h2 {
+  font-size: 1.375rem;
+}
+
+.prose h4 {
+  font-size: 1rem;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+}
+
+.prose p,
+.prose ul,
+.prose ol,
+.prose pre,
+.prose blockquote,
+.prose table,
+.prose .diagram {
+  margin-top: 0.9rem;
+}
+
+.prose ul,
+.prose ol {
+  padding-left: 1.25rem;
+}
+
+.prose li + li {
+  margin-top: 0.35rem;
+}
+
+.prose a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.prose blockquote {
+  margin-left: 0;
+  padding-left: 14px;
+  border-left: 2px solid var(--line-strong);
+  color: var(--text-dim);
+}
+
+.prose hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 2rem 0;
+}
+
+.prose pre {
+  padding: 16px;
+  overflow-x: auto;
+  background: var(--bg-input);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.prose pre code {
+  font-family: inherit;
+  font-size: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+.prose table {
+  width: 100%;
+  font-size: 0.875rem;
+}
+
+.diagram {
+  overflow-x: auto;
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+}
+
+.diagram svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
 }
 
 @media (max-width: 800px) {
@@ -570,8 +749,21 @@ td code {
     padding-left: 4px;
   }
 
-  .cards {
+  .cards,
+  .cards-3,
+  .steps {
     grid-template-columns: 1fr;
+  }
+
+  .docs {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .docs-nav ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 14px;
   }
 
   .platform-list div {
@@ -585,17 +777,17 @@ td code {
     background: transparent;
   }
 
-  table,
-  thead,
-  tbody,
-  tr,
-  th,
-  td {
+  .table-wrap table,
+  .table-wrap thead,
+  .table-wrap tbody,
+  .table-wrap tr,
+  .table-wrap th,
+  .table-wrap td {
     display: block;
     width: auto;
   }
 
-  thead {
+  .table-wrap thead {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -603,7 +795,7 @@ td code {
     clip: rect(0, 0, 0, 0);
   }
 
-  tbody tr {
+  .table-wrap tbody tr {
     background: var(--bg-card);
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
@@ -611,13 +803,13 @@ td code {
     padding: 8px 0;
   }
 
-  tbody th,
-  td {
+  .table-wrap tbody th,
+  .table-wrap td {
     border-bottom: 0;
     padding: 8px 14px;
   }
 
-  td::before {
+  .table-wrap td::before {
     content: attr(data-col);
     display: block;
     margin-bottom: 2px;

@@ -1,0 +1,37 @@
+---
+import Docs from "../layouts/Docs.astro";
+import type { DocPage } from "../lib/docs";
+
+interface Props {
+  page: DocPage;
+  pages: DocPage[];
+  Content?: any;
+  headings?: { depth: number }[];
+}
+
+const { page, pages, Content, headings = [] } = Astro.props;
+const showTitle = !headings.some((heading) => heading.depth === 1);
+const others = pages.filter((item) => item.href !== "/docs");
+---
+
+<Docs
+  title={`${page.title} · Stream Bot`}
+  description={page.description}
+  path={page.href}
+  pages={pages}
+  current={page.href}
+>
+  {showTitle && <h1>{page.title}</h1>}
+  {Content ? <Content /> : <p>{page.description}</p>}
+  {
+    !Content && others.length > 0 && (
+      <ul>
+        {others.map((item) => (
+          <li>
+            <a href={item.href}>{item.navTitle}</a>
+          </li>
+        ))}
+      </ul>
+    )
+  }
+</Docs>
