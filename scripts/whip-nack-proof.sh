@@ -19,7 +19,7 @@ WORK="$(mktemp -d /tmp/streambot-whip-nack.XXXXXX)"
 gcc -shared -fPIC -O2 -o "$WORK/netem.so" "$ROOT/scripts/udp-netem.c" -ldl
 
 PLAY="${PLAYWRIGHT_DIR:-$ROOT/target/browser-proof-npm}"
-if [[ ! -d "$PLAY/node_modules/playwright" ]]; then
+if ! node -e 'require(process.argv[1])' "$PLAY/node_modules/playwright" >/dev/null 2>&1; then
   mkdir -p "$PLAY"
   npm install --prefix "$PLAY" playwright
 fi

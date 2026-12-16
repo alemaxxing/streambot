@@ -1,0 +1,48 @@
+name: ffmpeg
+description: Put ffmpeg and ffprobe on PATH, using a cached static build when apt would otherwise run.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v5
+      with:
+        path: ${{ runner.tool_cache }}/streambot-ffmpeg
+        key: streambot-ffmpeg-btbn-linux64-gpl-1
+    - name: Install ffmpeg
+      shell: bash
+      run: |
+        set -euo pipefail
+        dest="${RUNNER_TOOL_CACHE}/streambot-ffmpeg"
+        if [[ -x "$dest/ffmpeg" && -x "$dest/ffprobe" ]] \
+          && "$dest/ffmpeg" -version >/dev/null 2>&1 \
+          && "$dest/ffprobe" -version >/dev/null 2>&1; then
+          echo "using cached ffmpeg"
+          "$dest/ffmpeg" -version | head -1
+          echo "$dest" >> "$GITHUB_PATH"
+          exit 0
+        fi
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        tmp="$(mktemp -d)"
+        url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+        if curl -fsSL -o "$tmp/ffmpeg.tar.xz" "$url" \
+          && tar -xJf "$tmp/ffmpeg.tar.xz" -C "$tmp"; then
+          ff="$(find "$tmp" -type f -name ffmpeg | head -1)"
+          probe="$(find "$tmp" -type f -name ffprobe | head -1)"
+          if [[ -n "$ff" && -n "$probe" ]]; then
+            install -m 755 "$ff" "$dest/ffmpeg"
+            install -m 755 "$probe" "$dest/ffprobe"
+          fi
+        fi
+        if [[ -x "$dest/ffmpeg" && -x "$dest/ffprobe" ]] \
+          && "$dest/ffmpeg" -version >/dev/null 2>&1 \
+          && "$dest/ffprobe" -version >/dev/null 2>&1; then
+          echo "installed static ffmpeg"
+          "$dest/ffmpeg" -version | head -1
+          echo "$dest" >> "$GITHUB_PATH"
+          exit 0
+        fi
+        rm -rf "$dest"
+        echo "static ffmpeg unavailable, installing from apt"
+        sudo apt-get update
+        sudo apt-get install -y ffmpeg
+        ffmpeg -version | head -1
