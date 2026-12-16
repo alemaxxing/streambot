@@ -13,8 +13,12 @@
 <div class="sb-shell">
   <header class="sb-header">
     <h1 class="sb-brand"><svg class="sb-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false"><rect x="2" y="12" width="8.5" height="8" rx="2" fill="currentColor"/><rect x="14.5" y="3.25" width="15.5" height="5.2" rx="1.6" fill="currentColor"/><rect x="14.5" y="13.4" width="15.5" height="5.2" rx="1.6" fill="currentColor"/><rect x="14.5" y="23.55" width="15.5" height="5.2" rx="1.6" fill="currentColor"/></svg><span class="sb-wordmark">Stream Bot</span></h1>
-    <p id="ingest" class="sb-ingest">Idle</p>
+    <div class="sb-header-meta">
+      <p id="rates" class="sb-rates">Out 0.0 Mbps</p>
+      <span id="live-badge" class="sb-pill" role="status">Ready</span>
+    </div>
   </header>
+  <p id="ingest" class="sb-ingest" hidden></p>
   <p id="note" class="sb-note" role="alert"></p>
   <p id="token-row" class="sb-token" hidden>
     <input id="token" class="sb-field" type="password" placeholder="Dashboard token" autocomplete="off">
@@ -43,7 +47,6 @@
     <div class="sb-preview">
       <div class="sb-preview-stage" id="preview-stage">
         <video id="preview" autoplay muted playsinline></video>
-        <span class="sb-live-badge" id="live-badge" hidden><span class="sb-dot" aria-hidden="true"></span>Live</span>
       </div>
     </div>
     <p id="live-note"></p>
@@ -52,8 +55,8 @@
   <section class="sb-card" aria-labelledby="dest-title">
     <div class="sb-card-head sb-card-head-row">
       <h2 id="dest-title">Destinations</h2>
-      <p class="sb-relay">Relay <strong id="relay-state">running</strong>
-        <button type="button" id="relay-btn" class="sb-btn sb-btn-ghost sb-btn-sm" data-relaying="1">Pause</button>
+      <p class="sb-relay">
+        <button type="button" id="relay-btn" class="sb-btn sb-btn-ghost sb-btn-sm" data-relaying="1">Pause sending</button>
       </p>
     </div>
     <p id="dest-empty" class="sb-dest-empty" hidden>No destinations yet. Add one below to start.</p>
@@ -91,16 +94,61 @@ let rowSig = null;
 let presets = [];
 let filledName = "";
 
-function formatBits(bits) {
-  if (!bits) return "0 kbps";
-  const kbps = bits / 1000;
-  if (kbps >= 1000) return (kbps / 1000).toFixed(2) + " Mbps";
-  return Math.round(kbps) + " kbps";
+function tenthMbps(bits) {
+  return Math.round((bits || 0) / 100000) / 10;
 }
 
 function formatLiveBitrate(bits) {
-  const mbps = Math.round((bits || 0) / 100000) / 10;
-  return mbps.toFixed(1) + " Mbps";
+  return tenthMbps(bits).toFixed(1) + " Mbps";
+}
+
+function warningStep(item) {
+  if (item === "keyframe interval is over 4s") {
+    return "Set OBS to H.264, keyframe every 2s, no B-frames.";
+  }
+  if (item === "audio is not AAC") {
+    return "Set OBS audio to AAC-LC, stereo, 128 kbps.";
+  }
+  if (item === "audio sample rate is not 44.1 or 48 kHz") {
+    return "Set OBS audio to 44.1 or 48 kHz.";
+  }
+  return "";
+}
+
+function overallStatus(status) {
+  if (!status.relaying) return { text: "Paused", pill: "sb-pill-stopped" };
+  const enabled = (status.destinations || []).filter(function (dest) { return dest.enabled; });
+  const live = enabled.filter(function (dest) { return dest.state === "live"; }).length;
+  const publishing = !!(status.ingest && status.ingest.publishing);
+  if (!publishing) {
+    if (enabled.length) return { text: "Not sending yet", pill: "sb-pill-waiting" };
+    return { text: "Ready", pill: "" };
+  }
+  if (!enabled.length) return { text: "Not sending yet", pill: "sb-pill-waiting" };
+  if (!live) return { text: "Reconnecting", pill: "sb-pill-error" };
+  if (live === enabled.length) return { text: "Live", pill: "sb-pill-live" };
+  return { text: "Live on " + live + " of " + enabled.length, pill: "sb-pill-live" };
+}
+
+function applyBadge(text, pill, sentence) {
+  const badge = document.getElementById("live-badge");
+  badge.textContent = text;
+  badge.className = "sb-pill" + (pill ? " " + pill : "") + (sentence ? " sb-pill-sentence" : "");
+}
+
+function offlineError(err) {
+  const msg = err && err.message ? err.message : "";
+  return msg === "Failed to fetch" || msg === "status stream failed" || (err && err.name === "TypeError");
+}
+
+let offline = false;
+
+function markDisconnected() {
+  offline = true;
+  applyBadge("Disconnected from Stream Bot. Retrying…", "sb-pill-error", true);
+  const note = document.getElementById("note");
+  const msg = note.textContent || "";
+  if (msg === "Failed to fetch" || msg === "status stream failed") note.textContent = "";
 }
 
 function stateText(dest, relaying) {
@@ -202,17 +250,30 @@ function buildRows(status) {
 }
 
 function paint(status) {
+  offline = false;
+  const overall = overallStatus(status);
+  applyBadge(overall.text, overall.pill, false);
+  let outTenths = 0;
+  (status.destinations || []).forEach(function (dest) {
+    if (dest.enabled && status.relaying && dest.state === "live") {
+      outTenths += tenthMbps(dest.bitrate);
+    }
+  });
+  const publishing = !!(status.ingest && status.ingest.publishing);
+  let rates = "Out " + outTenths.toFixed(1) + " Mbps";
+  if (publishing) rates += "  In " + formatLiveBitrate(status.ingest.bitrate || 0);
+  document.getElementById("rates").textContent = rates;
   const ingest = document.getElementById("ingest");
-  const kind = status.ingest.source ? status.ingest.source + " · " : "";
-  const warnings = (status.ingest.warnings || []).join("; ");
-  ingest.textContent = status.ingest.publishing
-    ? "Publishing · " + kind + formatBits(status.ingest.bitrate) + (warnings ? " · " + warnings : "")
-    : "Idle";
-  ingest.classList.toggle("is-live", !!status.ingest.publishing);
-  document.getElementById("relay-state").textContent = status.relaying ? "running" : "stopped";
+  const warnings = (status.ingest.warnings || []).map(function (item) {
+    const step = warningStep(item);
+    return step ? item + ". " + step : item;
+  }).join(" ");
+  ingest.hidden = !warnings;
+  ingest.textContent = warnings;
   const relayBtn = document.getElementById("relay-btn");
   relayBtn.dataset.relaying = status.relaying ? "1" : "0";
-  relayBtn.textContent = status.relaying ? "Pause" : "Resume";
+  relayBtn.textContent = status.relaying ? "Pause sending" : "Resume sending";
+  syncStop(status);
   const sig = status.destinations.map(function (dest) {
     return dest.id + "\n" + dest.name + "\n" + dest.url + "\n" + dest.key_set;
   }).join("\n---\n");
@@ -242,6 +303,10 @@ function paint(status) {
 }
 
 function showError(err) {
+  if (offlineError(err)) {
+    markDisconnected();
+    return;
+  }
   document.getElementById("note").textContent = (err && err.message) ? err.message : "request failed";
 }
 
@@ -284,8 +349,10 @@ async function follow() {
 async function loop() {
   try {
     await follow();
+    markDisconnected();
   } catch (err) {
-    showError(err);
+    if (offlineError(err)) markDisconnected();
+    else showError(err);
   }
   setTimeout(loop, 1000);
 }
@@ -391,15 +458,26 @@ document.getElementById("save-token").addEventListener("click", function () {
 
 let live = { stream: null, ctx: null, mic: null, pc: null, area: false, cropped: null };
 let areaPicker = null;
+let sawBrowser = false;
 window.__streambotLive = "down";
 
 function liveNote(text) {
   document.getElementById("live-note").textContent = text || "";
 }
 
-function setOnAir(on) {
-  const badge = document.getElementById("live-badge");
-  if (badge) badge.hidden = !on;
+function syncStop(status) {
+  const browserUp = !!(status && status.ingest && status.ingest.publishing && status.ingest.source === "browser");
+  if (browserUp) sawBrowser = true;
+  if (sawBrowser && !browserUp && live.pc) {
+    const pc = live.pc;
+    live.pc = null;
+    try { pc.close(); } catch (err) {}
+    stopCrop();
+    window.__streambotLive = "down";
+    document.getElementById("live-start").disabled = !live.stream;
+    sawBrowser = false;
+  }
+  document.getElementById("live-stop").disabled = !(browserUp || live.pc);
 }
 
 function displayVideo() {
@@ -484,23 +562,21 @@ function stopPreview() {
 
 async function stopBroadcast() {
   const pc = live.pc;
-  const wasUp = window.__streambotLive === "up";
   live.pc = null;
+  sawBrowser = false;
   stopCrop();
   if (pc) pc.close();
-  if (wasUp) {
-    const headers = {};
-    if (token) headers.authorization = "Bearer " + token;
-    try {
-      await fetch("/api/whip", { method: "DELETE", headers: headers });
-    } catch (err) {
-      liveNote(err.message);
-    }
+  const headers = {};
+  if (token) headers.authorization = "Bearer " + token;
+  try {
+    const res = await fetch("/api/whip", { method: "DELETE", headers: headers });
+    if (!res.ok && res.status !== 404) liveNote("request failed (" + res.status + ")");
+  } catch (err) {
+    if (!offlineError(err)) liveNote(err.message || "request failed");
   }
   document.getElementById("live-stop").disabled = true;
   document.getElementById("live-start").disabled = !live.stream;
   window.__streambotLive = "down";
-  setOnAir(false);
 }
 
 function setPreview(stream) {
@@ -782,7 +858,6 @@ async function goLive() {
   document.getElementById("live-start").disabled = true;
   document.getElementById("live-stop").disabled = false;
   window.__streambotLive = "up";
-  setOnAir(true);
   liveNote("");
 }
 
