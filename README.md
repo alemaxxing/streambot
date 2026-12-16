@@ -1,6 +1,6 @@
-# streambot
+# Stream Bot
 
-streambot is a self-hosted RTMP relay. It takes one incoming stream and forwards that stream, unchanged, to each RTMP or RTMPS destination you add.
+Stream Bot is a self-hosted RTMP relay. It takes one incoming stream and forwards that stream, unchanged, to each RTMP or RTMPS destination you add.
 
 ## Run it with Docker
 
@@ -10,7 +10,7 @@ Build the image:
 docker build -t streambot .
 ```
 
-Pick a token and start the container. Inside the image the dashboard binds `0.0.0.0:8080`, and streambot exits if `STREAMBOT_DASHBOARD_TOKEN` is empty. Publish both ports on `127.0.0.1` so other machines cannot open the dashboard.
+Pick a token and start the container. Inside the image the dashboard binds `0.0.0.0:8080`, and Stream Bot exits if `STREAMBOT_DASHBOARD_TOKEN` is empty. Publish both ports on `127.0.0.1` so other machines cannot open the dashboard.
 
 ```bash
 export STREAMBOT_DASHBOARD_TOKEN=choose-a-long-token
@@ -72,11 +72,11 @@ Drop the authorization header when you started the binary and did not set a toke
 
 Open the dashboard on http://127.0.0.1:8080 or http://localhost:8080. Camera and screen capture need a secure page. Those two names count. A plain `http://` address that is not loopback does not, and the browser will refuse the capture.
 
-Click Camera, or click Share screen and pick the entire screen, a window, or a tab in the browser's picker. Click Area for the same share, then drag a rectangle on the preview. Share screen and Area include system or tab audio when the browser offers it. The Mic box adds the microphone. A preview plays in the page. Click Start to send that preview to the destinations. Area sends the rectangle instead of the whole share. Click Stop to end it.
+Click Camera, or click Screen and pick the entire screen, a window, or a tab in the browser's picker. Click Area for the same share, then drag a rectangle on the preview. Screen and Area include system or tab audio when the browser offers it. The Mic box adds the microphone. A preview plays in the page. Click Go live to send that preview to the destinations. Area sends the rectangle instead of the whole share. Click Stop to end it.
 
-The page sends the video as H264 and the audio as Opus. streambot passes the video through and transcodes the audio to AAC. One source can publish at a time. Starting the browser while OBS is publishing is rejected, and the other way around is rejected too. Disconnect the one you are not using, then start the other.
+The page sends the video as H264 and the audio as Opus. Stream Bot passes the video through and transcodes the audio to AAC. One source can publish at a time. Starting the browser while OBS is publishing is rejected, and the other way around is rejected too. Disconnect the one you are not using, then start the other.
 
-The browser reaches streambot over UDP as well as the dashboard port. The binary binds that UDP port on an ephemeral port and prints `whip udp` at startup. `STREAMBOT_WHIP_UDP` sets the bind address, for example `0.0.0.0:5004`. The image sets that value. Publish `5004/udp` on the same address as the dashboard. `STREAMBOT_WHIP_IP` is the address put in the ICE candidate when the browser's Host header is not already an IP.
+The browser reaches Stream Bot over UDP as well as the dashboard port. The binary binds that UDP port on an ephemeral port and prints `whip udp` at startup. `STREAMBOT_WHIP_UDP` sets the bind address, for example `0.0.0.0:5004`. The image sets that value. Publish `5004/udp` on the same address as the dashboard. `STREAMBOT_WHIP_IP` is the address put in the ICE candidate when the browser's Host header is not already an IP.
 
 ## Point OBS at the ingest
 
@@ -88,7 +88,7 @@ Set Server to `rtmp://127.0.0.1:1935/live`.
 
 Set Stream Key to `live`.
 
-Click OK. Use that server when OBS is on the same machine. If OBS is on another machine, publish port 1935 on an address that machine can reach. streambot accepts one publisher and does not check this stream key. A second publisher is rejected until the first one disconnects.
+Click OK. Use that server when OBS is on the same machine. If OBS is on another machine, publish port 1935 on an address that machine can reach. Stream Bot accepts one publisher and does not check this stream key. A second publisher is rejected until the first one disconnects.
 
 ## Go live
 
@@ -96,9 +96,9 @@ Click Start Streaming.
 
 ## Check status
 
-The Ingest line changes from idle to publishing and shows whether the source is `rtmp` or `browser`, plus a bitrate.
+The status line changes from Idle to Publishing and shows whether the source is `rtmp` or `browser`, plus a bitrate.
 
-Before a source is publishing, a saved destination shows waiting for source. It is not dialing yet. It connects after a publisher connects. A destination row then shows connecting while it dials, then live and a bitrate while streambot is sending to it. Backoff means that row is retrying, and the last error is in the row. Stopped means the relay is stopped. Click Start next to Relay.
+Before a source is publishing, a saved destination shows waiting for source. It is not dialing yet. It connects after a publisher connects. A destination row then shows connecting while it dials, then live and a bitrate while Stream Bot is sending to it. Backoff means that row is retrying, and the last error is in the row. Stopped means the relay is stopped. Click Resume next to the destinations.
 
 From the shell:
 
@@ -123,7 +123,7 @@ Drop the authorization header when you did not set a token.
 
 `--dest` may be repeated. `STREAMBOT_DEST` is a comma-separated list of `rtmp://host[:port]/app/key` entries. Those destinations are not saved. When you pass `--dest`, the environment list is ignored. `--dest` does not accept `rtmps://`. Add RTMPS destinations in the dashboard.
 
-`STREAMBOT_TLS_CA` is a PEM file of extra CA certificates for RTMPS. The public roots are always used. Certificate checks stay on. streambot reads the file on the first RTMPS connection and keeps that result until you restart it.
+`STREAMBOT_TLS_CA` is a PEM file of extra CA certificates for RTMPS. The public roots are always used. Certificate checks stay on. Stream Bot reads the file on the first RTMPS connection and keeps that result until you restart it.
 
 The image sets `STREAMBOT_LISTEN=0.0.0.0:1935`, `STREAMBOT_HTTP=0.0.0.0:8080`, `STREAMBOT_WHIP_UDP=0.0.0.0:5004`, and `STREAMBOT_DATA_DIR=/data`.
 
@@ -135,7 +135,7 @@ Port 1935 is the RTMP ingest. Port 8080 is the dashboard. Port 5004 in the image
 
 ### Data directory
 
-`master.key` is 32 random bytes, mode 0600. It encrypts stream keys. Back it up. If you lose it, saved destinations cannot be decrypted. streambot will not create a new master key while `destinations.json` is still there.
+`master.key` is 32 random bytes, mode 0600. It encrypts stream keys. Back it up. If you lose it, saved destinations cannot be decrypted. Stream Bot will not create a new master key while `destinations.json` is still there.
 
 `destinations.json` holds the saved destinations. The stream keys in that file are ciphertext.
 
@@ -155,9 +155,9 @@ Back up `master.key` with the data directory. Keep that file as private as the s
 
 ### Troubleshooting
 
-If a destination's last error contains `tls handshake`, the RTMPS certificate did not verify. streambot trusts the built-in public CAs, plus the PEM in `STREAMBOT_TLS_CA` when that variable is set. A private CA, a wrong hostname, or a proxy that substitutes certificates fails this check. Set `STREAMBOT_TLS_CA` to your CA's PEM file and restart. The CA bundle in the image is not the store streambot reads.
+If a destination's last error contains `tls handshake`, the RTMPS certificate did not verify. Stream Bot trusts the built-in public CAs, plus the PEM in `STREAMBOT_TLS_CA` when that variable is set. A private CA, a wrong hostname, or a proxy that substitutes certificates fails this check. Set `STREAMBOT_TLS_CA` to your CA's PEM file and restart. The CA bundle in the image is not the store Stream Bot reads.
 
-If a destination stays on backoff, read the last error on that row. streambot waits 1 second, then 2, then 4, then 8 seconds between tries, and keeps retrying while you are publishing and the relay is running. Check the server URL and the stream key. Click Replace key on that row if the key is wrong. Click Start if the Relay line says stopped. Destinations connect only while a publisher is connected.
+If a destination stays on backoff, read the last error on that row. Stream Bot waits 1 second, then 2, then 4, then 8 seconds between tries, and keeps retrying while you are publishing and the relay is running. Check the server URL and the stream key. Click Replace key on that row if the key is wrong. Click Resume if the relay says stopped. Destinations connect only while a publisher is connected.
 
 ## License
 

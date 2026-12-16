@@ -43,8 +43,6 @@ pub(crate) fn router(
     Router::new()
         .route("/", get(index))
         .route("/area-capture.js", get(area_capture_js))
-        .route("/design", get(design))
-        .route("/design/logos", get(logos))
         .route("/favicon.svg", get(favicon))
         .route("/assets/{*path}", get(asset))
         .route("/api/status", get(status))
@@ -154,14 +152,6 @@ async fn index() -> impl IntoResponse {
     html(include_str!("dashboard.html"))
 }
 
-async fn design() -> impl IntoResponse {
-    html(include_str!("design.html"))
-}
-
-async fn logos() -> impl IntoResponse {
-    html(include_str!("logos.html"))
-}
-
 async fn favicon() -> impl IntoResponse {
     svg(ACTIVE_FAVICON_SVG)
 }
@@ -180,19 +170,15 @@ fn html(body: &'static str) -> impl IntoResponse {
     )
 }
 
-// ACTIVE LOGO. To swap, point both lines at option-2 or option-3.
-const ACTIVE_MARK_SVG: &str = include_str!("assets/logos/option-1-mark.svg");
-const ACTIVE_FAVICON_SVG: &str = include_str!("assets/logos/option-1-favicon.svg");
+// ACTIVE LOGO. Option 3: one block becomes three bars.
+const ACTIVE_MARK_SVG: &str = include_str!("assets/logos/option-3-mark.svg");
+const ACTIVE_FAVICON_SVG: &str = include_str!("assets/logos/option-3-favicon.svg");
 
 fn asset_response(path: &str) -> Response {
     match path {
         "tokens.css" => css(include_str!("assets/tokens.css")),
         "components.css" => css(include_str!("assets/components.css")),
         "logo.svg" => svg(ACTIVE_MARK_SVG),
-        "logos/option-1.svg" => svg(include_str!("assets/logos/option-1.svg")),
-        "logos/option-1-mark.svg" => svg(include_str!("assets/logos/option-1-mark.svg")),
-        "logos/option-2.svg" => svg(include_str!("assets/logos/option-2.svg")),
-        "logos/option-2-mark.svg" => svg(include_str!("assets/logos/option-2-mark.svg")),
         "logos/option-3.svg" => svg(include_str!("assets/logos/option-3.svg")),
         "logos/option-3-mark.svg" => svg(include_str!("assets/logos/option-3-mark.svg")),
         "fonts/geist-sans-400.woff2" => font(include_bytes!("assets/fonts/geist-sans-400.woff2")),
@@ -580,11 +566,14 @@ mod tests {
         assert!(page.contains("/assets/components.css"));
         assert!(page.contains("/favicon.svg"));
         assert!(page.contains("class=\"sb-app\""));
+        assert!(page.contains("Stream Bot"));
+        assert!(page.contains(">Go live<"));
+        assert!(page.contains("id=\"cam-btn\""));
+        assert!(page.contains("id=\"live-start\""));
+        assert!(page.contains("id=\"area-btn\""));
         assert!(!page.contains("a.rtmps.youtube.com"));
-        let design = include_str!("design.html");
-        assert!(design.contains("Go live"));
-        assert!(design.contains("sb-preview"));
-        assert!(design.contains("sb-pill-live"));
+        let mark = include_str!("assets/logos/option-3-mark.svg");
+        assert!(mark.contains("Stream Bot"));
         let license = include_str!("assets/fonts/OFL.txt");
         assert!(license.contains("SIL Open Font License"));
         assert_eq!(asset_response("tokens.css").status(), StatusCode::OK);
@@ -602,6 +591,14 @@ mod tests {
         assert_eq!(
             asset_response("missing.css").status(),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            asset_response("logos/option-1-mark.svg").status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            asset_response("logos/option-3-mark.svg").status(),
+            StatusCode::OK
         );
     }
 
