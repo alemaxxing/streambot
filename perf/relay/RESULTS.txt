@@ -1,0 +1,52 @@
+Relay hot-path baseline. SHA 50961aeecbae5f8288c02cffb035620f530bff81.
+Binary: cargo build --release, rustc 1.100.1 (20ddd0171 2026-11-25).
+No [profile.release] in Cargo.toml, so defaults: opt-level=3, lto=off, codegen-units=16, panic=unwind, system allocator.
+Host: 4 x Intel Xeon @ 2400 MHz, nproc=4. Recorded at start: uptime 0 min, load 0.00. Suite ran on that boot.
+perf_event_paranoid=2. perf record via sudo /usr/lib/linux-tools-6.8.0-155/perf (kernel is 6.12.115+, symbols in kernel are addresses).
+
+Method. One pattern file, encoded once: testsrc2 1920x1080@30 + sine 48 kHz, libx264 veryfast, 6000k maxrate, -g 60 -keyint_min 60 -sc_threshold 0, aac 128k. Each sample replays it with ffmpeg -re -c copy for 14s into rtmp://127.0.0.1:<port>/live/live. Sinks are ffmpeg -listen 1 -c copy. Destinations are added with POST /api/destinations. Ordering: for rep in 1..5: for N in 1,3,10,25. A CPU/RSS sample is the 8.0s window starting 2.0s after every destination reports live. CPU is the sum of /proc/<pid>/task/*/schedstat on-CPU nanoseconds over wall time, not tick-quantized utime. Profile and strace and the malloc preload are separate runs and are not the CPU median.
+
+Happy path, 5 runs, every sink. Video packets 422, audio 656-657, sink spread 0, decode rc 0, "dropping" lines 0, timeouts 0. Ingest meter ~5.94-5.98 Mbps. ffprobe: h264 1920x1080, nominal 6 Mbps. Parser: publisher chunk size 4096, video payload median 23809 bytes, 8 keyframes (GOP 60).
+
+CPU % of one core, median (min..max):
+  N=1   0.228 (0.210..0.258)   RSS 6976 KiB (6940..7172)   one tokio-rt-worker
+  N=3   0.602 (0.581..0.699)   RSS 7768 KiB (7456..7896)   spread across 4 workers
+  N=10  1.234 (1.160..1.534)   RSS 8044 KiB (7852..8180)
+  N=25  2.225 (2.130..2.245)   RSS 8860 KiB (8808..8980)   ~0.55% on each of 4 workers
+RSS high-water equals the window median, and malloc count equals free count, so the heap is not growing during the window. Per extra destination: ~0.083 core-percent and ~79 KiB RSS.
+Sanity: 2.225% of 2.4 GHz is 5.34e7 cycles/s. 26 streams at 5.94 Mbps is 1.93e7 bytes/s. 2.8 cycles/byte. Host busy during the window stayed under 1% (jiffy-coarse). The box was not the limiter.
+
+Latency, ingest TCP completion to sink TCP completion, same pcap clock. One sample is the median across sinks of each sink's per-frame median, for frames 2s..10s after the first video frame. 240 matched frames per sink (8s * 30). N=10 rep 1 captured 9 of 10 sinks; the other four runs captured all 10.
+  N=1   median 0.0269 ms (0.0254..0.0274)   p95 0.0485 ms   max 0.078 ms
+  N=3   median 0.0533 ms (0.0515..0.0632)   p95 0.0847 ms   max 0.142 ms
+  N=10  median 0.102  ms (0.0813..0.109)    p95 0.176  ms   max 0.370 ms
+Limiter: scheduling plus one serialize and one sendto. Not a queue. N=25 was not captured.
+
+Syscalls, strace -c -f for 5s, 5 runs. Counts, not the strace timings (ptrace inflates those). Media path is sendto, one per RTMP message per destination. No writev. No brk/mmap in the steady window (glibc tcache). /proc/pid/io syscw does not count sendto.
+  N=1   sendto 384   recvfrom 738   epoll_wait 598   futex 0     write 4
+  N=10  sendto 3840  recvfrom 765   epoll_wait 640   futex ~1797 write 40
+  N=25  sendto 9617  recvfrom 813   epoll_wait 709   futex ~1862 write 101
+  (ranges: N=25 sendto 9600..9625, futex 1850..1871)
+77 messages/s/dest * 5s * N matches sendto (384, 3840, 9617). Futex does not scale from N=10 to N=25, so it is not a per-destination lock; ptrace stopping the workers is the likely source. Untraced perf does not show futex as the hot path.
+
+Allocations, LD_PRELOAD counter, diff across the same 8s window, 5 runs. Not the CPU binary.
+  N=1   malloc 3580  realloc 749  bytes 1.998e7  b64k 500  b16k 490
+  N=10  malloc 9392  realloc 808  bytes 7.518e7  b64k 2670 b16k 501
+  N=25  malloc 19113 realloc 898  bytes 1.672e8  b64k 6284 b16k 515
+b16k stays flat (ingest reassembly). b64k grows by 241 per extra destination per window, and the window holds ~240 video frames: one 16-64 KiB alloc per video frame per destination. malloc grows by ~647 per destination, and the window holds ~615 audio+video messages: one alloc per message per destination. free==malloc. bytes_malloc at N=25 is 155 MB, which is 25 * ~6 Mbit * 8s.
+
+Profile, one run, N=25, 8s, 997 Hz, 196 task-clock samples (matches ~2.5% CPU). Largest self bucket is a kernel send path, 15.8% of samples (31), stack:
+  __send <- mio TcpStream::write <- tokio poll_write_priv <- timeout WriteAll
+  <- streambot::relay::write_all <- write_media <- forward
+Next self hits: write_all 2.6%, SlidingBytes::add 2.0%, broadcast recv 1.5%, malloc 1.0%, ChunkDeserializer::get_next_message 1.0%, ChunkSerializer::serialize 0.5%, bytes shared_clone/shared_drop. No single userspace function owns the CPU.
+
+Isolation. 4 sinks, 5 runs. Control: 422/422/422/422, 0 timeouts, 0 drop logs.
+Pause: TCP_WINDOW_CLAMP 16384 on the sink socket, then read() sleeps 8s after ~200 KB. Result, 5/5 identical: healthy sinks 422, slow sink 43, exactly one "destination write timed out", zero "dropping to the next keyframe". The 43-frame file is a continuous prefix (no PTS gap over 0.5s) and ffmpeg -f null exits 0. The other sinks match the control. A 2.5 KB/s reader never finished the RTMP handshake (no file, no timeout); the other three sinks still recorded 422. That case is not a media-path stall.
+
+Code the numbers sit on:
+  session.rs:9 DEST_BUFFER 256, push never waits
+  relay.rs:21 WRITE_TIMEOUT 5s; relay.rs:408 Lagged drops to the next keyframe; relay.rs:659 write_all applies the timeout
+  relay.rs:646 payload.clone() is Bytes; kodecs chunk_io/serializer.rs:106 then copies into a new Vec. Outbound chunk size 4096 (client/config.rs:30)
+  relay.rs:281 and ingest.rs:57 set TCP_NODELAY. This ss does not print the flag even when getsockopt says it is on. Pcap audio segments are ~350 bytes, so Nagle is not merging them.
+  relay.rs:362 writer is a tokio Mutex held by one task
+  main.rs:49 runtime is multi-thread, enable_all, default worker count
