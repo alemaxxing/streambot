@@ -560,6 +560,12 @@ mod tests {
         assert!(page.contains("class=\"sb-app\""));
         assert!(page.contains("Stream Bot"));
         assert!(page.contains(">Go live<"));
+        assert!(page.contains(">Pause sending<"));
+        assert!(page.contains("Resume sending"));
+        assert!(page.contains("Disconnected from Stream Bot. Retrying…"));
+        assert!(page.contains("Live on "));
+        assert!(page.contains("Set OBS to H.264, keyframe every 2s, no B-frames."));
+        assert!(!page.contains("id=\"relay-state\""));
         assert!(page.contains("id=\"cam-btn\""));
         assert!(page.contains("id=\"live-start\""));
         assert!(page.contains("id=\"area-btn\""));

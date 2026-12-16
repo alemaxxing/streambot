@@ -75,6 +75,33 @@ body.sb-sheet ::selection {
   min-width: 0;
 }
 
+.sb-rates {
+  margin: 0;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+body.sb-app .sb-header-meta #live-badge {
+  min-width: 0;
+  height: auto;
+  min-height: 24px;
+  padding: 3px 10px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+body.sb-app .sb-header-meta #live-badge.sb-pill-sentence {
+  white-space: normal;
+  max-width: 16rem;
+  line-height: 1.3;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
 .sb-ingest {
   display: flex;
   align-items: center;
@@ -682,8 +709,16 @@ body.sb-app h1.sb-brand {
 
 body.sb-app .sb-header p,
 body.sb-app .sb-card-head p,
-body.sb-app .sb-relay {
+body.sb-app .sb-relay,
+body.sb-app #ingest {
   margin: 0;
+}
+
+body.sb-app #ingest:not([hidden]) {
+  margin: 0 0 var(--space-4);
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  white-space: normal;
 }
 
 body.sb-app .sb-card + .sb-card {
