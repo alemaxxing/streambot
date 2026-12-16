@@ -15,13 +15,16 @@
     <h1 class="sb-brand"><svg class="sb-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false"><rect x="2" y="12" width="8.5" height="8" rx="2" fill="currentColor"/><rect x="14.5" y="3.25" width="15.5" height="5.2" rx="1.6" fill="currentColor"/><rect x="14.5" y="13.4" width="15.5" height="5.2" rx="1.6" fill="currentColor"/><rect x="14.5" y="23.55" width="15.5" height="5.2" rx="1.6" fill="currentColor"/></svg><span class="sb-wordmark">Stream Bot</span></h1>
     <div class="sb-header-meta">
       <p id="rates" class="sb-rates">Out 0.0 Mbps</p>
-      <span id="live-badge" class="sb-pill" role="status">Ready</span>
+      <span id="live-badge" class="sb-pill">Ready</span>
     </div>
   </header>
+  <p id="announcer" class="sb-sr" aria-live="polite"></p>
+  <main>
   <p id="ingest" class="sb-ingest" hidden></p>
   <p id="note" class="sb-note" role="alert"></p>
   <p id="token-row" class="sb-token" hidden>
-    <input id="token" class="sb-field" type="password" placeholder="Dashboard token" autocomplete="off">
+    <label class="sb-token-label" for="token">Dashboard token</label>
+    <input id="token" class="sb-field" type="password" autocomplete="off">
     <button type="button" id="save-token" class="sb-btn">Save token</button>
   </p>
 
@@ -45,7 +48,7 @@
       <div class="sb-obs-row">
         <span class="sb-obs-label">Stream key</span>
         <code id="obs-key" class="sb-mono"></code>
-        <button type="button" id="obs-show-key" class="sb-btn sb-btn-sm" hidden>Show</button>
+        <button type="button" id="obs-show-key" class="sb-btn sb-btn-sm" hidden aria-pressed="false">Show</button>
         <button type="button" id="obs-copy-key" class="sb-btn sb-btn-sm">Copy</button>
       </div>
       <p id="obs-key-note" class="sb-obs-note" hidden>A stream key is required.</p>
@@ -68,10 +71,28 @@
           <video id="preview" autoplay muted playsinline></video>
         </div>
       </div>
+      <div id="area-fallback" class="sb-area-fallback" hidden>
+        <p id="area-fallback-label">Crop in pixels. Arrow keys nudge a value. Leave width and height blank for the full frame.</p>
+        <div class="sb-area-fields">
+          <label class="sb-field-label" for="area-x">Left
+            <input id="area-x" class="sb-field" type="number" min="0" step="2" inputmode="numeric">
+          </label>
+          <label class="sb-field-label" for="area-y">Top
+            <input id="area-y" class="sb-field" type="number" min="0" step="2" inputmode="numeric">
+          </label>
+          <label class="sb-field-label" for="area-w">Width
+            <input id="area-w" class="sb-field" type="number" min="0" step="2" inputmode="numeric">
+          </label>
+          <label class="sb-field-label" for="area-h">Height
+            <input id="area-h" class="sb-field" type="number" min="0" step="2" inputmode="numeric">
+          </label>
+        </div>
+      </div>
       <div class="sb-go" id="go-row">
-        <button type="button" id="live-start" class="sb-btn sb-btn-primary" disabled>Go live</button>
+        <button type="button" id="live-start" class="sb-btn sb-btn-primary" disabled aria-describedby="live-why">Go live</button>
         <p id="live-why">Pick a camera or screen first.</p>
         <button type="button" id="live-stop" class="sb-btn sb-btn-danger" disabled>Stop</button>
+        <button type="button" id="capture-cancel" class="sb-btn" hidden>Cancel</button>
       </div>
       <p id="live-note"></p>
     </div>
@@ -99,9 +120,10 @@
         <span id="server" class="sb-server" hidden></span>
       </label>
       <div class="sb-field-label">
-        <span>Stream key</span>
+        <label for="key">Stream key</label>
         <span class="sb-key-line">
-          <input id="key" class="sb-field" required type="password" placeholder="Stream key" autocomplete="off" aria-label="Stream key">
+          <input id="key" class="sb-field" required type="password" placeholder="Stream key" autocomplete="off">
+          <button type="button" id="key-show" class="sb-btn sb-btn-sm" aria-pressed="false" aria-label="Show stream key">Show</button>
           <a id="key-link" href="https://support.google.com/youtube/answer/2907883" target="_blank" rel="noopener noreferrer">Get stream key</a>
         </span>
       </div>
@@ -111,6 +133,7 @@
     </form>
     <ul id="rows" class="sb-dests"></ul>
   </section>
+  </main>
 </div>
 <script>
 let token = sessionStorage.getItem("streambot-token") || "";
@@ -196,6 +219,34 @@ function stateText(dest, relaying) {
   return dest.state;
 }
 
+function destErrorText(raw, name) {
+  const text = raw || "";
+  const lower = text.toLowerCase();
+  if (!text) return "";
+  if (lower.indexOf("docs.rs") >= 0 || lower.indexOf("rustls") >= 0 || lower.indexOf("close_notify") >= 0) {
+    return "Couldn't make a secure connection to " + (name || "the server") + ". Check the server URL and your network.";
+  }
+  return text;
+}
+
+let announced = "";
+
+function announce(status) {
+  const overall = overallStatus(status);
+  const parts = [overall.text];
+  (status.destinations || []).forEach(function (dest) {
+    let line = dest.name + ", " + stateText(dest, status.relaying);
+    const problem = destErrorText(dest.last_error || "", dest.name);
+    if (problem) line += ". " + problem;
+    parts.push(line);
+  });
+  const text = parts.join(". ");
+  if (text === announced) return;
+  announced = text;
+  const el = document.getElementById("announcer");
+  if (el) el.textContent = text;
+}
+
 async function api(path, opts) {
   opts = opts || {};
   const headers = { accept: "application/json" };
@@ -268,6 +319,7 @@ function buildRows(status) {
     toggle.type = "button";
     toggle.className = "toggle";
     toggle.id = "dest-" + dest.id + "-toggle";
+    toggle.setAttribute("aria-label", "Turn off " + dest.name);
     toggle.addEventListener("click", function () {
       api("/api/destinations/" + dest.id + "/enabled", {
         method: "POST",
@@ -279,6 +331,7 @@ function buildRows(status) {
     remove.className = "remove";
     remove.id = "dest-" + dest.id + "-remove";
     remove.textContent = "Remove";
+    remove.setAttribute("aria-label", "Remove " + dest.name);
     remove.addEventListener("click", function () {
       api("/api/destinations/" + dest.id, { method: "DELETE" }).catch(showError);
     });
@@ -338,13 +391,34 @@ function paint(status) {
     const rate = row.querySelector(".sb-bitrate");
     rate.textContent = sending ? formatLiveBitrate(dest.bitrate) : "\u2014";
     rate.classList.toggle("is-live", sending);
-    row.querySelector(".sb-dest-error").textContent = dest.last_error || "";
+    const rawError = dest.last_error || "";
+    const errorEl = row.querySelector(".sb-dest-error");
+    if (errorEl.dataset.raw !== rawError) {
+      errorEl.dataset.raw = rawError;
+      const explained = destErrorText(rawError, dest.name);
+      errorEl.replaceChildren();
+      if (explained) {
+        const sentence = document.createElement("span");
+        sentence.textContent = explained;
+        errorEl.append(sentence);
+        if (rawError !== explained) {
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.textContent = "Details";
+          const rawLine = document.createElement("p");
+          rawLine.textContent = rawError;
+          details.append(summary, rawLine);
+          errorEl.append(details);
+        }
+      }
+    }
     const toggle = row.querySelector(".toggle");
     toggle.dataset.enabled = dest.enabled ? "1" : "0";
     toggle.textContent = dest.enabled ? "Disable" : "Enable";
     toggle.setAttribute("aria-label", (dest.enabled ? "Turn off " : "Turn on ") + dest.name);
     row.querySelector(".remove").setAttribute("aria-label", "Remove " + dest.name);
   });
+  announce(status);
 }
 
 function showError(err) {
@@ -514,11 +588,63 @@ document.getElementById("save-token").addEventListener("click", function () {
 
 let live = { stream: null, ctx: null, mic: null, pc: null, area: false, cropped: null };
 let areaPicker = null;
+let captureAbort = null;
 let sawBrowser = false;
 window.__streambotLive = "down";
 
 function liveNote(text) {
   document.getElementById("live-note").textContent = text || "";
+}
+
+function moveFocus(el) {
+  if (!el || el.disabled) return;
+  el.focus();
+  const again = function () {
+    const active = document.activeElement;
+    if (!el.disabled && (!active || active === document.body || active === document.documentElement)) {
+      el.focus();
+    }
+  };
+  document.addEventListener("keyup", again, { once: true });
+  setTimeout(again, 0);
+}
+
+function setCancel(on) {
+  document.getElementById("capture-cancel").hidden = !on;
+}
+
+function captureSignal() {
+  if (captureAbort) captureAbort.abort();
+  captureAbort = typeof AbortController === "function" ? new AbortController() : null;
+  return captureAbort ? captureAbort.signal : null;
+}
+
+function mediaMessage(err, kind) {
+  if (!err || err.name === "AbortError") return "";
+  if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+    if (kind === "screen" || kind === "area") {
+      return "Screen sharing blocked. Allow it in your browser's site settings, then try again.";
+    }
+    if (kind === "microphone") {
+      return "Microphone blocked. Allow it in your browser's site settings, then try again.";
+    }
+    return "Camera blocked. Allow it in your browser's site settings, then try again.";
+  }
+  return err.message || (kind + " failed");
+}
+
+function areaOverride() {
+  const box = document.getElementById("area-fallback");
+  if (!box || box.hidden) return null;
+  const width = Number(document.getElementById("area-w").value);
+  const height = Number(document.getElementById("area-h").value);
+  if (!(width >= 2) || !(height >= 2)) return null;
+  return {
+    x: Math.max(0, Number(document.getElementById("area-x").value) || 0),
+    y: Math.max(0, Number(document.getElementById("area-y").value) || 0),
+    width: width,
+    height: height
+  };
 }
 
 function setGoEnabled(enabled) {
@@ -595,6 +721,7 @@ function selectSource(id) {
     button.classList.toggle("is-selected", on);
     button.setAttribute("aria-pressed", on ? "true" : "false");
   });
+  document.getElementById("area-fallback").hidden = id !== "area-btn";
 }
 
 function showBrowser() {
@@ -708,6 +835,7 @@ async function stopBroadcast() {
   document.getElementById("live-stop").disabled = true;
   window.__streambotLive = "down";
   setGoEnabled(!!live.stream);
+  if (live.area && live.stream) setCancel(true);
 }
 
 function setPreview(stream) {
@@ -777,29 +905,46 @@ async function useCamera() {
   showBrowser();
   await stopBroadcast();
   stopPreview();
+  setCancel(true);
   const audio = document.getElementById("mic-on").checked ? deviceConstraint("mic-device") : false;
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: videoConstraint("cam-device"),
-    audio: audio
-  });
+  const video = videoConstraint("cam-device");
+  const signal = captureSignal();
+  const constraints = { video: video, audio: audio };
+  if (signal) constraints.signal = signal;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+  } finally {
+    setCancel(false);
+  }
   if (stream.getAudioTracks()[0]) live.mic = stream.getAudioTracks()[0];
   live.kind = "camera";
   setPreview(stream);
   selectSource("cam-btn");
   await fillDevices();
   liveNote("");
+  const start = document.getElementById("live-start");
+  moveFocus(start && !start.disabled ? start : document.getElementById("cam-device"));
 }
 
 async function captureDisplay() {
   if (!window.isSecureContext) {
     throw new Error("open this page on http://127.0.0.1 or http://localhost");
   }
+  const signal = captureSignal();
+  const withAudio = { video: displayVideo(), audio: true };
+  const silent = { video: displayVideo(), audio: false };
+  if (signal) {
+    withAudio.signal = signal;
+    silent.signal = signal;
+  }
   try {
-    return await navigator.mediaDevices.getDisplayMedia({ video: displayVideo(), audio: true });
+    return await navigator.mediaDevices.getDisplayMedia(withAudio);
   } catch (err) {
     const name = err && err.name;
-    if (name === "NotSupportedError" || name === "NotAllowedError" || name === "AbortError") {
-      return navigator.mediaDevices.getDisplayMedia({ video: displayVideo(), audio: false });
+    if (name === "AbortError") throw err;
+    if (name === "NotSupportedError" || name === "NotAllowedError") {
+      return navigator.mediaDevices.getDisplayMedia(silent);
     }
     throw err;
   }
@@ -815,7 +960,8 @@ async function previewDisplay(display) {
       const mic = await openMic();
       if (mic) pieces.push(mic);
     } catch (err) {
-      liveNote(err.message || "microphone was not available");
+      const micMsg = mediaMessage(err, "microphone");
+      if (micMsg) liveNote(micMsg);
     }
   }
   const stream = new MediaStream();
@@ -829,7 +975,12 @@ async function useScreen() {
   showBrowser();
   await stopBroadcast();
   stopPreview();
-  await previewDisplay(await captureDisplay());
+  setCancel(true);
+  try {
+    await previewDisplay(await captureDisplay());
+  } finally {
+    setCancel(false);
+  }
   live.kind = "screen";
   selectSource("screen-btn");
   liveNote("");
@@ -839,6 +990,7 @@ async function useArea() {
   showBrowser();
   await stopBroadcast();
   stopPreview();
+  setCancel(true);
   await previewDisplay(await captureDisplay());
   const mod = await import("/area-capture.js");
   const preview = document.getElementById("preview");
@@ -916,14 +1068,15 @@ async function goLive() {
       if (mic && audio && audio !== mic) audio = mixAudio([audio, mic]);
       else if (mic) audio = mic;
     } catch (err) {
-      liveNote(err.message || "microphone was not available");
+      const micMsg = mediaMessage(err, "microphone");
+      if (micMsg) liveNote(micMsg);
     }
   }
   if (live.mic) live.mic.enabled = document.getElementById("mic-on").checked;
   if (!audio) audio = await silentAudioTrack();
   if (live.area) {
     const mod = await import("/area-capture.js");
-    const rect = areaPicker ? areaPicker.rect() : null;
+    const rect = areaOverride() || (areaPicker ? areaPicker.rect() : null);
     const source = new MediaStream();
     source.addTrack(video);
     if (audio) source.addTrack(audio);
@@ -994,14 +1147,13 @@ async function goLive() {
   document.getElementById("live-stop").disabled = false;
   window.__streambotLive = "up";
   setGoEnabled(false);
+  setCancel(false);
   liveNote("");
+  moveFocus(document.getElementById("live-stop"));
 }
 
 document.getElementById("allow-media").addEventListener("click", function () {
-  useCamera().catch(function (err) {
-    window.__streambotLive = "error";
-    liveNote(err.message || "camera failed");
-  });
+  useCamera().catch(function (err) { failMedia(err, "camera"); });
 });
 
 document.getElementById("obs-btn").addEventListener("click", function () {
@@ -1039,37 +1191,60 @@ document.getElementById("obs-show-key").addEventListener("click", function () {
     shownKey = false;
     document.getElementById("obs-key").textContent = "••••••••";
     button.textContent = "Show";
+    button.setAttribute("aria-pressed", "false");
     return;
   }
   ingestKeyText().then(function (key) {
     shownKey = true;
     document.getElementById("obs-key").textContent = key;
     button.textContent = "Hide";
+    button.setAttribute("aria-pressed", "true");
   }).catch(function (err) {
     liveNote(err.message || "could not show the stream key");
   });
 });
 
+function failMedia(err, kind) {
+  if (!err || err.name === "AbortError") return;
+  const msg = mediaMessage(err, kind);
+  window.__streambotLive = "error";
+  if (kind === "screen" || kind === "area") window.__screenError = msg;
+  if (kind === "area") setCancel(false);
+  if (msg) liveNote(msg);
+}
+
 document.getElementById("cam-btn").addEventListener("click", function () {
-  useCamera().catch(function (err) {
-    window.__streambotLive = "error";
-    liveNote(err.message || "camera failed");
-  });
+  useCamera().catch(function (err) { failMedia(err, "camera"); });
 });
 
 document.getElementById("screen-btn").addEventListener("click", function () {
-  useScreen().catch(function (err) {
-    window.__screenError = err.message || String(err);
-    window.__streambotLive = "error";
-    liveNote(window.__screenError);
-  });
+  useScreen().catch(function (err) { failMedia(err, "screen"); });
 });
 
 document.getElementById("area-btn").addEventListener("click", function () {
-  useArea().catch(function (err) {
-    window.__streambotLive = "error";
-    liveNote(err.message || "area capture failed");
-  });
+  useArea().catch(function (err) { failMedia(err, "area"); });
+});
+
+document.getElementById("key-show").addEventListener("click", function () {
+  const input = document.getElementById("key");
+  const shown = input.type === "text";
+  input.type = shown ? "password" : "text";
+  this.textContent = shown ? "Show" : "Hide";
+  this.setAttribute("aria-pressed", shown ? "false" : "true");
+  this.setAttribute("aria-label", (shown ? "Show" : "Hide") + " stream key");
+});
+
+document.getElementById("capture-cancel").addEventListener("click", function () {
+  if (captureAbort) {
+    const ctrl = captureAbort;
+    captureAbort = null;
+    ctrl.abort();
+  }
+  stopPreview();
+  selectSource("");
+  setCancel(false);
+  liveNote("");
+  moveFocus(document.getElementById("cam-btn"));
 });
 
 document.getElementById("mic-on").addEventListener("change", function () {
@@ -1079,12 +1254,16 @@ document.getElementById("mic-on").addEventListener("change", function () {
 document.getElementById("live-start").addEventListener("click", function () {
   goLive().catch(function (err) {
     window.__streambotLive = "error";
-    liveNote(err.message || "start failed");
+    const msg = mediaMessage(err, "camera");
+    liveNote(msg || err.message || "start failed");
   });
 });
 
 document.getElementById("live-stop").addEventListener("click", function () {
-  stopBroadcast().catch(function (err) { liveNote(err.message); });
+  stopBroadcast().then(function () {
+    const start = document.getElementById("live-start");
+    moveFocus(start && !start.disabled ? start : document.getElementById("cam-btn"));
+  }).catch(function (err) { liveNote(err.message); });
 });
 
 if (!window.isSecureContext) {

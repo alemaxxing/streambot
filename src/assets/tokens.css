@@ -36,14 +36,6 @@
   src: url("/assets/fonts/geist-mono-400.woff2") format("woff2");
 }
 
-@font-face {
-  font-family: "Geist Mono";
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: url("/assets/fonts/geist-mono-500.woff2") format("woff2");
-}
-
 :root {
   --bg: #090909;
   --bg-elev: #101010;
@@ -71,6 +63,12 @@
   --text-base: 0.9375rem;
   --text-md: 1.0625rem;
   --text-lg: 1.125rem;
+  --text-hover: #e6e6e6;
+  --bg-selected: #2a2a2a;
+  --line-selected: rgba(255, 255, 255, 0.55);
+  --track-tight: -0.04em;
+  --track-meta: 0.04em;
+  --control: 36px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;

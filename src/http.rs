@@ -252,7 +252,6 @@ fn asset_response(path: &str) -> Response {
         "fonts/geist-sans-500.woff2" => font(include_bytes!("assets/fonts/geist-sans-500.woff2")),
         "fonts/geist-sans-600.woff2" => font(include_bytes!("assets/fonts/geist-sans-600.woff2")),
         "fonts/geist-mono-400.woff2" => font(include_bytes!("assets/fonts/geist-mono-400.woff2")),
-        "fonts/geist-mono-500.woff2" => font(include_bytes!("assets/fonts/geist-mono-500.woff2")),
         "fonts/OFL.txt" => text(include_str!("assets/fonts/OFL.txt")),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
