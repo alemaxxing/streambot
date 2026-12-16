@@ -360,18 +360,23 @@ where
     W: AsyncWrite + Unpin,
 {
     let writer = Arc::new(Mutex::new(writer));
+    let mut pace = Pace::new(first_key.timestamp);
+    let mut stats = OutStats::default();
+    let mut last_video = u32::MAX;
+    let mut last_audio = u32::MAX;
     {
         let mut writer = writer.lock().await;
         send_prelude(&mut *writer, &mut session, weak, meter).await?;
-        write_media(&mut *writer, &mut session, &first_key, meter).await?;
+        let packet = pace.stamp(first_key);
+        let _ = keep_timestamp(&mut last_video, &mut last_audio, &packet);
+        stats.note_video(&packet);
+        write_media(&mut *writer, &mut session, &packet, meter).await?;
     }
     mark_live(state, meter);
     log_state(dest, state, sink);
     let mut buf = vec![0u8; 16 * 1024];
     let mut need_keyframe = false;
     let mut asked = false;
-    let mut stats = OutStats::default();
-    stats.note_video(&first_key);
     loop {
         tokio::select! {
             biased;
@@ -389,29 +394,68 @@ where
             incoming = packets.recv() => {
                 match incoming {
                     Ok(packet) => {
-                        if need_keyframe && !starts_at_keyframe(&packet) {
+                        // A backlog is not flushed. Video resumes on the next IDR and audio
+                        // older than that cut is dropped, then both continue at 1x.
+                        // Packets from before the cut share one output timestamp if stamped.
+                        if packet.timestamp < pace.input {
+                            continue;
+                        }
+                        let late = pace.behind(packet.timestamp, Instant::now());
+                        let video_key = starts_at_keyframe(&packet);
+                        if (need_keyframe || late) && packet.kind == MediaKind::Video && !video_key {
                             if !asked {
                                 ask_keyframe(weak);
                                 asked = true;
                             }
+                            need_keyframe = true;
                             continue;
                         }
+                        if (need_keyframe || late) && packet.kind == MediaKind::Audio {
+                            continue;
+                        }
+                        if video_key && (need_keyframe || late) {
+                            pace.cut_to(packet.timestamp, Instant::now());
+                        }
+                        let delay = pace.delay(packet.timestamp, Instant::now());
+                        if delay > Duration::from_secs(1) {
+                            pace.cut_to(packet.timestamp, Instant::now());
+                        } else if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
                         let mut writer = writer.lock().await;
-                        if need_keyframe {
+                        if need_keyframe && starts_at_keyframe(&packet) {
                             send_prelude(&mut *writer, &mut session, weak, meter).await?;
                             need_keyframe = false;
                             asked = false;
                         }
-                        write_media(&mut *writer, &mut session, &packet, meter).await?;
+                        let packet = pace.stamp(packet);
+                        if !keep_timestamp(&mut last_video, &mut last_audio, &packet) {
+                            continue;
+                        }
                         stats.note_video(&packet);
+                        write_media(&mut *writer, &mut session, &packet, meter).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !need_keyframe {
-                            note(dest, "dropping to the next keyframe");
-                            ask_keyframe(weak);
-                            asked = true;
+                        note(dest, "dropping to the next keyframe");
+                        ask_keyframe(weak);
+                        match latest_keyframe(packets) {
+                            Some(key) => {
+                                pace.cut_to(key.timestamp, Instant::now());
+                                let mut writer = writer.lock().await;
+                                send_prelude(&mut *writer, &mut session, weak, meter).await?;
+                                let packet = pace.stamp(key);
+                                if keep_timestamp(&mut last_video, &mut last_audio, &packet) {
+                                    stats.note_video(&packet);
+                                    write_media(&mut *writer, &mut session, &packet, meter).await?;
+                                }
+                                need_keyframe = false;
+                                asked = false;
+                            }
+                            None => {
+                                need_keyframe = true;
+                                asked = true;
+                            }
                         }
-                        need_keyframe = true;
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
@@ -421,6 +465,87 @@ where
             log_state(dest, state, sink);
         }
     }
+}
+
+/// Holds output to the media clock. A catch-up after a stall rebases instead of
+/// flushing several seconds of timestamps in one wall-clock second.
+struct Pace {
+    wall: Instant,
+    input: u32,
+    output: u32,
+}
+
+impl Pace {
+    fn new(ts: u32) -> Self {
+        Self {
+            wall: Instant::now(),
+            input: ts,
+            output: ts,
+        }
+    }
+
+    fn map(&self, ts: u32) -> u32 {
+        self.output.saturating_add(ts.saturating_sub(self.input))
+    }
+
+    fn delay(&self, ts: u32, now: Instant) -> Duration {
+        let delta = u64::from(ts.saturating_sub(self.input));
+        let due = self.wall + Duration::from_millis(delta);
+        due.saturating_duration_since(now)
+    }
+
+    /// The packet's media time is more than 300ms behind the wall clock, so writing
+    /// it now would dump a backlog faster than real time.
+    fn behind(&self, ts: u32, now: Instant) -> bool {
+        let elapsed =
+            u32::try_from(now.saturating_duration_since(self.wall).as_millis()).unwrap_or(u32::MAX);
+        let media = ts.saturating_sub(self.input);
+        elapsed > media.saturating_add(300)
+    }
+
+    fn cut_to(&mut self, ts: u32, now: Instant) {
+        let elapsed =
+            u32::try_from(now.saturating_duration_since(self.wall).as_millis()).unwrap_or(u32::MAX);
+        self.output = self.output.saturating_add(elapsed);
+        self.input = ts;
+        self.wall = now;
+    }
+
+    fn stamp(&self, mut packet: MediaPacket) -> MediaPacket {
+        packet.timestamp = self.map(packet.timestamp);
+        packet
+    }
+}
+
+fn keep_timestamp(last_video: &mut u32, last_audio: &mut u32, packet: &MediaPacket) -> bool {
+    let last = match packet.kind {
+        MediaKind::Video => last_video,
+        MediaKind::Audio => last_audio,
+        MediaKind::Script => return true,
+    };
+    if *last != u32::MAX && packet.timestamp <= *last {
+        return false;
+    }
+    *last = packet.timestamp;
+    true
+}
+
+fn latest_keyframe(packets: &mut broadcast::Receiver<MediaPacket>) -> Option<MediaPacket> {
+    let mut key = None;
+    loop {
+        match packets.try_recv() {
+            Ok(packet) => {
+                if starts_at_keyframe(&packet) {
+                    key = Some(packet);
+                }
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                break
+            }
+        }
+    }
+    key
 }
 
 #[derive(Default)]
@@ -685,6 +810,24 @@ mod tests {
         );
         assert!(!err.contains("super-secret-key"));
         assert!(err.contains("[redacted]"));
+    }
+
+    #[test]
+    fn pace_stays_on_the_clock_and_a_cut_does_not_jump_ahead() {
+        let t0 = Instant::now();
+        let mut pace = Pace::new(0);
+        pace.wall = t0;
+        assert_eq!(pace.map(1000), 1000);
+        assert_eq!(pace.delay(1000, t0), Duration::from_secs(1));
+        assert!(!pace.behind(1800, t0 + Duration::from_secs(2)));
+        assert!(pace.behind(100, t0 + Duration::from_secs(2)));
+        pace.cut_to(8000, t0 + Duration::from_secs(2));
+        assert_eq!(pace.map(8000), 2000);
+        assert_eq!(
+            pace.delay(8033, t0 + Duration::from_secs(2)),
+            Duration::from_millis(33)
+        );
+        assert!(!pace.behind(8033, t0 + Duration::from_secs(2)));
     }
 
     #[tokio::test]
