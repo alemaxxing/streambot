@@ -192,6 +192,43 @@ function fail(message, code) {
     console.log("ingest-bitrate", snap.ingest);
     console.log("dest-bitrate", snap.dests);
   }
+  if (process.env.STREAMBOT_STEADY === "1") {
+    const info = await page.evaluate(async (statusUrl) => {
+      const res = await fetch(statusUrl);
+      const body = res.ok ? await res.json() : {};
+      const ingest = body.ingest || {};
+      const line = document.getElementById("ingest");
+      const video = line ? line.querySelector(".sb-ingest-video") : null;
+      const style = video ? getComputedStyle(video) : null;
+      const pc = window.__streambotPc;
+      let outbound = null;
+      if (pc) {
+        const report = await pc.getStats();
+        report.forEach(function (row) {
+          if (row.type === "outbound-rtp" && row.kind === "video") {
+            outbound = {
+              targetBitrate: row.targetBitrate || 0,
+              qualityLimitationReason: row.qualityLimitationReason || "",
+              frameWidth: row.frameWidth || 0,
+              frameHeight: row.frameHeight || 0,
+              framesPerSecond: row.framesPerSecond || 0,
+            };
+          }
+        });
+      }
+      return {
+        width: ingest.width == null ? null : ingest.width,
+        height: ingest.height == null ? null : ingest.height,
+        fps: ingest.fps == null ? null : ingest.fps,
+        text: video ? video.textContent : "",
+        hidden: !line || !!line.hidden,
+        fontFamily: style ? style.fontFamily : "",
+        fontSize: style ? style.fontSize : "",
+        outbound: outbound,
+      };
+    }, statusUrl);
+    console.log("steady-status", JSON.stringify(info));
+  }
   if (mode === "camera" && peak <= 0) {
     await browser.close();
     fail("ingest bitrate stayed 0", 1);

@@ -99,7 +99,10 @@ curl -sS http://127.0.0.1:8080/api/status \
     "publishing": false,
     "source": null,
     "bitrate": 0,
-    "warnings": []
+    "warnings": [],
+    "width": null,
+    "height": null,
+    "fps": null
   },
   "destinations": [],
   "listen": {
@@ -115,6 +118,8 @@ curl -sS http://127.0.0.1:8080/api/status \
 `relaying` is the relay switch. It starts `true`. `false` means destination tasks are stopped. Ingest still accepts a publisher.
 
 `ingest.publishing` is `true` while a publisher holds the source slot. `ingest.source` is `rtmp`, `browser`, or `null`. `ingest.bitrate` is bits per second over the last 2 seconds of bytes read from the RTMP publisher. It is 0 when nothing is publishing. Browser bytes are not added to this meter.
+
+`ingest.width` and `ingest.height` are the picture size from the latest video sequence header. `ingest.fps` is the video frame rate over the last 2 seconds of frame timestamps. Each is `null` when nothing is publishing, or before that value is known.
 
 `ingest.warnings` is a list of strings. Stream Bot sets it only while the source is `rtmp`, and clears it otherwise. The bytes are still forwarded. The strings are:
 

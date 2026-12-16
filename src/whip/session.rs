@@ -207,7 +207,7 @@ impl Session {
         let Some(mid) = self.video_mid else {
             return;
         };
-        let bps = self.remb_bps.clamp(1_000_000, 4_000_000);
+        let bps = clamp_remb(self.remb_bps);
         if let Some(stream) = self.rtc.direct_api().stream_rx_by_mid(mid, None) {
             stream.request_remb(Bitrate::bps(bps));
         }
@@ -220,7 +220,7 @@ impl Session {
         }
         let elapsed = self.remb_at.elapsed().as_millis().max(1) as u64;
         let rate = self.remb_bytes.saturating_mul(8).saturating_mul(1000) / elapsed;
-        let want = rate.saturating_mul(2).clamp(1_000_000, 4_000_000);
+        let want = clamp_remb(rate.saturating_mul(2));
         self.remb_bps = if self.remb_bytes == 0 {
             self.remb_bps
         } else {
@@ -342,6 +342,9 @@ impl Session {
                     }
                 }
                 for packet in packets {
+                    if packet.kind == crate::session::MediaKind::Video {
+                        self.board.note_video(packet.timestamp, &packet.payload);
+                    }
                     self.fanout.push(packet);
                 }
             }
@@ -366,6 +369,15 @@ impl Session {
     }
 }
 
+/// REMB is a ceiling Chrome treats as available bandwidth. The floor is the
+/// 3.5 Mbps target so a slow first sample cannot pull the encoder down.
+const REMB_FLOOR_BPS: u64 = super::TARGET_VIDEO_BPS;
+const REMB_CEILING_BPS: u64 = 4_000_000;
+
+fn clamp_remb(bps: u64) -> u64 {
+    bps.clamp(REMB_FLOOR_BPS, REMB_CEILING_BPS)
+}
+
 fn send_pli(rtc: &mut Rtc, mid: Mid) -> bool {
     let Some(mut writer) = rtc.writer(mid) else {
         return false;
@@ -381,4 +393,18 @@ fn send_pli(rtc: &mut Rtc, mid: Mid) -> bool {
             .is_ok();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_remb;
+
+    #[test]
+    fn remb_stays_at_the_target_bitrate() {
+        assert_eq!(clamp_remb(0), 3_500_000);
+        assert_eq!(clamp_remb(1_000_000), 3_500_000);
+        assert_eq!(clamp_remb(3_500_000), 3_500_000);
+        assert_eq!(clamp_remb(3_800_000), 3_800_000);
+        assert_eq!(clamp_remb(8_000_000), 4_000_000);
+    }
 }

@@ -347,6 +347,9 @@ impl Conn {
         if self.watch.observe(kind, timestamp.value, &payload) {
             self.board.set_ingest_warnings(self.watch.messages());
         }
+        if kind == MediaKind::Video {
+            self.board.note_video(timestamp.value, &payload);
+        }
         fanout.push(crate::session::MediaPacket {
             kind,
             timestamp: timestamp.value,
