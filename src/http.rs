@@ -1,4 +1,6 @@
-use crate::model::{constant_time_eq, redact_stream_url, scrub, Secret};
+use crate::model::{
+    constant_time_eq, redact_stream_url, scrub, DestId, Destination, Secret, StoredId,
+};
 use crate::presets;
 use crate::status::{Board, RelaySwitch, Snapshot};
 use crate::store::Store;
@@ -26,6 +28,7 @@ struct AppState {
     token: Option<Arc<str>>,
     whip: Arc<WhipHub>,
     listen: ListenInfo,
+    ephemeral: Vec<Destination>,
 }
 
 /// Ingest address the dashboard tells OBS to paste.
@@ -108,6 +111,7 @@ pub(crate) fn router(
     token: Option<String>,
     whip: Arc<WhipHub>,
     listen: ListenInfo,
+    ephemeral: Vec<Destination>,
 ) -> Router {
     let state = AppState {
         store,
@@ -116,6 +120,7 @@ pub(crate) fn router(
         token: token.map(Arc::<str>::from),
         whip,
         listen,
+        ephemeral,
     };
     Router::new()
         .route("/", get(index))
@@ -377,7 +382,8 @@ struct Tick {
 }
 
 fn current(st: &AppState) -> Result<StatusBody, ApiError> {
-    let destinations = st.store.list().map_err(map_store)?;
+    let mut destinations = st.store.list().map_err(map_store)?;
+    destinations.extend(st.ephemeral.iter().cloned());
     Ok(StatusBody {
         snap: st.board.snapshot(&destinations),
         listen: st.listen.body(),
@@ -448,25 +454,41 @@ fn required_url(body: &AddBody, label: &str) -> Result<String, String> {
     }
 }
 
-async fn remove(State(st): State<AppState>, Path(id): Path<u64>) -> Result<StatusCode, ApiError> {
+const CLI_DEST_DENIED: &str = "command-line destinations cannot be changed";
+
+fn stored_route_id(raw: &str) -> Result<StoredId, ApiError> {
+    match DestId::parse_api(raw) {
+        Ok(DestId::Stored(id)) => Ok(id),
+        Ok(DestId::Cli(_)) => Err(ApiError::Conflict(CLI_DEST_DENIED.into())),
+        Err(()) => Err(ApiError::BadPath),
+    }
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = stored_route_id(&id)?;
     st.store.remove(id).map_err(map_store)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_enabled(
     State(st): State<AppState>,
-    Path(id): Path<u64>,
+    Path(id): Path<String>,
     Json(body): Json<EnabledBody>,
 ) -> Result<StatusCode, ApiError> {
+    let id = stored_route_id(&id)?;
     st.store.set_enabled(id, body.enabled).map_err(map_store)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_key(
     State(st): State<AppState>,
-    Path(id): Path<u64>,
+    Path(id): Path<String>,
     Json(body): Json<KeyBody>,
 ) -> Result<StatusCode, ApiError> {
+    let id = stored_route_id(&id)?;
     st.store
         .set_key(id, Secret::new(body.key))
         .map_err(map_store)?;
@@ -527,7 +549,7 @@ async fn set_relay(State(st): State<AppState>, Json(body): Json<RelayBody>) -> J
     })
 }
 
-fn public_dest(dest: &crate::model::Destination) -> PublicDest {
+fn public_dest(dest: &Destination) -> PublicDest {
     PublicDest {
         id: dest.id(),
         name: dest.name().to_string(),
@@ -549,6 +571,8 @@ fn map_store(err: String) -> ApiError {
 
 enum ApiError {
     Bad(String),
+    Conflict(String),
+    BadPath,
     Forbidden(String),
     NotFound(String),
     Store(String),
@@ -558,9 +582,11 @@ impl ApiError {
     fn error(&self) -> &str {
         match self {
             Self::Bad(error)
+            | Self::Conflict(error)
             | Self::Forbidden(error)
             | Self::NotFound(error)
             | Self::Store(error) => error,
+            Self::BadPath => "Invalid URL: destination id must be a number",
         }
     }
 }
@@ -568,11 +594,15 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self {
-            ApiError::Bad(_) => StatusCode::BAD_REQUEST,
+            ApiError::Bad(_) | ApiError::BadPath => StatusCode::BAD_REQUEST,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
+        if matches!(self, ApiError::BadPath) {
+            return (status, self.error().to_string()).into_response();
+        }
         (
             status,
             Json(ErrorBody {
@@ -617,7 +647,7 @@ struct DestList {
 
 #[derive(Serialize)]
 struct PublicDest {
-    id: u64,
+    id: DestId,
     name: String,
     url: String,
     enabled: bool,
@@ -674,6 +704,7 @@ mod tests {
     #[test]
     fn design_assets_are_linked_and_embedded() {
         let page = include_str!("dashboard.html");
+        assert!(page.contains("typeof dest.id === \"string\""));
         assert!(page.contains("id=\"preset\""));
         assert!(page.contains("/assets/tokens.css"));
         assert!(page.contains("/assets/components.css"));
@@ -854,6 +885,7 @@ mod tests {
             None,
             whip,
             ListenInfo::from_bound("127.0.0.1:1935".parse().unwrap(), Some(Secret::new(secret))),
+            Vec::new(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -899,6 +931,111 @@ mod tests {
         .unwrap()
     }
 
+    async fn http_send(addr: &SocketAddr, method: &str, path: &str, body: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut last = String::new();
+            for _ in 0..50 {
+                match tokio::net::TcpStream::connect(*addr).await {
+                    Ok(mut stream) => {
+                        let mut req = format!(
+                            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
+                        );
+                        if !body.is_empty() {
+                            req.push_str("Content-Type: application/json\r\n");
+                            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                        }
+                        req.push_str("\r\n");
+                        req.push_str(body);
+                        stream.write_all(req.as_bytes()).await.unwrap();
+                        let mut buf = Vec::new();
+                        stream.read_to_end(&mut buf).await.unwrap();
+                        return String::from_utf8(buf).unwrap();
+                    }
+                    Err(err) => {
+                        last = err.to_string();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            panic!("{path} did not accept a connection: {last}");
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cli_destination_routes_return_a_clear_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "streambot-cli-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _clean = CleanDir(dir.clone());
+        let store = Arc::new(crate::store::Store::open(&dir).unwrap());
+        let relay = Arc::new(crate::status::RelaySwitch::new());
+        let board = Arc::new(crate::status::Board::new(Arc::clone(&relay)));
+        let slot = crate::source::SourceSlot::new();
+        let (joins, _rx) = tokio::sync::mpsc::channel(1);
+        let whip_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let whip =
+            crate::whip::WhipHub::new(whip_sock, slot, joins, Arc::clone(&board), None).unwrap();
+        let app = router(
+            store,
+            board,
+            relay,
+            None,
+            whip,
+            ListenInfo::from_bound("127.0.0.1:1935".parse().unwrap(), None),
+            Vec::new(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let deleted = http_send(&addr, "DELETE", "/api/destinations/cli-1", "").await;
+        assert!(deleted.contains(" 409 "), "{deleted}");
+        assert!(
+            deleted.contains("command-line destinations cannot be changed"),
+            "{deleted}"
+        );
+        let enabled = http_send(
+            &addr,
+            "POST",
+            "/api/destinations/cli-1/enabled",
+            "{\"enabled\":false}",
+        )
+        .await;
+        assert!(enabled.contains(" 409 "), "{enabled}");
+        assert!(
+            enabled.contains("command-line destinations cannot be changed"),
+            "{enabled}"
+        );
+        let key = http_send(
+            &addr,
+            "POST",
+            "/api/destinations/cli-1/key",
+            "{\"key\":\"abc\"}",
+        )
+        .await;
+        assert!(key.contains(" 409 "), "{key}");
+        assert!(
+            key.contains("command-line destinations cannot be changed"),
+            "{key}"
+        );
+        let bad = http_send(&addr, "DELETE", "/api/destinations/nope", "").await;
+        assert!(bad.contains(" 400 "), "{bad}");
+        assert!(bad.contains("Invalid URL:"), "{bad}");
+        let missing = http_send(&addr, "DELETE", "/api/destinations/9", "").await;
+        assert!(missing.contains(" 404 "), "{missing}");
+        assert!(missing.contains("unknown destination 9"), "{missing}");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn area_capture_route_serves_the_module() {
         let dir = std::env::temp_dir().join(format!(
@@ -926,6 +1063,7 @@ mod tests {
             None,
             whip,
             ListenInfo::from_bound("127.0.0.1:1935".parse().unwrap(), None),
+            Vec::new(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

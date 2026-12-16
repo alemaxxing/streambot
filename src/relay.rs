@@ -1,5 +1,6 @@
 use crate::model::{
-    explain_destination_error, redact_stream_url, scrub, ConnectionState, Destination,
+    explain_destination_error, redact_stream_url, scrub, CliId, ConnectionState, Destination,
+    StoredId,
 };
 use crate::rtmp;
 use crate::session::{is_video_keyframe, is_video_sequence, Fanout, MediaKind, MediaPacket};
@@ -88,8 +89,8 @@ struct Running {
 }
 
 struct Live {
-    stored: HashMap<u64, Running>,
-    ephemeral: Vec<Running>,
+    stored: HashMap<StoredId, Running>,
+    ephemeral: HashMap<CliId, Running>,
     relaying: bool,
 }
 
@@ -97,13 +98,13 @@ impl Live {
     fn new(relaying: bool) -> Self {
         Self {
             stored: HashMap::new(),
-            ephemeral: Vec::new(),
+            ephemeral: HashMap::new(),
             relaying,
         }
     }
 
     fn stop_all(&mut self) {
-        for running in self.ephemeral.drain(..) {
+        for (_, running) in self.ephemeral.drain() {
             running.abort.abort();
         }
         for (_, running) in self.stored.drain() {
@@ -131,9 +132,12 @@ impl Live {
             self.stop_all();
             return Ok(());
         }
-        self.ephemeral.retain(|running| running.alive());
+        self.ephemeral.retain(|_, running| running.alive());
         for dest in ephemeral {
-            if self.ephemeral.iter().any(|running| running.dest == *dest) {
+            let Some(id) = dest.id().as_cli() else {
+                continue;
+            };
+            if self.ephemeral.contains_key(&id) {
                 continue;
             }
             let Some(running) = spawn_dest(
@@ -144,25 +148,25 @@ impl Live {
             ) else {
                 continue;
             };
-            self.ephemeral.push(running);
+            self.ephemeral.insert(id, running);
         }
         self.stored.retain(|_, running| running.alive());
         let desired = store.list()?;
-        let stale: Vec<u64> = self
+        let stale: Vec<StoredId> = self
             .stored
             .iter()
-            .filter_map(
-                |(id, running)| match desired.iter().find(|dest| dest.id() == *id) {
+            .filter_map(|(id, running)| {
+                match desired.iter().find(|dest| dest.stored_id() == Some(*id)) {
                     Some(next) if next.enabled() && next == &running.dest => None,
                     _ => Some(*id),
-                },
-            )
+                }
+            })
             .collect();
         for id in stale {
             let Some(running) = self.stored.remove(&id) else {
                 continue;
             };
-            match desired.iter().find(|dest| dest.id() == id) {
+            match desired.iter().find(|dest| dest.stored_id() == Some(id)) {
                 None => note(&running.dest, "removed"),
                 Some(next) if !next.enabled() => {
                     note(&running.dest, &ConnectionState::Disabled.to_string());
@@ -172,7 +176,10 @@ impl Live {
             running.abort.abort();
         }
         for dest in desired {
-            if !dest.enabled() || self.stored.contains_key(&dest.id()) {
+            let Some(id) = dest.stored_id() else {
+                continue;
+            };
+            if !dest.enabled() || self.stored.contains_key(&id) {
                 continue;
             }
             if let Some(running) = spawn_dest(
@@ -181,7 +188,7 @@ impl Live {
                 sources,
                 Some(Arc::clone(board)),
             ) {
-                self.stored.insert(dest.id(), running);
+                self.stored.insert(id, running);
             }
         }
         Ok(())

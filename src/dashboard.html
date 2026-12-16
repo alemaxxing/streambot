@@ -282,6 +282,10 @@ function pillClass(dest, relaying) {
   return "sb-pill";
 }
 
+function fromCommandLine(dest) {
+  return typeof dest.id === "string";
+}
+
 function buildRows(status) {
   const list = document.getElementById("rows");
   const empty = document.getElementById("dest-empty");
@@ -315,27 +319,29 @@ function buildRows(status) {
     rate.className = "sb-bitrate";
     const actions = document.createElement("div");
     actions.className = "sb-dest-actions";
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "toggle";
-    toggle.id = "dest-" + dest.id + "-toggle";
-    toggle.setAttribute("aria-label", "Turn off " + dest.name);
-    toggle.addEventListener("click", function () {
-      api("/api/destinations/" + dest.id + "/enabled", {
-        method: "POST",
-        body: JSON.stringify({ enabled: toggle.dataset.enabled !== "1" })
-      }).catch(showError);
-    });
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "remove";
-    remove.id = "dest-" + dest.id + "-remove";
-    remove.textContent = "Remove";
-    remove.setAttribute("aria-label", "Remove " + dest.name);
-    remove.addEventListener("click", function () {
-      api("/api/destinations/" + dest.id, { method: "DELETE" }).catch(showError);
-    });
-    actions.append(toggle, remove);
+    if (!fromCommandLine(dest)) {
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "toggle";
+      toggle.id = "dest-" + dest.id + "-toggle";
+      toggle.setAttribute("aria-label", "Turn off " + dest.name);
+      toggle.addEventListener("click", function () {
+        api("/api/destinations/" + dest.id + "/enabled", {
+          method: "POST",
+          body: JSON.stringify({ enabled: toggle.dataset.enabled !== "1" })
+        }).catch(showError);
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "remove";
+      remove.id = "dest-" + dest.id + "-remove";
+      remove.textContent = "Remove";
+      remove.setAttribute("aria-label", "Remove " + dest.name);
+      remove.addEventListener("click", function () {
+        api("/api/destinations/" + dest.id, { method: "DELETE" }).catch(showError);
+      });
+      actions.append(toggle, remove);
+    }
     const error = document.createElement("p");
     error.className = "sb-dest-error";
     row.append(pill, main, rate, actions, error);
@@ -413,10 +419,13 @@ function paint(status) {
       }
     }
     const toggle = row.querySelector(".toggle");
-    toggle.dataset.enabled = dest.enabled ? "1" : "0";
-    toggle.textContent = dest.enabled ? "Disable" : "Enable";
-    toggle.setAttribute("aria-label", (dest.enabled ? "Turn off " : "Turn on ") + dest.name);
-    row.querySelector(".remove").setAttribute("aria-label", "Remove " + dest.name);
+    if (toggle) {
+      toggle.dataset.enabled = dest.enabled ? "1" : "0";
+      toggle.textContent = dest.enabled ? "Disable" : "Enable";
+      toggle.setAttribute("aria-label", (dest.enabled ? "Turn off " : "Turn on ") + dest.name);
+    }
+    const removeBtn = row.querySelector(".remove");
+    if (removeBtn) removeBtn.setAttribute("aria-label", "Remove " + dest.name);
   });
   announce(status);
 }

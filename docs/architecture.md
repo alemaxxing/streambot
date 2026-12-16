@@ -74,7 +74,7 @@ When the publisher disconnects, a live destination holds its RTMP session for up
 
 The relay switch starts on. `POST /api/relay` with `relaying` false aborts every destination task and leaves ingest running. Saved rows then show `disabled` until you turn the relay back on. Disabling one destination stops that task only.
 
-Destinations from `--dest` and `STREAMBOT_DEST` run in this same relay. They are not rows in the store, so the status list does not show them.
+Destinations from `--dest` and `STREAMBOT_DEST` run in this same relay. They are not rows in the store. `GET /api/status` shows them with an id such as `cli-1`. Delete, enable, and key routes refuse that id.
 
 ## Store
 

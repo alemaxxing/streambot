@@ -1,14 +1,7 @@
 use crate::status::Board;
-use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
-/// Who is allowed to push into the fan-out. One of these is active at a time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SourceKind {
-    Rtmp,
-    Browser,
-}
+pub use crate::model::SourceKind;
 
 struct Inner {
     kind: Option<SourceKind>,

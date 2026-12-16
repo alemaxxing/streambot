@@ -31,6 +31,7 @@ shard2=(
   relays_ffmpeg_over_rtmps_and_a_bad_cert_is_a_destination_error
   a_fast_publisher_is_not_forwarded_faster_than_realtime
   a_silent_tls_handshake_errors_and_the_other_destination_stays_live
+  stored_and_cli_destinations_keep_separate_status_rows
 )
 # ~100s, plus the write-stall deadline
 shard3=(

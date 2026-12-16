@@ -1866,7 +1866,9 @@ fn disabling_one_saved_destination_stops_only_that_output() {
     wait_len(&out0, 20_000, Duration::from_secs(20));
     wait_len(&out1, 20_000, Duration::from_secs(5));
 
-    store.set_enabled(first.id(), false).unwrap();
+    store
+        .set_enabled(first.stored_id().unwrap(), false)
+        .unwrap();
     let stalled = wait_quiet(&out0, &mut sink0, Duration::from_secs(8));
     let mid1 = file_len(&out1);
     thread::sleep(Duration::from_secs(2));
@@ -1884,7 +1886,7 @@ fn disabling_one_saved_destination_stops_only_that_output() {
     sink0.stop();
     let restarted = dir.join("sink0-back.flv");
     let mut sink0b = spawn_listening_sink(&dir, "sink0-back.flv", &url0, "40");
-    store.set_enabled(first.id(), true).unwrap();
+    store.set_enabled(first.stored_id().unwrap(), true).unwrap();
     wait_len(&restarted, 20_000, Duration::from_secs(20));
     assert!(
         file_len(&out1) > later1,
@@ -3215,6 +3217,110 @@ fn cli_dest_key_from_the_environment_is_not_in_argv() {
     assert!(
         !data_dir_contains_key(&data, key),
         "environment stream key was written under {}",
+        data.display()
+    );
+}
+
+#[test]
+fn stored_and_cli_destinations_keep_separate_status_rows() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("split-ids");
+    let data = dir.join("data");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let saved_key = "split-saved-key-4c91e0aa77b31f58";
+    let cli_key = "split-cli-key-91aa04e7c3b218d0";
+    let saved_port = free_port();
+    let cli_port = free_port();
+    let ingest = free_port();
+    {
+        let store = Store::open(&data).unwrap();
+        store
+            .add(
+                "saved",
+                &format!("rtmp://127.0.0.1:{saved_port}/live"),
+                Secret::new(saved_key),
+            )
+            .unwrap();
+    }
+    let saved_path = dir.join("saved.flv");
+    let cli_path = dir.join("cli.flv");
+    let saved_url = format!("rtmp://127.0.0.1:{saved_port}/live/{saved_key}");
+    let cli_url = format!("rtmp://127.0.0.1:{cli_port}/live/{cli_key}");
+    let mut saved_sink = spawn_listening_sink(&dir, "saved.flv", &saved_url, "60");
+    let mut cli_sink = spawn_listening_sink(&dir, "cli.flv", &cli_url, "60");
+    let listen = format!("127.0.0.1:{ingest}");
+    let cli_arg = format!("local=rtmp://127.0.0.1:{cli_port}/live");
+    let mut bot = spawn_saved(
+        &dir,
+        &listen,
+        &data,
+        &[cli_arg],
+        &[("STREAMBOT_DEST_LOCAL_KEY", cli_key)],
+    );
+    let base = dashboard_base(&mut bot);
+    let denied = http_call(
+        "DELETE",
+        &format!("{base}/api/destinations/cli-1"),
+        None,
+        None,
+        &[],
+    );
+    assert_eq!(denied.status, 409, "{}", denied.body);
+    assert!(
+        denied
+            .body
+            .contains("command-line destinations cannot be changed"),
+        "{}",
+        denied.body
+    );
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "40");
+    let live = wait_status(
+        &base,
+        |snap| {
+            snap["destinations"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2)
+                && dest(snap, "saved")["state"] == "live"
+                && dest(snap, "local")["state"] == "live"
+                && dest(snap, "saved")["id"].as_u64() == Some(1)
+                && dest(snap, "local")["id"] == "cli-1"
+        },
+        Duration::from_secs(20),
+    );
+    assert_no_keys(&live.to_string(), &[saved_key, cli_key]);
+    wait_len(&saved_path, 20_000, Duration::from_secs(8));
+    wait_len(&cli_path, 20_000, Duration::from_secs(8));
+    cli_sink.stop();
+    let after = wait_status(
+        &base,
+        |snap| {
+            dest(snap, "local")["state"] == "backoff"
+                && dest(snap, "saved")["state"] == "live"
+                && dest(snap, "saved")["id"].as_u64() == Some(1)
+                && dest(snap, "local")["id"] == "cli-1"
+        },
+        Duration::from_secs(20),
+    );
+    let publish_status = publisher.wait_timeout(Duration::from_secs(50));
+    stop_bot(&mut bot);
+    let saved_status = saved_sink.wait_timeout(Duration::from_secs(20));
+    let context = format!(
+        "streambot:\n{}\npublish:\n{}\nsaved sink:\n{}\ncli sink:\n{}\nlive:\n{live}\nafter:\n{after}",
+        bot.stderr(),
+        publisher.stderr(),
+        saved_sink.stderr(),
+        cli_sink.stderr()
+    );
+    assert_no_keys(&context, &[saved_key, cli_key]);
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(saved_status.success(), "saved sink failed\n{context}");
+    assert_playable(&saved_path, &context);
+    assert_playable(&cli_path, &context);
+    assert!(
+        !data_dir_contains_key(&data, cli_key),
+        "command-line key was written under {}",
         data.display()
     );
 }
