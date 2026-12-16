@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
-use std::task::{Context, Poll};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -430,43 +430,25 @@ where
     // chunk stream is unsynchronizable and the destination reconnects.
     let mut outgoing: Option<Outgoing> = None;
     let mut stalled = false;
+    let mut wrote_key = false;
     let mut held_key: Option<MediaPacket> = None;
     loop {
-        if outgoing.is_some() {
-            let mut writer = writer.lock().await;
-            if matches!(
-                drive_outgoing(&mut *writer, &mut outgoing, meter)?,
-                OutgoingState::Wait
-            ) {
-                if !stalled {
-                    note(dest, "socket stalled, waiting for a keyframe");
-                }
-                stalled = true;
-                need_keyframe = true;
-            } else if stalled && held_key.is_none() {
-                stalled = false;
-            }
-        }
-        if stalled && outgoing.is_none() {
+        if outgoing.is_none() {
             if let Some(key) = held_key.take() {
                 pace.cut_to(key.timestamp, Instant::now());
                 let packet = pace.stamp(key);
-                let mut writer = writer.lock().await;
                 let mut bytes = prelude_bytes(weak, &pace, &mut session)?;
                 bytes.extend(encode_media(&mut session, &packet)?);
                 outgoing = Some(Outgoing::new(bytes));
-                let waiting = matches!(
-                    drive_outgoing(&mut *writer, &mut outgoing, meter)?,
-                    OutgoingState::Wait
-                );
+                wrote_key = true;
                 note_video_step(&mut video_step, last_video, &packet);
                 let _ = keep_timestamp(&mut last_video, &mut last_audio, &packet);
                 stats.note_video(&packet);
-                stalled = waiting;
-                need_keyframe = waiting;
-                asked = false;
             }
         }
+        let write_timeout = outgoing.as_ref().and_then(|out| {
+            (out.pos > 0).then(|| WRITE_TIMEOUT.saturating_sub(out.progress.elapsed()))
+        });
         tokio::select! {
             biased;
             read = reader.read(&mut buf) => {
@@ -480,11 +462,30 @@ where
                     return Err("destination ended the publish".into());
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(20)), if outgoing.is_some() || held_key.is_some() => {}
+            done = write_one(&writer, &mut outgoing, meter), if outgoing.is_some() => {
+                if done? {
+                    let was_key = wrote_key;
+                    wrote_key = false;
+                    if held_key.is_none() {
+                        stalled = false;
+                        if was_key {
+                            need_keyframe = false;
+                            asked = false;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(write_timeout.unwrap_or(WRITE_TIMEOUT)), if write_timeout.is_some() => {
+                return Err("destination write timed out".into());
+            }
             incoming = packets.recv() => {
                 match incoming {
                     Ok(packet) => {
                         if stalled || outgoing.is_some() {
+                            if !stalled {
+                                note(dest, "socket stalled, waiting for a keyframe");
+                                stalled = true;
+                            }
                             if starts_at_keyframe(&packet) {
                                 held_key = Some(packet);
                             } else if !asked {
@@ -534,22 +535,17 @@ where
                         }
                         stats.note_video(&packet);
                         queue_media(&mut outgoing, &mut session, &packet)?;
-                        if matches!(
-                            drive_outgoing(&mut *writer, &mut outgoing, meter)?,
-                            OutgoingState::Wait
-                        ) {
-                            if !stalled {
-                                note(dest, "socket stalled, waiting for a keyframe");
-                            }
-                            stalled = true;
-                            need_keyframe = true;
-                            asked = false;
-                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         note(dest, "dropping to the next keyframe");
                         ask_keyframe(weak);
                         match latest_keyframe(packets) {
+                            Some(key) if outgoing.is_some() => {
+                                held_key = Some(key);
+                                stalled = true;
+                                need_keyframe = true;
+                                asked = true;
+                            }
                             Some(key) => {
                                 pace.cut_to(key.timestamp, Instant::now());
                                 let mut writer = writer.lock().await;
@@ -559,17 +555,9 @@ where
                                 if keep_timestamp(&mut last_video, &mut last_audio, &packet) {
                                     stats.note_video(&packet);
                                     queue_media(&mut outgoing, &mut session, &packet)?;
-                                    if matches!(
-                                        drive_outgoing(&mut *writer, &mut outgoing, meter)?,
-                                        OutgoingState::Wait
-                                    ) {
-                                        stalled = true;
-                                        need_keyframe = true;
-                                        asked = true;
-                                    } else {
-                                        need_keyframe = false;
-                                        asked = false;
-                                    }
+                                    wrote_key = true;
+                                    need_keyframe = false;
+                                    asked = false;
                                 }
                             }
                             None => {
@@ -596,6 +584,12 @@ where
                             pace = Pace::new(key.timestamp);
                         }
                         let mut writer = writer.lock().await;
+                        if let Some(buf) = outgoing.take() {
+                            if buf.pos < buf.bytes.len() {
+                                write_all(&mut *writer, &buf.bytes[buf.pos..], meter).await?;
+                            }
+                        }
+                        wrote_key = false;
                         send_prelude(&mut *writer, &mut session, weak, meter, &pace).await?;
                         let packet = pace.stamp(key);
                         note_video_step(&mut video_step, last_video, &packet);
@@ -635,13 +629,6 @@ impl Outgoing {
     }
 }
 
-enum OutgoingState {
-    /// The message is fully written, or there was nothing to write.
-    Done,
-    /// The socket did not take the rest of the message. `outgoing` still holds it.
-    Wait,
-}
-
 fn queue_media(
     outgoing: &mut Option<Outgoing>,
     session: &mut ClientSessionAny,
@@ -656,54 +643,60 @@ fn queue_media(
     Ok(())
 }
 
-fn drive_outgoing<W>(
-    sock: &mut W,
+/// Finish one step of the in-flight message. `true` means the message is fully
+/// written. `false` means some bytes landed and the socket then blocked, so the
+/// caller can restart the write timeout from that progress. A full window with
+/// nothing written stays pending, and the socket's waker wakes this task. The
+/// mutex is not held across that wait.
+async fn write_one<W>(
+    writer: &Mutex<W>,
     outgoing: &mut Option<Outgoing>,
     meter: Option<&Meter>,
-) -> Result<OutgoingState, String>
+) -> Result<bool, String>
 where
     W: AsyncWrite + Unpin,
 {
-    let Some(buf) = outgoing.as_mut() else {
-        return Ok(OutgoingState::Done);
-    };
-    if buf.bytes.is_empty() {
-        *outgoing = None;
-        return Ok(OutgoingState::Done);
-    }
-    loop {
-        if buf.pos >= buf.bytes.len() {
+    std::future::poll_fn(|cx| {
+        let Ok(mut sock) = writer.try_lock() else {
+            return Poll::Pending;
+        };
+        let Some(buf) = outgoing.as_mut() else {
+            return Poll::Ready(Ok(true));
+        };
+        if buf.bytes.is_empty() {
             *outgoing = None;
-            return Ok(OutgoingState::Done);
+            return Poll::Ready(Ok(true));
         }
-        match poll_write_now(sock, &buf.bytes[buf.pos..]) {
-            Poll::Pending => {
-                // A full window before any byte is not a dead socket: the task
-                // keeps draining and sends a keyframe once the window opens.
-                // A message that is already partly on the wire cannot be skipped.
-                if buf.pos > 0 && buf.progress.elapsed() > WRITE_TIMEOUT {
-                    return Err("destination write timed out".into());
+        let mut wrote = false;
+        loop {
+            if buf.pos >= buf.bytes.len() {
+                *outgoing = None;
+                return Poll::Ready(Ok(true));
+            }
+            match Pin::new(&mut *sock).poll_write(cx, &buf.bytes[buf.pos..]) {
+                Poll::Pending => {
+                    if buf.pos > 0 && buf.progress.elapsed() > WRITE_TIMEOUT {
+                        return Poll::Ready(Err("destination write timed out".into()));
+                    }
+                    if wrote {
+                        return Poll::Ready(Ok(false));
+                    }
+                    return Poll::Pending;
                 }
-                return Ok(OutgoingState::Wait);
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err("destination closed".into())),
+                Poll::Ready(Ok(n)) => {
+                    buf.pos += n;
+                    buf.progress = Instant::now();
+                    note_meter(meter, n);
+                    wrote = true;
+                }
+                Poll::Ready(Err(err)) => {
+                    return Poll::Ready(Err(format!("destination write: {err}")));
+                }
             }
-            Poll::Ready(Ok(0)) => return Err("destination closed".into()),
-            Poll::Ready(Ok(n)) => {
-                buf.pos += n;
-                buf.progress = Instant::now();
-                note_meter(meter, n);
-            }
-            Poll::Ready(Err(err)) => return Err(format!("destination write: {err}")),
         }
-    }
-}
-
-fn poll_write_now<W>(sock: &mut W, buf: &[u8]) -> Poll<std::io::Result<usize>>
-where
-    W: AsyncWrite + Unpin,
-{
-    let waker = std::task::Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    Pin::new(sock).poll_write(&mut cx, buf)
+    })
+    .await
 }
 
 /// Holds output to the media clock. A catch-up after a stall rebases instead of
