@@ -81,16 +81,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/ffmpeg
+      # setup-buildx passes the Actions cache token into the builder.
+      # A plain `docker buildx create` does not, so type=gha was a no-op.
+      - uses: docker/setup-buildx-action@v4
       - name: Build image
-        run: |
-          set -euo pipefail
-          docker buildx create --name ci --driver docker-container --use
-          docker buildx build \
-            --load \
-            --tag streambot:ci \
-            --cache-from type=gha \
-            --cache-to type=gha,mode=max,ignore-error=true \
-            .
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          provenance: false
+          tags: streambot:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: Smoke test
         run: ./scripts/docker-smoke.sh streambot:ci
 

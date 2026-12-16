@@ -37,10 +37,29 @@ SINK="$(free_port)"
 mkdir -p "$WORK/data"
 FLV="$WORK/sink.flv"
 
+# A static ffmpeg can ignore SIGINT while a socket is open. Do not wait forever.
+stop_one() {
+  local pid=$1 i
+  [[ -n "$pid" ]] || return 0
+  kill "$pid" 2>/dev/null || true
+  for i in 1 2 3 4 5; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.2
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
 cleanup() {
-  if [[ -n "${NODE_PID:-}" ]]; then kill "$NODE_PID" 2>/dev/null || true; wait "$NODE_PID" 2>/dev/null || true; fi
-  if [[ -n "${SINK_PID:-}" ]]; then kill "$SINK_PID" 2>/dev/null || true; wait "$SINK_PID" 2>/dev/null || true; fi
-  if [[ -n "${BOT_PID:-}" ]]; then kill "$BOT_PID" 2>/dev/null || true; wait "$BOT_PID" 2>/dev/null || true; fi
+  stop_one "${NODE_PID:-}"
+  stop_one "${SINK_PID:-}"
+  stop_one "${BOT_PID:-}"
+  NODE_PID=""
+  SINK_PID=""
+  BOT_PID=""
 }
 trap cleanup EXIT
 
@@ -86,9 +105,12 @@ assert body["width"] == 1280 and body["height"] == 720, body
 print("sender settings ok", body)
 PY
 
-# Let the sink finish the file.
+# Close the bot so the sink is not held open, then stop ffmpeg.
 sleep 0.5
-if [[ -n "${SINK_PID:-}" ]]; then kill -INT "$SINK_PID" 2>/dev/null || true; wait "$SINK_PID" 2>/dev/null || true; SINK_PID=""; fi
+stop_one "${BOT_PID:-}"
+BOT_PID=""
+stop_one "${SINK_PID:-}"
+SINK_PID=""
 
 ffprobe -v error -show_streams -of json "$FLV" >"$WORK/probe.json"
 python3 - "$WORK/probe.json" << 'PY'
