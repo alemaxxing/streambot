@@ -7,15 +7,15 @@ How to build, test, and change this repository. The display name is Stream Bot. 
 - `src/main.rs` parses flags and environment variables and starts the process.
 - `src/lib.rs` binds RTMP, the dashboard, and the WHIP UDP socket.
 - `src/ingest.rs` accepts one RTMP publisher.
-- `src/relay.rs` fans that publish out to destinations.
-- `src/whip.rs` accepts one browser publish over WHIP.
+- `src/relay/` fans that publish out to destinations.
+- `src/whip/` accepts one browser publish over WHIP.
 - `src/flv.rs` turns browser H264 and Opus into FLV. Opus is encoded to AAC-LC here.
 - `src/http.rs` is the dashboard and the HTTP API.
 - `src/store.rs` encrypts saved stream keys.
 - `src/presets.rs` is the platform list.
 - `src/model.rs` holds `Secret`, destination URLs, and redaction.
 - `src/tls.rs` dials RTMPS.
-- `tests/relay.rs` is the ffmpeg integration test.
+- `tests/fanout.rs`, `tests/reconnect.rs`, `tests/ingest.rs`, and `tests/destinations.rs` are the ffmpeg integration tests. Shared helpers are in `tests/common/mod.rs`.
 - `tests/area-capture.test.mjs` and `tests/area-capture.browser.mjs` cover area capture.
 - `scripts/` holds the end-to-end proofs.
 - `site/` is the landing page. `docs/` is the user documentation.
@@ -98,7 +98,7 @@ Environment variables the binary reads:
 - `STREAMBOT_WHIP_UDP` (unset binds `0.0.0.0` on an ephemeral port)
 - `STREAMBOT_WHIP_IP`
 
-There is no `STREAMBOT_PLI_SECS`. A browser source asks for a keyframe every 2 seconds in `src/whip.rs`.
+There is no `STREAMBOT_PLI_SECS`. A browser source asks for a keyframe every 2 seconds in `src/whip/session.rs`.
 
 The image sets `STREAMBOT_LISTEN=0.0.0.0:1935`, `STREAMBOT_HTTP=0.0.0.0:8080`, `STREAMBOT_WHIP_UDP=0.0.0.0:5004`, and `STREAMBOT_DATA_DIR=/data`. The image does not set `STREAMBOT_INGEST_KEY`. A container exits until that variable is set.
 
