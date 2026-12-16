@@ -1,0 +1,55 @@
+name: Bug report
+description: Something in Stream Bot does not behave as the docs describe.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste a stream key or the dashboard token. Replace them with `[redacted]` before you submit.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, including the destination state and the last error if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: One step per line. Include the ingest (OBS, ffmpeg, or the browser) and the destination platform.
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: How you run Stream Bot
+      options:
+        - Release binary
+        - Docker
+        - Docker Compose
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+      description: The output of `git rev-parse --short HEAD`, or the image id.
+      placeholder: abc1234
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Process output or `docker logs`. Remove stream keys and the dashboard token first.
+      render: text
+    validations:
+      required: false

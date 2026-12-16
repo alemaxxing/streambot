@@ -1,0 +1,30 @@
+name: Feature request
+description: A change to Stream Bot that the current behavior does not cover.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Merged chat, recording, scenes or a compositor, video transcoding, analytics, and a hosted service are out of scope.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you cannot do today, on a stream you run yourself.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What Stream Bot should do instead.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other ways you considered solving it.
+    validations:
+      required: false

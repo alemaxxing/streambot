@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/alemaxxing/streambot/blob/dev/docs/README.md
+    about: Install, configure, and run Stream Bot.
+  - name: Security report
+    url: https://github.com/alemaxxing/streambot/security/policy
+    about: Report a vulnerability in private. Do not open a public issue.
