@@ -24,7 +24,7 @@ Keys you pass with `--dest` or `STREAMBOT_DEST` are not written to this director
 
 Error strings that Stream Bot builds for a destination pass through a replace of that destination's key text with `[redacted]`. The relay log line is scrubbed the same way. The dashboard token is not written to the data directory. A 401 body is `{"error":"unauthorized"}` and does not contain the token you sent.
 
-The comparison of the bearer token walks the full value, including a length difference, and does not return at the first byte that differs.
+The comparison of the bearer token walks the full value, including a length difference, and does not return at the first byte that differs. The ingest key comparison walks the full value the same way.
 
 ## Dashboard token
 
@@ -38,11 +38,15 @@ Writes from another origin are rejected before the token is checked. The rule is
 
 ## Binding beyond loopback
 
-Loopback is an address whose IP is loopback: `127.0.0.1`, the rest of `127.0.0.0/8`, and `::1`. Those binds start without a token.
+Loopback is an address whose IP is loopback: `127.0.0.1`, the rest of `127.0.0.0/8`, and `::1`. A loopback dashboard bind starts without a token.
 
 Any other dashboard address, including `0.0.0.0` and `::`, requires a non-empty token. Stream Bot checks this before it listens, and exits if the token is missing. The Docker image sets `STREAMBOT_HTTP=0.0.0.0:8080`, so the container exits until you set `STREAMBOT_DASHBOARD_TOKEN`.
 
-The default RTMP listen address is `0.0.0.0:1935`. That socket has no token and no stream-key check. A client that can open the port can publish, and a second publisher is rejected only while the first one is connected. Bind `--listen` to `127.0.0.1:1935` when publishers on other machines should not reach ingest. The usual publish URL on the same machine is `rtmp://127.0.0.1:1935/live` with stream key `live`. The server accepts other application names and other keys.
+The default RTMP listen address is `127.0.0.1:1935`. A loopback address starts without an ingest key. When `STREAMBOT_INGEST_KEY` or `--ingest-key` is set, a publish is accepted only when the stream name matches that key. A mismatch is rejected with `NetStream.Publish.BadName` and the description `stream key rejected`. The log line is `streambot: ingest publish rejected`. The presented stream name is not written to the log. The connect log is `streambot: ingest connect` and does not include the application name.
+
+Any other listen address, including `0.0.0.0` and `::`, requires a non-empty ingest key. Stream Bot checks this before it listens, and exits if the key is missing. The Docker image sets `STREAMBOT_LISTEN=0.0.0.0:1935`, so the container exits until you set `STREAMBOT_INGEST_KEY`.
+
+A second publisher is rejected while the first one is connected. The usual publish URL on the same machine is `rtmp://127.0.0.1:1935/live`. With no ingest key, any stream name is accepted. The application name is not checked.
 
 Browser media uses the UDP port from `STREAMBOT_WHIP_UDP`. Signaling is `POST /api/whip` on the dashboard port, which is plain HTTP. The WebRTC session then runs DTLS-SRTP through `str0m`. The SDP itself travels on the dashboard connection.
 
@@ -58,11 +62,11 @@ Saved destination names and server URLs are plaintext on disk.
 
 The master key is a file. A user who can read the data directory can decrypt the saved stream keys.
 
-Keys in `--dest` and `STREAMBOT_DASHBOARD_TOKEN` on the command line are visible to processes that can read process arguments. Keys in `STREAMBOT_DEST` and a token passed only in the environment are visible to processes that can read that environment.
+Keys in `--dest`, `--ingest-key`, and `STREAMBOT_DASHBOARD_TOKEN` on the command line are visible to processes that can read process arguments. Keys in `STREAMBOT_DEST`, `STREAMBOT_INGEST_KEY`, and a token passed only in the environment are visible to processes that can read that environment.
 
 The dashboard does not speak TLS. On a network path, the bearer token and the WHIP SDP are on that HTTP connection.
 
-RTMP ingest does not authenticate the publisher.
+RTMP ingest on a non-loopback address requires `STREAMBOT_INGEST_KEY`. On loopback the key is optional. A publisher who can open the port and who knows the key can publish. The application name is not checked.
 
 A destination URL is dialed by this process. A caller who can use the API can point a destination at an address the process can reach.
 

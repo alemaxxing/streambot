@@ -81,13 +81,14 @@ The recommended shared profile is H264, 1280x720, 30 fps, 3.5 Mbps CBR, a keyfra
 
 ## What the binary reads
 
-Flags: `--listen`, `--http`, `--dashboard-token`, `--data-dir`, `--dest` (repeatable), `--help`, `-h`.
+Flags: `--listen`, `--ingest-key`, `--http`, `--dashboard-token`, `--data-dir`, `--dest` (repeatable), `--help`, `-h`.
 
 `--help` and `-h` print `streambot: show usage` and the usage line, then exit 2.
 
 Environment variables the binary reads:
 
-- `STREAMBOT_LISTEN` (default `0.0.0.0:1935`)
+- `STREAMBOT_LISTEN` (default `127.0.0.1:1935`)
+- `STREAMBOT_INGEST_KEY` (optional on a loopback bind; required when `--listen` is not loopback)
 - `STREAMBOT_HTTP` (default `127.0.0.1:8080`)
 - `STREAMBOT_DASHBOARD_TOKEN`
 - `STREAMBOT_DATA_DIR` (default is the `streambot` directory from the `dirs` crate user data dir; on Linux that is `$XDG_DATA_HOME/streambot` or `~/.local/share/streambot`)
@@ -98,7 +99,7 @@ Environment variables the binary reads:
 
 There is no `STREAMBOT_PLI_SECS`. A browser source asks for a keyframe every 2 seconds in `src/whip.rs`.
 
-The image sets `STREAMBOT_LISTEN=0.0.0.0:1935`, `STREAMBOT_HTTP=0.0.0.0:8080`, `STREAMBOT_WHIP_UDP=0.0.0.0:5004`, and `STREAMBOT_DATA_DIR=/data`.
+The image sets `STREAMBOT_LISTEN=0.0.0.0:1935`, `STREAMBOT_HTTP=0.0.0.0:8080`, `STREAMBOT_WHIP_UDP=0.0.0.0:5004`, and `STREAMBOT_DATA_DIR=/data`. The image does not set `STREAMBOT_INGEST_KEY`. A container exits until that variable is set.
 
 Proof scripts set their own `STREAMBOT_*` names (`STREAMBOT_FAKE_VIDEO`, `STREAMBOT_MIC`, and others). Those names are not read by `src/`. Do not document them as product configuration.
 

@@ -22,7 +22,8 @@ USER streambot
 WORKDIR /data
 VOLUME /data
 EXPOSE 1935 8080 5004/udp
-# The dashboard binds every interface, so the process requires a token.
+# Ingest and the dashboard bind every interface.
+# Set STREAMBOT_INGEST_KEY and STREAMBOT_DASHBOARD_TOKEN or the process exits.
 ENV STREAMBOT_LISTEN=0.0.0.0:1935 \
     STREAMBOT_HTTP=0.0.0.0:8080 \
     STREAMBOT_WHIP_UDP=0.0.0.0:5004 \

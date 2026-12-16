@@ -12,8 +12,10 @@ export const description =
 export const commands = {
   dockerBuild: "docker build -t streambot .",
   dockerRun: `export STREAMBOT_DASHBOARD_TOKEN=choose-a-long-token
+export STREAMBOT_INGEST_KEY=choose-an-ingest-key
 docker run --name streambot --rm \\
   -e STREAMBOT_DASHBOARD_TOKEN \\
+  -e STREAMBOT_INGEST_KEY \\
   -p 127.0.0.1:1935:1935 \\
   -p 127.0.0.1:8080:8080 \\
   -v streambot-data:/data \\
@@ -170,7 +172,7 @@ export const faq = [
   },
   {
     q: "How do I point OBS at Stream Bot?",
-    a: "Set the OBS service to Custom, the server to rtmp://127.0.0.1:1935/live, and the stream key to live. Use that address when OBS is on the same machine as Stream Bot. streambot accepts one publisher and does not check this stream key.",
+    a: "Set the OBS service to Custom, the server to rtmp://127.0.0.1:1935/live, and the stream key to live. Use that address when OBS is on the same machine as Stream Bot. streambot accepts one publisher. On the default loopback address any stream name is accepted. Set STREAMBOT_INGEST_KEY when you want that name checked. A listen address off loopback requires that key.",
   },
   {
     q: "What happens if a destination drops?",
@@ -194,7 +196,7 @@ export const faq = [
   },
   {
     q: "What do I need to expose on a network?",
-    a: "Port 1935 is the RTMP ingest and port 8080 is the dashboard. The Docker image also binds UDP 5004 for a browser source. A dashboard off loopback requires STREAMBOT_DASHBOARD_TOKEN, and the image will not start if that token is empty.",
+    a: "Port 1935 is the RTMP ingest and port 8080 is the dashboard. The Docker image also binds UDP 5004 for a browser source. The image binds ingest and the dashboard on 0.0.0.0, and it will not start if STREAMBOT_DASHBOARD_TOKEN or STREAMBOT_INGEST_KEY is empty.",
   },
 ] as const;
 
@@ -301,10 +303,10 @@ ${docsSection(origin, docs)}
 
 - Display name: Stream Bot
 - Binary, Docker image, and repository: streambot
-- Ingest: RTMP, default 0.0.0.0:1935, one publisher, stream key not checked
+- Ingest: RTMP, default 127.0.0.1:1935, one publisher. An ingest key is optional on loopback and required on any other address
 - OBS on the same machine: server rtmp://127.0.0.1:1935/live, stream key live
 - Dashboard: default 127.0.0.1:8080. A non-loopback bind requires STREAMBOT_DASHBOARD_TOKEN
-- Docker image binds the dashboard on 0.0.0.0 and exits if the token is empty
+- Docker image binds ingest and the dashboard on 0.0.0.0 and exits if STREAMBOT_DASHBOARD_TOKEN or STREAMBOT_INGEST_KEY is empty
 - Destinations: YouTube, Twitch, Kick, X, LinkedIn, Facebook, custom RTMP/RTMPS
 - YouTube: rtmps://a.rtmps.youtube.com:443/live2
 - Twitch: rtmps://ingest.global-contribute.live-video.net:443/app
@@ -327,7 +329,7 @@ ${commands.dockerBuild}
 ${commands.dockerRun}
 \`\`\`
 
-Replace choose-a-long-token with a long random string before you start.
+Replace choose-a-long-token and choose-an-ingest-key with long random strings before you start.
 
 \`\`\`
 ${commands.compose}
