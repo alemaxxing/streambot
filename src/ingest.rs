@@ -3,12 +3,14 @@ use crate::rtmp;
 use crate::session::{is_video_keyframe, Fanout, MediaKind};
 use crate::source::{Claim, SourceKind, SourceSlot};
 use crate::status::Board;
+use crate::timeouts::{self, INGEST_PRE_PUBLISH_IDLE, INGEST_READ_IDLE};
 use bytes::Bytes;
 use kodecs_rtmp::handshake::PeerType;
 use kodecs_rtmp::sessions::{
     ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
 };
 use kodecs_rtmp::time::RtmpTimestamp;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,20 +37,54 @@ pub async fn serve(
     slot: Arc<SourceSlot>,
     ingest_key: Option<Secret>,
 ) -> Result<(), String> {
+    let pending = Arc::new(AtomicUsize::new(0));
     loop {
         let (sock, _) = listener
             .accept()
             .await
             .map_err(|e| format!("accept: {e}"))?;
+        if pending.load(Ordering::Acquire) >= timeouts::PENDING_ACCEPTS {
+            eprintln!("streambot: ingest dropped a connection: too many waiting to publish");
+            drop(sock);
+            continue;
+        }
+        pending.fetch_add(1, Ordering::AcqRel);
+        let mut hold = PendingAccept::held(Arc::clone(&pending));
         let slot = Arc::clone(&slot);
         let joins = joins.clone();
         let board = Arc::clone(&board);
         let ingest_key = ingest_key.clone();
         tokio::spawn(async move {
-            if let Err(err) = connection(sock, slot, joins, board, ingest_key).await {
+            if let Err(err) = connection(sock, slot, joins, board, ingest_key, &mut hold).await {
                 eprintln!("streambot: ingest connection closed: {err}");
             }
         });
+    }
+}
+
+/// One accepted socket that has not published yet. Drop, or [`PendingAccept::release`]
+/// on a successful publish, frees the slot.
+struct PendingAccept {
+    count: Arc<AtomicUsize>,
+    held: bool,
+}
+
+impl PendingAccept {
+    fn held(count: Arc<AtomicUsize>) -> Self {
+        Self { count, held: true }
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            self.held = false;
+        }
+    }
+}
+
+impl Drop for PendingAccept {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -58,6 +94,7 @@ async fn connection(
     joins: mpsc::Sender<Weak<Fanout>>,
     board: Arc<Board>,
     ingest_key: Option<Secret>,
+    pending: &mut PendingAccept,
 ) -> Result<(), String> {
     let mut sock = sock;
     let _ = sock.set_nodelay(true);
@@ -80,21 +117,36 @@ async fn connection(
     if !remaining.is_empty() {
         conn.pump(&remaining).await?;
     }
+    if conn.fanout.is_some() {
+        pending.release();
+    }
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         if matches!(conn.session, Some(ServerSessionAny::Completed(_))) {
             break;
         }
-        let n = conn
-            .sock
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("ingest read: {e}"))?;
+        let idle = if conn.fanout.is_some() {
+            INGEST_READ_IDLE
+        } else {
+            INGEST_PRE_PUBLISH_IDLE
+        };
+        let n = match tokio::time::timeout(idle, conn.sock.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => return Err(format!("ingest read: {err}")),
+            Err(_) => {
+                return Err(if conn.fanout.is_some() {
+                    "ingest idle: no media".into()
+                } else {
+                    "ingest idle: publish did not start".into()
+                });
+            }
+        };
         if n == 0 {
             break;
         }
         conn.pump(&buf[..n]).await?;
         if conn.fanout.is_some() {
+            pending.release();
             conn.board.ingest_add(n as u64);
         }
     }

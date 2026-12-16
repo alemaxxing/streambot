@@ -5,6 +5,7 @@ use crate::rtmp;
 use crate::session::{is_video_keyframe, is_video_sequence, Fanout, MediaKind, MediaPacket};
 use crate::status::{Board, SlidingBytes, StatusSink};
 use crate::store::Store;
+use crate::timeouts::{self, IO, WRITE, WRITE_STALL};
 use kodecs_rtmp::handshake::PeerType;
 use kodecs_rtmp::sessions::{
     ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult,
@@ -23,7 +24,6 @@ use tokio::sync::broadcast;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::AbortHandle;
 
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a live destination keeps its RTMP session after the source drops.
 const SOURCE_GAP: Duration = Duration::from_secs(10);
 /// One video frame when the stream has not shown a step yet. 30 fps.
@@ -252,7 +252,16 @@ async fn drive(
     let mut attempt = 0u32;
     loop {
         if weak.upgrade().is_none() {
-            break;
+            // The source went away before this destination was live. A new
+            // publisher in the hold window is the same source the live path keeps.
+            let Some((next_weak, next_packets)) =
+                wait_source(&mut sources, &weak, SOURCE_GAP).await
+            else {
+                break;
+            };
+            weak = next_weak;
+            packets = next_packets;
+            continue;
         }
         state = match state.begin() {
             Ok(next) => next,
@@ -283,7 +292,7 @@ async fn drive(
             Err(error) => {
                 let error = scrub(&explain_destination_error(&error), dest.key());
                 if weak.upgrade().is_none() {
-                    break;
+                    continue;
                 }
                 if matches!(state, ConnectionState::Live { .. }) {
                     attempt = 0;
@@ -310,7 +319,7 @@ fn log_state(dest: &Destination, state: &ConnectionState, sink: &Option<StatusSi
 async fn dial(dest: &Destination) -> Result<TcpStream, String> {
     let target = redact_stream_url(dest.url());
     let addr = dest.resolve().await?;
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(IO, TcpStream::connect(addr))
         .await
         .map_err(|_| explain_destination_error(&format!("connect to {target} timed out")))?
         .map_err(|e| explain_destination_error(&format!("connect to {target}: {e}")))?;
@@ -413,20 +422,35 @@ where
 
 /// Stay connecting until a video keyframe exists. Opening the RTMP session
 /// earlier makes the platform show a connected encoder with a black picture.
+/// A source that never sends one errors at [`timeouts::KEYFRAME`] and the
+/// destination retries with backoff.
 async fn wait_for_keyframe(
     weak: &Weak<Fanout>,
     packets: &mut broadcast::Receiver<MediaPacket>,
 ) -> Result<Option<MediaPacket>, String> {
     ask_keyframe(weak);
+    let deadline = tokio::time::sleep(timeouts::KEYFRAME);
+    tokio::pin!(deadline);
     loop {
         if weak.upgrade().is_none() {
             return Ok(None);
         }
-        match packets.recv().await {
-            Ok(packet) if starts_at_keyframe(&packet) => return Ok(Some(packet)),
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => ask_keyframe(weak),
-            Err(broadcast::error::RecvError::Closed) => return Ok(None),
+        tokio::select! {
+            biased;
+            _ = &mut deadline => {
+                if weak.upgrade().is_none() {
+                    return Ok(None);
+                }
+                return Err(timeouts::keyframe_error());
+            }
+            result = packets.recv() => {
+                match result {
+                    Ok(packet) if starts_at_keyframe(&packet) => return Ok(Some(packet)),
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => ask_keyframe(weak),
+                    Err(broadcast::error::RecvError::Closed) => return Ok(None),
+                }
+            }
         }
     }
 }
@@ -471,9 +495,9 @@ where
     let mut need_keyframe = false;
     let mut asked = false;
     // Bytes of one RTMP message. A full socket window abandons a message that
-    // has not hit the wire and waits for a keyframe. A message that is partly
-    // written has to finish; if it makes no progress for the write timeout the
-    // chunk stream is unsynchronizable and the destination reconnects.
+    // has not hit the wire and waits for a keyframe. No progress for
+    // `WRITE_STALL` (including a message that has not sent its first byte)
+    // reconnects. That bound is longer than the 8s pause-proxy test.
     let mut outgoing: Option<Outgoing> = None;
     let mut stalled = false;
     let mut wrote_key = false;
@@ -492,9 +516,9 @@ where
                 stats.note_video(&packet);
             }
         }
-        let write_timeout = outgoing.as_ref().and_then(|out| {
-            (out.pos > 0).then(|| WRITE_TIMEOUT.saturating_sub(out.progress.elapsed()))
-        });
+        let write_timeout = outgoing
+            .as_ref()
+            .map(|out| WRITE_STALL.saturating_sub(out.progress.elapsed()));
         tokio::select! {
             biased;
             read = reader.read(&mut buf) => {
@@ -521,7 +545,7 @@ where
                     }
                 }
             }
-            _ = tokio::time::sleep(write_timeout.unwrap_or(WRITE_TIMEOUT)), if write_timeout.is_some() => {
+            _ = tokio::time::sleep(write_timeout.unwrap_or(WRITE_STALL)), if write_timeout.is_some() => {
                 return Err("destination write timed out".into());
             }
             incoming = packets.recv() => {
@@ -759,7 +783,7 @@ where
         }
         match Pin::new(&mut *sock).poll_write(cx, &buf.bytes[buf.pos..]) {
             Poll::Pending => {
-                if buf.pos > 0 && buf.progress.elapsed() > WRITE_TIMEOUT {
+                if buf.progress.elapsed() > WRITE_STALL {
                     return Poll::Ready(Err("destination write timed out".into()));
                 }
                 if wrote {
@@ -1065,7 +1089,7 @@ where
             publish_sent = true;
             continue;
         }
-        let read = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf))
+        let read = tokio::time::timeout(IO, sock.read(&mut buf))
             .await
             .map_err(|_| explain_destination_error("timed out waiting for the destination"))?;
         let n = read.map_err(|e| explain_destination_error(&format!("destination read: {e}")))?;
@@ -1187,7 +1211,7 @@ async fn write_all<W>(sock: &mut W, bytes: &[u8], meter: Option<&Meter>) -> Resu
 where
     W: AsyncWrite + Unpin,
 {
-    tokio::time::timeout(WRITE_TIMEOUT, sock.write_all(bytes))
+    tokio::time::timeout(WRITE, sock.write_all(bytes))
         .await
         .map_err(|_| "destination write timed out".to_string())?
         .map_err(|e| format!("destination write: {e}"))?;

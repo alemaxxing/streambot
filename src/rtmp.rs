@@ -1,9 +1,7 @@
+use crate::timeouts::IO;
 use kodecs_rtmp::handshake::Initial;
 use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum Phase {
     Server(Handshake<Initial>),
@@ -25,7 +23,7 @@ where
     };
     let mut buf = [0u8; 4096];
     loop {
-        let n = tokio::time::timeout(IO_TIMEOUT, sock.read(&mut buf))
+        let n = tokio::time::timeout(IO, sock.read(&mut buf))
             .await
             .map_err(|_| "handshake timed out".to_string())?
             .map_err(|e| format!("handshake read: {e}"))?;
@@ -67,7 +65,7 @@ async fn write_all<S>(sock: &mut S, bytes: &[u8]) -> Result<(), String>
 where
     S: AsyncWrite + Unpin,
 {
-    tokio::time::timeout(IO_TIMEOUT, sock.write_all(bytes))
+    tokio::time::timeout(IO, sock.write_all(bytes))
         .await
         .map_err(|_| "handshake timed out".to_string())?
         .map_err(|e| format!("handshake write: {e}"))

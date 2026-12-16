@@ -9,6 +9,7 @@ mod session;
 mod source;
 mod status;
 mod store;
+mod timeouts;
 mod tls;
 mod whip;
 

@@ -7,28 +7,32 @@
 # each locked test used to wait out. See tests/relay.rs stop_bot.
 set -euo pipefail
 
-# ~88s
+# ~88s, plus the idle-publisher and pending-accept waits
 shard0=(
   dashboard_backoff_when_a_sink_dies_then_live_again
   dashboard_relays_three_destinations_added_over_http
   relays_ffmpeg_publish_to_a_local_sink
   dashboard_never_exposes_stream_keys
+  a_silent_publisher_releases_the_claim_and_the_next_publish_goes_live
+  pending_accepts_are_capped_and_idle_ones_close
 )
-# ~91s
+# ~91s, plus the keyframe-wait recovery
 shard1=(
   disabling_one_saved_destination_stops_only_that_output
   a_paused_reader_resumes_on_a_keyframe_without_reconnect
   relays_ffmpeg_publish_to_three_sinks
   a_missing_name_is_reported_without_waiting_for_a_keyframe
+  a_source_without_a_keyframe_errors_then_recovers
 )
-# ~92s
+# ~92s, plus the silent TLS handshake
 shard2=(
   dashboard_toggle_disables_one_destination
   reconnects_a_killed_sink_without_stalling_the_others
   relays_ffmpeg_over_rtmps_and_a_bad_cert_is_a_destination_error
   a_fast_publisher_is_not_forwarded_faster_than_realtime
+  a_silent_tls_handshake_errors_and_the_other_destination_stays_live
 )
-# ~100s
+# ~100s, plus the write-stall deadline
 shard3=(
   dashboard_stop_drops_destinations_and_keeps_ingest
   a_blackhole_hits_backoff_at_the_connect_timeout
@@ -37,6 +41,7 @@ shard3=(
   cli_dest_key_from_the_environment_is_not_in_argv
   stream_keys_never_appear_in_trace_logs
   five_source_restarts_keep_monotonic_timestamps
+  a_sink_that_stops_reading_hits_the_write_deadline
 )
 
 term() {

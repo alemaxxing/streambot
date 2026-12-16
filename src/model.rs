@@ -1,7 +1,7 @@
+use crate::timeouts::IO;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 /// A stream key or other credential. `Debug` and `Display` never show the value.
 #[derive(Clone, PartialEq, Eq)]
@@ -251,7 +251,7 @@ impl Destination {
         let host = self.host();
         let port = self.url.port();
         let lookup = tokio::net::lookup_host((host, port));
-        let mut addrs = tokio::time::timeout(Duration::from_secs(10), lookup)
+        let mut addrs = tokio::time::timeout(IO, lookup)
             .await
             .map_err(|_| explain_destination_error(&format!("resolve {host} timed out")))?
             .map_err(|e| explain_destination_error(&format!("resolve {host}: {e}")))?;
@@ -859,6 +859,11 @@ mod tests {
             ("publish rejected (NetStream.Publish.BadName)", rejected),
             ("NetStream.Publish.BadName", rejected),
             ("handshake timed out", silent),
+            ("tls handshake timed out", silent),
+            (
+                "connect to rtmps://127.0.0.1:9/live: tls handshake timed out",
+                silent,
+            ),
             ("connect to rtmp://192.0.2.1:1935/live timed out", silent),
             ("timed out waiting for the destination", silent),
             (
@@ -883,6 +888,8 @@ mod tests {
             assert_eq!(explain_destination_error(&got), got);
         }
         assert!(!explain_destination_error("destination write timed out").contains("didn't answer"));
+        let keyframe = "No keyframe from the source in 10s. Set OBS keyframe interval to 2s.";
+        assert_eq!(explain_destination_error(keyframe), keyframe);
     }
 
     #[test]
