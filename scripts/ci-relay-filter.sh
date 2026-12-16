@@ -13,6 +13,7 @@ shard0=(
   dashboard_relays_three_destinations_added_over_http
   relays_ffmpeg_publish_to_a_local_sink
   dashboard_never_exposes_stream_keys
+  dashboard_rejects_foreign_host_and_requires_token_on_writes
   a_silent_publisher_releases_the_claim_and_the_next_publish_goes_live
   pending_accepts_are_capped_and_idle_ones_close
 )

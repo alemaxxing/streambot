@@ -38,6 +38,8 @@ The dashboard address, as `host:port` or `[ipv6]:port`. The default is `127.0.0.
 
 You open the dashboard at `http://` plus that address. `127.0.0.1` and `::1` are loopback. `0.0.0.0`, `::`, and any other address require a dashboard token. An empty token counts as no token. For `0.0.0.0:8080` the process prints `refusing to bind the dashboard on 0.0.0.0:8080: a non-loopback address requires --dashboard-token or STREAMBOT_DASHBOARD_TOKEN` and exits 2. Other addresses are named in that same sentence.
 
+The browser `Host` header has to name an allowed host. Built-in names and `STREAMBOT_ALLOWED_HOSTS` are described under that variable. A name that is not allowed gets 421 and the body `unrecognized host`.
+
 A missing value prints `missing value for --http`. A value that is not a socket address prints `bad dashboard address` and the value.
 
 ### --dashboard-token
@@ -100,7 +102,7 @@ Same as `--help`.
 
 ## Environment variables
 
-Each variable below is read from the process environment. A matching flag wins, where a flag exists. `STREAMBOT_WHIP_UDP`, `STREAMBOT_WHIP_IP`, and `STREAMBOT_TLS_CA` have no flag.
+Each variable below is read from the process environment. A matching flag wins, where a flag exists. `STREAMBOT_ALLOWED_HOSTS`, `STREAMBOT_WHIP_UDP`, `STREAMBOT_WHIP_IP`, and `STREAMBOT_TLS_CA` have no flag.
 
 ### STREAMBOT_LISTEN
 
@@ -119,6 +121,18 @@ Same as `--http`. The default when unset is `127.0.0.1:8080`. The Docker image s
 ### STREAMBOT_DASHBOARD_TOKEN
 
 Same as `--dashboard-token`. Unset means no token. A value that is empty or only whitespace means no token. The Docker image does not set this variable. The process exits if the image bind is left on `0.0.0.0:8080` and this variable is empty.
+
+### STREAMBOT_ALLOWED_HOSTS
+
+Extra names the dashboard accepts in the `Host` header. There is no flag. Unset or empty adds no names. The Docker image does not set this variable.
+
+Stream Bot splits the value on commas, trims each entry, and drops empty entries. An entry is a hostname, an IPv4 address, or an IPv6 address in brackets. Add `:port` or `]:port` to allow that host only on that port. Without a port, the entry is allowed on the bound dashboard port.
+
+`localhost`, `127.0.0.1`, and `[::1]` are always allowed, on any port. The bound address is allowed on the bound port. Every other `Host` is rejected with 421 and the plain body `unrecognized host`. The check runs on every route, including `/`, `/assets/{*path}`, `/api/events`, and `/api/whip`.
+
+A bad entry aborts startup with `bad STREAMBOT_ALLOWED_HOSTS` and the entry, and exit 1. Comparison ignores ASCII case.
+
+The Docker image binds `0.0.0.0:8080`. Opening the published port as `http://127.0.0.1:8080` or `http://localhost:8080` works without this variable, because those names are built in. That still holds when Docker publishes a different host port: the `Host` header carries the host port, and the three loopback names match any port. A LAN name is not built in. Set this variable to the name the browser uses, for example `streambox.local` when that name uses the dashboard port, or `streambox.local:9090` when the published port is 9090. A machine address such as `192.168.1.10` is the same kind of entry. `0.0.0.0` in the bind address is not the name a browser sends.
 
 ### STREAMBOT_DATA_DIR
 

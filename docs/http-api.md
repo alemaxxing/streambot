@@ -22,13 +22,21 @@ The response does not echo the token. `/`, `/favicon.svg`, `/area-capture.js`, a
 
 When no token is set, those API routes accept requests with no `Authorization` header. A non-loopback dashboard refuses to start without a token, so this only happens on loopback.
 
-Writes are `POST`, `PUT`, `PATCH`, and `DELETE`. A write is rejected with 403 when `Sec-Fetch-Site` is present and is not `same-origin` or `none`. A write is also rejected when `Origin` is present and its host does not match the `Host` header, comparison without case. A missing `Host` with an `Origin` is rejected too. The body is:
+Every route, including `/`, `/favicon.svg`, `/area-capture.js`, `/assets/{*path}`, `/api/events`, and `/api/whip`, requires a `Host` header on the allowlist. The allowlist is `localhost`, `127.0.0.1`, `[::1]`, the bound address on the bound port, and `STREAMBOT_ALLOWED_HOSTS`. Anything else returns 421 and a plain body:
+
+```text
+unrecognized host
+```
+
+This check runs first. The names and the Docker LAN case are in [Configuration](configuration.md).
+
+Writes are `POST`, `PUT`, `PATCH`, and `DELETE`. A write is rejected with 403 when `Sec-Fetch-Site` is present and is not `same-origin` or `none`. A write is also rejected when `Origin` is present and its host is not on that same allowlist. A missing `Origin` is allowed. The body is:
 
 ```json
 {"error":"cross-origin request rejected"}
 ```
 
-This check runs before the token check. `GET` does not use it. Responses do not send `Access-Control-Allow-Origin`.
+This origin check runs after the host check and before the token check. `GET` does not use it. Responses do not send `Access-Control-Allow-Origin`.
 
 A request that does not match a route returns 404 with an empty body. A known route with the wrong method returns 405.
 

@@ -24,7 +24,7 @@ Keys you pass inside `--dest` or `STREAMBOT_DEST` are not written to this direct
 
 Error strings that Stream Bot builds for a destination pass through a replace of that destination's key text with `[redacted]`. The relay log line is scrubbed the same way. The dashboard token is not written to the data directory. A 401 body is `{"error":"unauthorized"}` and does not contain the token you sent.
 
-The comparison of the bearer token walks the full value, including a length difference, and does not return at the first byte that differs. The ingest key comparison walks the full value the same way.
+The dashboard token is a `Secret`. The bearer check and the ingest key check each hash both strings with SHA-256 and compare those equal-length digests with `subtle` `ConstantTimeEq`. The comparison does not return at the first differing byte.
 
 ## Dashboard token
 
@@ -34,7 +34,15 @@ When a token is set, every `/api/` route requires `Authorization: Bearer` and th
 
 Anyone who can call the API can add a destination, replace a key, or read status. Treat the token as a bearer secret.
 
-Writes from another origin are rejected before the token is checked. The rule is in [HTTP API](http-api.md). Responses do not send CORS headers.
+## Host header
+
+Every request is rejected unless `Host` is on the allowlist. The built-in names are `localhost`, `127.0.0.1`, and `[::1]`, on any port, plus the bound address on the bound port. `STREAMBOT_ALLOWED_HOSTS` adds names. The list, and how a LAN name is added for Docker, is in [Configuration](configuration.md).
+
+A rejected request gets 421 and the plain body `unrecognized host`. This runs before the token check, on pages, assets, `/api/events`, and `/api/whip`.
+
+A page whose name resolves to `127.0.0.1` can send `Origin` and `Host` that match each other. The allowlist rejects that name unless you added it. Loopback names stay allowed so the published Docker port `127.0.0.1:8080` and `localhost:8080` open without an extra name. Those names match any port because Docker can publish a host port that is not the port inside the container.
+
+Writes still require `Origin` to be absent or to name an allowed host. `GET` does not use that rule. The status codes are in [HTTP API](http-api.md). Responses do not send CORS headers.
 
 ## Binding beyond loopback
 

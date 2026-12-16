@@ -1,6 +1,4 @@
-use crate::model::{
-    constant_time_eq, redact_stream_url, scrub, DestId, Destination, Secret, StoredId,
-};
+use crate::model::{redact_stream_url, scrub, DestId, Destination, Secret, StoredId};
 use crate::presets;
 use crate::status::{Board, RelaySwitch, Snapshot};
 use crate::store::Store;
@@ -25,9 +23,10 @@ struct AppState {
     store: Arc<Store>,
     board: Arc<Board>,
     relay: Arc<RelaySwitch>,
-    token: Option<Arc<str>>,
+    token: Option<Secret>,
     whip: Arc<WhipHub>,
     listen: ListenInfo,
+    hosts: HostAllow,
     ephemeral: Vec<Destination>,
 }
 
@@ -104,22 +103,25 @@ fn peer_may_see_ingest_key(peer: IpAddr) -> bool {
     peer.is_loopback()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn router(
     store: Arc<Store>,
     board: Arc<Board>,
     relay: Arc<RelaySwitch>,
-    token: Option<String>,
+    token: Option<Secret>,
     whip: Arc<WhipHub>,
     listen: ListenInfo,
+    hosts: HostAllow,
     ephemeral: Vec<Destination>,
 ) -> Router {
     let state = AppState {
         store,
         board,
         relay,
-        token: token.map(Arc::<str>::from),
+        token,
         whip,
         listen,
+        hosts,
         ephemeral,
     };
     Router::new()
@@ -142,7 +144,10 @@ pub(crate) fn router(
 }
 
 async fn gate(State(st): State<AppState>, request: Request, next: Next) -> Response {
-    if is_write(request.method()) && cross_origin(request.headers()) {
+    if !host_allowed(request.headers(), &st.hosts) {
+        return unrecognized_host();
+    }
+    if is_write(request.method()) && cross_origin(request.headers(), &st.hosts) {
         return (
             StatusCode::FORBIDDEN,
             Json(ErrorBody {
@@ -152,7 +157,7 @@ async fn gate(State(st): State<AppState>, request: Request, next: Next) -> Respo
             .into_response();
     }
     if request.uri().path().starts_with("/api/") {
-        if let Some(token) = st.token.as_deref() {
+        if let Some(token) = st.token.as_ref() {
             if !bearer_ok(request.headers(), token) {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -167,6 +172,15 @@ async fn gate(State(st): State<AppState>, request: Request, next: Next) -> Respo
     next.run(request).await
 }
 
+fn unrecognized_host() -> Response {
+    (
+        StatusCode::MISDIRECTED_REQUEST,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "unrecognized host",
+    )
+        .into_response()
+}
+
 fn is_write(method: &Method) -> bool {
     matches!(
         method,
@@ -174,36 +188,179 @@ fn is_write(method: &Method) -> bool {
     )
 }
 
-fn cross_origin(headers: &HeaderMap) -> bool {
+fn cross_origin(headers: &HeaderMap, hosts: &HostAllow) -> bool {
     if let Some(site) = header_str(headers, "sec-fetch-site") {
         if site != "same-origin" && site != "none" {
             return true;
         }
     }
     if let Some(origin) = header_str(headers, header::ORIGIN.as_str()) {
-        let Some(host) = header_str(headers, header::HOST.as_str()) else {
-            return true;
-        };
-        if !origin_matches(origin, host) {
-            return true;
-        }
+        return !origin_allowed(origin, hosts);
     }
     false
 }
 
-fn origin_matches(origin: &str, host: &str) -> bool {
+fn origin_allowed(origin: &str, hosts: &HostAllow) -> bool {
     let Some((_, rest)) = origin.split_once("://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.eq_ignore_ascii_case(host)
+    !authority.is_empty() && hosts.permits(authority)
+}
+
+fn host_allowed(headers: &HeaderMap, hosts: &HostAllow) -> bool {
+    header_str(headers, header::HOST.as_str()).is_some_and(|host| hosts.permits(host))
+}
+
+/// Names the dashboard accepts in `Host`.
+///
+/// `localhost`, `127.0.0.1`, and `::1` match on any port, so a published
+/// Docker port still opens. The bound address matches on the bound port.
+/// Names from `STREAMBOT_ALLOWED_HOSTS` are added on top.
+#[derive(Clone, Debug)]
+pub(crate) struct HostAllow {
+    port: u16,
+    bound: String,
+    names: Vec<String>,
+    pinned: Vec<(String, u16)>,
+}
+
+impl HostAllow {
+    pub(crate) fn from_bound(addr: SocketAddr, extra: &str) -> Result<Self, String> {
+        let mut names = Vec::new();
+        let mut pinned = Vec::new();
+        for entry in extra.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (host, port) = split_configured_host(entry)?;
+            match port {
+                Some(port) => pinned.push((host, port)),
+                None => names.push(host),
+            }
+        }
+        Ok(Self {
+            port: addr.port(),
+            bound: addr.ip().to_string(),
+            names,
+            pinned,
+        })
+    }
+
+    fn permits(&self, authority: &str) -> bool {
+        let authority = authority.trim();
+        if authority.is_empty()
+            || authority
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return false;
+        }
+        let lower = authority.to_ascii_lowercase();
+        let (host, port) = match split_host_port(&lower) {
+            Some((host, port)) => (normalize_host(host), Some(port)),
+            None => (normalize_host(&lower), None),
+        };
+        if is_loopback_name(&host) {
+            return true;
+        }
+        let Some(port) = port else {
+            return false;
+        };
+        if port == self.port && (host == self.bound || self.names.iter().any(|name| name == &host))
+        {
+            return true;
+        }
+        self.pinned
+            .iter()
+            .any(|(name, pinned)| name == &host && *pinned == port)
+    }
+}
+
+fn is_loopback_name(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn normalize_host(host: &str) -> String {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        ip.to_string()
+    } else {
+        host.to_ascii_lowercase()
+    }
+}
+
+fn split_configured_host(entry: &str) -> Result<(String, Option<u16>), String> {
+    if entry.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#' | '*')
+    }) {
+        return Err(format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"));
+    }
+    let (host, port) = if let Some(rest) = entry.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err(format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"));
+        };
+        if host.is_empty() {
+            return Err(format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"));
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            let Some(raw) = after.strip_prefix(':') else {
+                return Err(format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"));
+            };
+            Some(parse_port(raw, entry)?)
+        };
+        (host, port)
+    } else if entry.matches(':').count() > 1 {
+        return Err(format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"));
+    } else if let Some((host, raw)) = entry.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"));
+        }
+        (host, Some(parse_port(raw, entry)?))
+    } else {
+        (entry, None)
+    };
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return Err(format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"));
+    }
+    Ok((host, port))
+}
+
+fn parse_port(raw: &str, entry: &str) -> Result<u16, String> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"));
+    }
+    raw.parse::<u16>()
+        .map_err(|_| format!("bad STREAMBOT_ALLOWED_HOSTS {entry}"))
+}
+
+fn split_host_port(authority: &str) -> Option<(&str, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let raw = after.strip_prefix(':')?;
+        if host.is_empty() || raw.is_empty() {
+            return None;
+        }
+        let port = raw.parse().ok()?;
+        Some((host, port))
+    } else {
+        let (host, raw) = authority.rsplit_once(':')?;
+        if host.is_empty() || host.contains(':') || raw.is_empty() {
+            return None;
+        }
+        let port = raw.parse().ok()?;
+        Some((host, port))
+    }
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
+fn bearer_ok(headers: &HeaderMap, token: &Secret) -> bool {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -216,8 +373,8 @@ fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
     token_eq(token, got)
 }
 
-fn token_eq(expected: &str, got: &str) -> bool {
-    constant_time_eq(expected, got)
+fn token_eq(expected: &Secret, got: &str) -> bool {
+    expected.matches(got)
 }
 
 async fn index() -> impl IntoResponse {
@@ -765,30 +922,73 @@ mod tests {
 
     #[test]
     fn token_compare_rejects_a_different_length_and_value() {
-        assert!(token_eq("abc", "abc"));
-        assert!(!token_eq("abc", "abd"));
-        assert!(!token_eq("abc", "abcd"));
-        assert!(!token_eq("abcd", "abc"));
-        assert!(!token_eq("token", ""));
+        let token = Secret::new("abc");
+        assert!(token_eq(&token, "abc"));
+        assert!(!token_eq(&token, "abd"));
+        assert!(!token_eq(&token, "abcd"));
+        assert!(!token_eq(&Secret::new("abcd"), "abc"));
+        assert!(!token_eq(&Secret::new("token"), ""));
     }
 
     #[test]
-    fn origin_must_match_the_host() {
-        assert!(origin_matches("http://127.0.0.1:8080", "127.0.0.1:8080"));
-        assert!(!origin_matches("https://evil.example", "127.0.0.1:8080"));
-        assert!(!origin_matches("http://127.0.0.1:9", "127.0.0.1:8080"));
-        assert!(!origin_matches("null", "127.0.0.1:8080"));
+    fn host_allowlist_accepts_loopback_names_and_configured_hosts() {
+        let open = HostAllow::from_bound(
+            "0.0.0.0:8080".parse().unwrap(),
+            " lan.example , box.local:9090 ",
+        )
+        .unwrap();
+        assert!(open.permits("127.0.0.1:8080"));
+        assert!(open.permits("127.0.0.1:54321"));
+        assert!(open.permits("LocalHost:8080"));
+        assert!(open.permits("[::1]:8080"));
+        assert!(open.permits("[0:0:0:0:0:0:0:1]:9"));
+        assert!(open.permits("0.0.0.0:8080"));
+        assert!(!open.permits("0.0.0.0:1"));
+        assert!(open.permits("lan.example:8080"));
+        assert!(open.permits("LAN.example:8080"));
+        assert!(!open.permits("lan.example:9090"));
+        assert!(open.permits("box.local:9090"));
+        assert!(!open.permits("box.local:8080"));
+        assert!(!open.permits("attacker.example:8080"));
+        assert!(!open.permits("attacker.example:54321"));
+        assert!(!open.permits(""));
+
+        let loopback = HostAllow::from_bound("127.0.0.1:8080".parse().unwrap(), "").unwrap();
+        assert!(loopback.permits("127.0.0.1:8080"));
+        assert!(loopback.permits("localhost:8080"));
+        assert!(!loopback.permits("attacker.example:8080"));
+
+        let err = HostAllow::from_bound("127.0.0.1:8080".parse().unwrap(), "bad host").unwrap_err();
+        assert!(err.contains("bad STREAMBOT_ALLOWED_HOSTS"), "{err}");
+        assert!(err.contains("bad host"), "{err}");
+        assert!(HostAllow::from_bound("127.0.0.1:8080".parse().unwrap(), "[::1").is_err());
+        assert!(HostAllow::from_bound("127.0.0.1:8080".parse().unwrap(), " , ").is_ok());
+    }
+
+    #[test]
+    fn origin_must_name_an_allowed_host() {
+        let hosts =
+            HostAllow::from_bound("127.0.0.1:8080".parse().unwrap(), "lan.example").unwrap();
+        assert!(origin_allowed("http://127.0.0.1:8080", &hosts));
+        assert!(origin_allowed("http://localhost:9", &hosts));
+        assert!(origin_allowed("http://lan.example:8080", &hosts));
+        assert!(!origin_allowed("https://evil.example", &hosts));
+        assert!(!origin_allowed("http://lan.example:9", &hosts));
+        assert!(!origin_allowed("null", &hosts));
 
         let mut headers = HeaderMap::new();
         headers.insert("origin", HeaderValue::from_static("https://evil.example"));
         headers.insert("host", HeaderValue::from_static("127.0.0.1:8080"));
-        assert!(cross_origin(&headers));
+        assert!(cross_origin(&headers, &hosts));
 
         headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:8080"));
-        assert!(!cross_origin(&headers));
+        assert!(!cross_origin(&headers, &hosts));
+
+        headers.insert("origin", HeaderValue::from_static("http://localhost:8080"));
+        assert!(!cross_origin(&headers, &hosts));
 
         headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(cross_origin(&headers));
+        assert!(cross_origin(&headers, &hosts));
     }
 
     #[test]
@@ -878,6 +1078,8 @@ mod tests {
         let whip_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let whip =
             crate::whip::WhipHub::new(whip_sock, slot, joins, Arc::clone(&board), None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let app = router(
             store,
             board,
@@ -885,10 +1087,9 @@ mod tests {
             None,
             whip,
             ListenInfo::from_bound("127.0.0.1:1935".parse().unwrap(), Some(Secret::new(secret))),
+            HostAllow::from_bound(addr, "").unwrap(),
             Vec::new(),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -983,6 +1184,8 @@ mod tests {
         let whip_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let whip =
             crate::whip::WhipHub::new(whip_sock, slot, joins, Arc::clone(&board), None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let app = router(
             store,
             board,
@@ -990,10 +1193,9 @@ mod tests {
             None,
             whip,
             ListenInfo::from_bound("127.0.0.1:1935".parse().unwrap(), None),
+            HostAllow::from_bound(addr, "").unwrap(),
             Vec::new(),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -1056,6 +1258,8 @@ mod tests {
         let whip_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let whip =
             crate::whip::WhipHub::new(whip_sock, slot, joins, Arc::clone(&board), None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let app = router(
             store,
             board,
@@ -1063,10 +1267,9 @@ mod tests {
             None,
             whip,
             ListenInfo::from_bound("127.0.0.1:1935".parse().unwrap(), None),
+            HostAllow::from_bound(addr, "").unwrap(),
             Vec::new(),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });

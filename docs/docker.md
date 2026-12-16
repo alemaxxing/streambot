@@ -38,6 +38,8 @@ An empty `STREAMBOT_DASHBOARD_TOKEN` makes the process exit. The error says a no
 
 Open http://127.0.0.1:8080.
 
+`127.0.0.1` and `localhost` are allowed `Host` names, on the published port, so this command does not need `STREAMBOT_ALLOWED_HOSTS`. A LAN hostname is not in that list. Set `STREAMBOT_ALLOWED_HOSTS` to the name the browser uses. When the published dashboard port is not 8080, put that port on the entry. The forms are in [Configuration](configuration.md).
+
 The page shows a token field because the process inside the container binds `0.0.0.0`. Paste the token and click Save token. The token stays in that tab until you close it.
 
 Requests without the token get HTTP 401 and `unauthorized`.

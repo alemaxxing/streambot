@@ -16,6 +16,19 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Hash both sides, then compare the equal-length digests.
+    pub(crate) fn matches(&self, got: &str) -> bool {
+        digest_eq(self.0.as_bytes(), got.as_bytes())
+    }
+}
+
+fn digest_eq(expected: &[u8], got: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    let left = Sha256::digest(expected);
+    let right = Sha256::digest(got);
+    bool::from(left.as_slice().ct_eq(right.as_slice()))
 }
 
 impl fmt::Debug for Secret {
@@ -127,22 +140,6 @@ impl Serialize for DestId {
             Self::Cli(id) => serializer.serialize_str(&id.to_string()),
         }
     }
-}
-
-/// Compare two secrets without returning at the first byte that differs.
-pub(crate) fn constant_time_eq(expected: &str, got: &str) -> bool {
-    let a = expected.as_bytes();
-    let b = got.as_bytes();
-    let mut diff = a.len() ^ b.len();
-    for (left, right) in a.iter().zip(b.iter()) {
-        diff |= (*left ^ *right) as usize;
-    }
-    let longer = if a.len() > b.len() { a } else { b };
-    let shared = a.len().min(b.len());
-    for byte in &longer[shared..] {
-        diff |= *byte as usize;
-    }
-    diff == 0
 }
 
 /// `rtmp://` or `rtmps://` server URL. The stream key is never part of this value.
@@ -757,6 +754,11 @@ mod tests {
         assert!(!rendered.contains("super-secret-key"));
         assert!(rendered.contains("[redacted]"));
         assert_eq!(secret.expose(), "super-secret-key");
+        assert!(secret.matches("super-secret-key"));
+        assert!(!secret.matches("super-secret-kez"));
+        assert!(!secret.matches("super-secret-key-extra"));
+        assert!(!secret.matches("super-secret-ke"));
+        assert!(!secret.matches(""));
     }
 
     #[test]
