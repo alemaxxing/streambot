@@ -7,10 +7,11 @@ import { description as defaultDescription, title as defaultTitle } from "../dat
 interface Props {
   title?: string;
   description?: string;
+  path?: string;
 }
 
-const { title = defaultTitle, description = defaultDescription } = Astro.props;
-const canonical = new URL("/", Astro.site);
+const { title = defaultTitle, description = defaultDescription, path = "/" } = Astro.props;
+const canonical = new URL(path, Astro.site);
 const image = new URL("/og.png", Astro.site);
 const imageAlt = "Stream Bot, free self-hosted multistreaming software";
 ---

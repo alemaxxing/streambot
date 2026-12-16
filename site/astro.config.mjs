@@ -1,6 +1,9 @@
 import { defineConfig, fontProviders } from "astro/config";
 import sitemap from "@astrojs/sitemap";
+import { satteri } from "@astrojs/markdown-satteri";
 import { fileURLToPath } from "node:url";
+import { docsMarkdownPlugin } from "./scripts/docs-markdown.mjs";
+import { closeMermaid } from "./scripts/mermaid.mjs";
 
 // The domain is not chosen yet. Set SITE_URL to the origin you will serve,
 // with no path, for example https://example.com. Canonical, sitemap, Open
@@ -17,9 +20,32 @@ export default defineConfig({
   trailingSlash: "never",
   integrations: [
     sitemap({
-      filter: (page) => new URL(page).pathname === "/",
+      filter: (page) => {
+        const path = new URL(page).pathname;
+        return path === "/" || path === "/docs" || path.startsWith("/docs/");
+      },
     }),
+    {
+      name: "streambot-mermaid",
+      hooks: {
+        "astro:build:done": async () => {
+          await closeMermaid();
+        },
+      },
+    },
   ],
+  markdown: {
+    processor: satteri({
+      mdastPlugins: [docsMarkdownPlugin],
+    }),
+    syntaxHighlight: {
+      type: "shiki",
+      excludeLangs: ["mermaid", "math"],
+    },
+    shikiConfig: {
+      theme: "github-dark",
+    },
+  },
   security: {
     csp: {
       directives: [
@@ -31,6 +57,13 @@ export default defineConfig({
         "font-src 'self'",
         "connect-src 'self' https://api.github.com",
       ],
+      styleDirective: {
+        resources: [
+          { resource: "'self'", kind: "element" },
+          { resource: "'unsafe-inline'", kind: "element" },
+          { resource: "'unsafe-inline'", kind: "attribute" },
+        ],
+      },
     },
   },
   fonts: [
