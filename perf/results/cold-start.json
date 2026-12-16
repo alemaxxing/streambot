@@ -1,0 +1,113 @@
+{
+  "summary": {
+    "bin": "/agent/repos/streambot/target/release/streambot",
+    "runs_each": 5,
+    "order": "alternating fresh/warm",
+    "fresh_dashboard_ms": {
+      "median": 2.91,
+      "min": 2.85,
+      "max": 2.92,
+      "n": 5
+    },
+    "fresh_rtmp_handshake_ms": {
+      "median": 2.95,
+      "min": 2.79,
+      "max": 2.99,
+      "n": 5
+    },
+    "warm_dashboard_ms": {
+      "median": 2.78,
+      "min": 2.76,
+      "max": 2.91,
+      "n": 5
+    },
+    "warm_rtmp_handshake_ms": {
+      "median": 2.83,
+      "min": 2.79,
+      "max": 2.97,
+      "n": 5
+    }
+  },
+  "samples": [
+    {
+      "dashboard_ms": 2.91,
+      "rtmp_handshake_ms": 2.79,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "fresh",
+      "i": 0
+    },
+    {
+      "dashboard_ms": 2.76,
+      "rtmp_handshake_ms": 2.83,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "warm",
+      "i": 0
+    },
+    {
+      "dashboard_ms": 2.85,
+      "rtmp_handshake_ms": 2.8,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "fresh",
+      "i": 1
+    },
+    {
+      "dashboard_ms": 2.78,
+      "rtmp_handshake_ms": 2.81,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "warm",
+      "i": 1
+    },
+    {
+      "dashboard_ms": 2.92,
+      "rtmp_handshake_ms": 2.95,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "fresh",
+      "i": 2
+    },
+    {
+      "dashboard_ms": 2.91,
+      "rtmp_handshake_ms": 2.97,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "warm",
+      "i": 2
+    },
+    {
+      "dashboard_ms": 2.91,
+      "rtmp_handshake_ms": 2.99,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "fresh",
+      "i": 3
+    },
+    {
+      "dashboard_ms": 2.82,
+      "rtmp_handshake_ms": 2.88,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "warm",
+      "i": 3
+    },
+    {
+      "dashboard_ms": 2.89,
+      "rtmp_handshake_ms": 2.95,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "fresh",
+      "i": 4
+    },
+    {
+      "dashboard_ms": 2.76,
+      "rtmp_handshake_ms": 2.79,
+      "rtmp_bytes": 3073,
+      "exit": -15,
+      "kind": "warm",
+      "i": 4
+    }
+  ]
+}

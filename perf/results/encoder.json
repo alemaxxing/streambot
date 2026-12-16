@@ -1,0 +1,166 @@
+[
+  {
+    "mode": "camera",
+    "enc": {
+      "hint": "",
+      "settings": {
+        "aspectRatio": 1.3333333333333333,
+        "deviceId": "033b1043fc61684dba312ffdae17e87afe5202b43304f52e925778c04b6753d4",
+        "exposureMode": "manual",
+        "exposureTime": 50,
+        "focusDistance": 50,
+        "focusMode": "manual",
+        "frameRate": 20,
+        "groupId": "1b211e2b9ef92a6e053d5e8b9143883a5448d0aa049f3fa6c9979d2b3b7ff9bb",
+        "height": 480,
+        "resizeMode": "none",
+        "width": 640
+      },
+      "params": {
+        "codecs": [],
+        "headerExtensions": [],
+        "rtcp": {
+          "cname": "4e44BsT/aM7G+5CV",
+          "reducedSize": false
+        },
+        "encodings": [
+          {
+            "active": true,
+            "adaptivePtime": false,
+            "maxBitrate": 2500000,
+            "networkPriority": "low",
+            "priority": "low"
+          }
+        ],
+        "transactionId": "3a00e2eb-a4d7-47a6-9f1d-5c92d359ff69"
+      },
+      "paramError": null,
+      "degradationPreference": null,
+      "maxBitrate": 2500000
+    },
+    "h264": [
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f"
+    ],
+    "profiles": [
+      "42e01f",
+      "42e01f",
+      "42001f",
+      "42001f",
+      "4d001f",
+      "4d001f"
+    ],
+    "sdp_has_h264": true
+  },
+  {
+    "mode": "screen",
+    "enc": {
+      "hint": "",
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "cursor": "never",
+        "deviceId": "screen:-3:0",
+        "displaySurface": "monitor",
+        "frameRate": 30,
+        "height": 450,
+        "logicalSurface": true,
+        "resizeMode": "crop-and-scale",
+        "width": 800
+      },
+      "params": {
+        "codecs": [],
+        "headerExtensions": [],
+        "rtcp": {
+          "cname": "qH9Jzpp+W+VVVxYv",
+          "reducedSize": false
+        },
+        "encodings": [
+          {
+            "active": true,
+            "adaptivePtime": false,
+            "maxBitrate": 2500000,
+            "networkPriority": "low",
+            "priority": "low"
+          }
+        ],
+        "transactionId": "5844b94f-fc60-46bf-a6c3-0eecd4d28789"
+      },
+      "paramError": null,
+      "degradationPreference": null,
+      "maxBitrate": 2500000
+    },
+    "h264": [
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f"
+    ],
+    "profiles": [
+      "42e01f",
+      "42e01f",
+      "42001f",
+      "42001f",
+      "4d001f",
+      "4d001f"
+    ],
+    "sdp_has_h264": true
+  },
+  {
+    "mode": "area",
+    "enc": {
+      "hint": "",
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "deviceId": "Ms1wt/+XNGvRKlzkDpkQ5IaOi/CseIfYZiTbH3K2VYyvmgyexmdb72AmW52V04qfivdoPKe637ux+L3QserrEA==",
+        "frameRate": 30,
+        "height": 1080,
+        "resizeMode": "none",
+        "width": 1920
+      },
+      "params": {
+        "codecs": [],
+        "headerExtensions": [],
+        "rtcp": {
+          "cname": "us9SzHe9jclnBDGe",
+          "reducedSize": false
+        },
+        "encodings": [
+          {
+            "active": true,
+            "adaptivePtime": false,
+            "maxBitrate": 2500000,
+            "networkPriority": "low",
+            "priority": "low"
+          }
+        ],
+        "transactionId": "8968c1af-0d2b-4f22-947b-95129b75437b"
+      },
+      "paramError": null,
+      "degradationPreference": null,
+      "maxBitrate": 2500000
+    },
+    "h264": [
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+      "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
+      "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f"
+    ],
+    "profiles": [
+      "42e01f",
+      "42e01f",
+      "42001f",
+      "42001f",
+      "4d001f",
+      "4d001f"
+    ],
+    "sdp_has_h264": true
+  }
+]

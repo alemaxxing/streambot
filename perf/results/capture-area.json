@@ -1,0 +1,433 @@
+{
+  "realDisplay": {
+    "ok": true,
+    "settings": {
+      "aspectRatio": 1.3333333333333333,
+      "cursor": "never",
+      "deviceId": "screen:-3:0",
+      "displaySurface": "monitor",
+      "frameRate": 30,
+      "height": 600,
+      "logicalSurface": true,
+      "resizeMode": "crop-and-scale",
+      "width": 800
+    }
+  },
+  "caps": [
+    {
+      "mimeType": "video/VP8",
+      "sdpFmtpLine": ""
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f"
+    }
+  ],
+  "samples": [
+    {
+      "mode": "area",
+      "i": 0,
+      "source": "canvas-1080p30",
+      "overlap": {
+        "button": {
+          "x": 636,
+          "y": 1347.375,
+          "w": 128,
+          "h": 40
+        },
+        "overlay": {
+          "x": 58,
+          "y": 361,
+          "w": 684,
+          "h": 384
+        },
+        "hit": null
+      },
+      "frames": 183,
+      "processor": true,
+      "nonzero": "TypeError: Failed to execute 'copyTo' on 'VideoFrame': destination is not large enough.",
+      "duration_ms": 8036.699999999953,
+      "draws": 87,
+      "width": 1920,
+      "height": 1080,
+      "capture_fps": 30,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "deviceId": "KlK9IsHcnShDaH2SrZjtuMMo7XTNYGI9n5xUpYH6C7tXGFjaN4zcTus00HDqN1zG8Ck6XO2LJdWHi6hSTYXMUQ==",
+        "frameRate": 30,
+        "height": 1080,
+        "resizeMode": "none",
+        "width": 1920
+      },
+      "hint": "",
+      "enc": {
+        "hint": "",
+        "settings": {
+          "aspectRatio": 1.7777777777777777,
+          "deviceId": "3sA93RbCkF6vs2rCy3UHcX0w76J2THBElk70pD938EzyoYXSvmYi5qEyv2KngBQch2YIAjFH1KY7jBCEf4RAHA==",
+          "frameRate": 30,
+          "height": 1080,
+          "resizeMode": "none",
+          "width": 1920
+        },
+        "params": {
+          "codecs": [],
+          "headerExtensions": [],
+          "rtcp": {
+            "cname": "JgzPcY0J/bog6a5r",
+            "reducedSize": false
+          },
+          "encodings": [
+            {
+              "active": true,
+              "adaptivePtime": false,
+              "maxBitrate": 2500000,
+              "networkPriority": "low",
+              "priority": "low"
+            }
+          ],
+          "transactionId": "1f6b32a2-407a-41d8-ab2d-c4d5942a9ee5"
+        },
+        "paramError": null,
+        "degradationPreference": null,
+        "maxBitrate": 2500000
+      },
+      "cpu": {
+        "elapsed_sec": 8.042,
+        "renderer_cpu_pct": 3.36,
+        "gpu_cpu_pct": 356.27,
+        "browser_cpu_pct": 0.37
+      },
+      "profile_level_id": "42e01f",
+      "sdp_h264": true
+    },
+    {
+      "mode": "area",
+      "i": 1,
+      "source": "canvas-1080p30",
+      "overlap": {
+        "button": {
+          "x": 636,
+          "y": 1347.375,
+          "w": 128,
+          "h": 40
+        },
+        "overlay": {
+          "x": 58,
+          "y": 361,
+          "w": 684,
+          "h": 384
+        },
+        "hit": null
+      },
+      "frames": 182,
+      "processor": true,
+      "nonzero": "TypeError: Failed to execute 'copyTo' on 'VideoFrame': destination is not large enough.",
+      "duration_ms": 8010.5,
+      "draws": 90,
+      "width": 1920,
+      "height": 1080,
+      "capture_fps": 30,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "deviceId": "1VAD/9thpE9s6gkGXgfJ6Ay/dFUuXJ+nmuSZv4gL2t/GAXKtnPP6US79k/sLsW5EWqhYjFFRInF30gxmAX0aAA==",
+        "frameRate": 30,
+        "height": 1080,
+        "resizeMode": "none",
+        "width": 1920
+      },
+      "hint": "",
+      "enc": {
+        "hint": "",
+        "settings": {
+          "aspectRatio": 1.7777777777777777,
+          "deviceId": "RtvKdyht8bk2c2W5pPHHj4jsAkdMqL0I6LwzY0sT+sByQP3shppypecWSnd52DYFihDla074KFBYhaVJe9V70w==",
+          "frameRate": 30,
+          "height": 1080,
+          "resizeMode": "none",
+          "width": 1920
+        },
+        "params": {
+          "codecs": [],
+          "headerExtensions": [],
+          "rtcp": {
+            "cname": "QVwx/t4T345dte2u",
+            "reducedSize": false
+          },
+          "encodings": [
+            {
+              "active": true,
+              "adaptivePtime": false,
+              "maxBitrate": 2500000,
+              "networkPriority": "low",
+              "priority": "low"
+            }
+          ],
+          "transactionId": "edd0a197-c960-4b77-b2a6-cdca604d40a3"
+        },
+        "paramError": null,
+        "degradationPreference": null,
+        "maxBitrate": 2500000
+      },
+      "cpu": {
+        "elapsed_sec": 8.015,
+        "renderer_cpu_pct": 3.24,
+        "gpu_cpu_pct": 363.21,
+        "browser_cpu_pct": 0.5
+      },
+      "profile_level_id": "42e01f",
+      "sdp_h264": true
+    },
+    {
+      "mode": "area",
+      "i": 2,
+      "source": "canvas-1080p30",
+      "overlap": {
+        "button": {
+          "x": 636,
+          "y": 1347.375,
+          "w": 128,
+          "h": 40
+        },
+        "overlay": {
+          "x": 58,
+          "y": 361,
+          "w": 684,
+          "h": 384
+        },
+        "hit": null
+      },
+      "frames": 160,
+      "processor": true,
+      "nonzero": "TypeError: Failed to execute 'copyTo' on 'VideoFrame': destination is not large enough.",
+      "duration_ms": 8001.199999999953,
+      "draws": 96,
+      "width": 1920,
+      "height": 1080,
+      "capture_fps": 30,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "deviceId": "+cVIJ5j4/UdlLLSYYwVJPNPJi06jIQAt3gwzzopB9VjQfDDlFYCwemCQKjDc0pCG7fsTeau4YucWWVrNcYdlIg==",
+        "frameRate": 30,
+        "height": 1080,
+        "resizeMode": "none",
+        "width": 1920
+      },
+      "hint": "",
+      "enc": {
+        "hint": "",
+        "settings": {
+          "aspectRatio": 1.7777777777777777,
+          "deviceId": "BczHBPcY6SU3mOlARW0Tm7BClIps0c/0bgiVrpbcjRBGfrvf37u0Nl1cKXq5NIw3tUeFk7KUetsyY+lrAr96ZQ==",
+          "frameRate": 30,
+          "height": 1080,
+          "resizeMode": "none",
+          "width": 1920
+        },
+        "params": {
+          "codecs": [],
+          "headerExtensions": [],
+          "rtcp": {
+            "cname": "eYO4vwAWLiCVWVrV",
+            "reducedSize": false
+          },
+          "encodings": [
+            {
+              "active": true,
+              "adaptivePtime": false,
+              "maxBitrate": 2500000,
+              "networkPriority": "low",
+              "priority": "low"
+            }
+          ],
+          "transactionId": "cd57b1de-a9df-4401-935f-45e23a9fdb5e"
+        },
+        "paramError": null,
+        "degradationPreference": null,
+        "maxBitrate": 2500000
+      },
+      "cpu": {
+        "elapsed_sec": 8.005,
+        "renderer_cpu_pct": 3.5,
+        "gpu_cpu_pct": 354.15,
+        "browser_cpu_pct": 0.25
+      },
+      "profile_level_id": "42e01f",
+      "sdp_h264": true
+    },
+    {
+      "mode": "area",
+      "i": 3,
+      "source": "canvas-1080p30",
+      "overlap": {
+        "button": {
+          "x": 636,
+          "y": 1347.375,
+          "w": 128,
+          "h": 40
+        },
+        "overlay": {
+          "x": 58,
+          "y": 361,
+          "w": 684,
+          "h": 384
+        },
+        "hit": null
+      },
+      "frames": 174,
+      "processor": true,
+      "nonzero": "TypeError: Failed to execute 'copyTo' on 'VideoFrame': destination is not large enough.",
+      "duration_ms": 8028.600000000093,
+      "draws": 101,
+      "width": 1920,
+      "height": 1080,
+      "capture_fps": 30,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "deviceId": "sov/2YMu8kHR80aiKWr4Xkz9MbNuj1CNfBdhffimKq+roqJ4zKoGJbvoqszK+qN2RKhzhhnzQZ2CTQ5OYeBEVg==",
+        "frameRate": 30,
+        "height": 1080,
+        "resizeMode": "none",
+        "width": 1920
+      },
+      "hint": "",
+      "enc": {
+        "hint": "",
+        "settings": {
+          "aspectRatio": 1.7777777777777777,
+          "deviceId": "w/OB7aZFApa8H9+tetes23JVfVXypOTVvRwtZMkwWb19wvkSJ9EUnuo0Esyc4fQ/omD++BCwUJ+n261iP3ps6Q==",
+          "frameRate": 30,
+          "height": 1080,
+          "resizeMode": "none",
+          "width": 1920
+        },
+        "params": {
+          "codecs": [],
+          "headerExtensions": [],
+          "rtcp": {
+            "cname": "WTcQ0681VdJ2CUW1",
+            "reducedSize": false
+          },
+          "encodings": [
+            {
+              "active": true,
+              "adaptivePtime": false,
+              "maxBitrate": 2500000,
+              "networkPriority": "low",
+              "priority": "low"
+            }
+          ],
+          "transactionId": "2254fe20-3194-4639-9721-dd54609c81e8"
+        },
+        "paramError": null,
+        "degradationPreference": null,
+        "maxBitrate": 2500000
+      },
+      "cpu": {
+        "elapsed_sec": 8.033,
+        "renderer_cpu_pct": 3.24,
+        "gpu_cpu_pct": 365.84,
+        "browser_cpu_pct": 0.5
+      },
+      "profile_level_id": "42e01f",
+      "sdp_h264": true
+    },
+    {
+      "mode": "area",
+      "i": 4,
+      "source": "canvas-1080p30",
+      "overlap": {
+        "button": {
+          "x": 636,
+          "y": 1347.375,
+          "w": 128,
+          "h": 40
+        },
+        "overlay": {
+          "x": 58,
+          "y": 361,
+          "w": 684,
+          "h": 384
+        },
+        "hit": null
+      },
+      "frames": 174,
+      "processor": true,
+      "nonzero": "TypeError: Failed to execute 'copyTo' on 'VideoFrame': destination is not large enough.",
+      "duration_ms": 8000.800000000047,
+      "draws": 100,
+      "width": 1920,
+      "height": 1080,
+      "capture_fps": 30,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "deviceId": "cGsQH3OhW4XZXh15dxtx5JZ6vsL89Zm8fahEnwOAcLEBSaE+w8bSaVCpakl6d/a7U0jEFx8NagmaGbyEWJlFmw==",
+        "frameRate": 30,
+        "height": 1080,
+        "resizeMode": "none",
+        "width": 1920
+      },
+      "hint": "",
+      "enc": {
+        "hint": "",
+        "settings": {
+          "aspectRatio": 1.7777777777777777,
+          "deviceId": "2B0f7LYx8Yb5MJjPvPJkHaCgb5BW+U0/IcBZqsS001CCgD6J5UwYQNGTysTndd7RbP3L7GqVc3DKQtaF1kkZ8g==",
+          "frameRate": 30,
+          "height": 1080,
+          "resizeMode": "none",
+          "width": 1920
+        },
+        "params": {
+          "codecs": [],
+          "headerExtensions": [],
+          "rtcp": {
+            "cname": "kQYg0w4Agfdn2p5v",
+            "reducedSize": false
+          },
+          "encodings": [
+            {
+              "active": true,
+              "adaptivePtime": false,
+              "maxBitrate": 2500000,
+              "networkPriority": "low",
+              "priority": "low"
+            }
+          ],
+          "transactionId": "5cd01175-d43c-48f2-a628-4529949c73d5"
+        },
+        "paramError": null,
+        "degradationPreference": null,
+        "maxBitrate": 2500000
+      },
+      "cpu": {
+        "elapsed_sec": 8.004,
+        "renderer_cpu_pct": 3.5,
+        "gpu_cpu_pct": 367.3,
+        "browser_cpu_pct": 0.12
+      },
+      "profile_level_id": "42e01f",
+      "sdp_h264": true
+    }
+  ]
+}

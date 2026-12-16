@@ -1,0 +1,383 @@
+{
+  "realDisplay": {
+    "ok": true,
+    "settings": {
+      "aspectRatio": 1.3333333333333333,
+      "cursor": "never",
+      "deviceId": "screen:-3:0",
+      "displaySurface": "monitor",
+      "frameRate": 30,
+      "height": 600,
+      "logicalSurface": true,
+      "resizeMode": "crop-and-scale",
+      "width": 800
+    }
+  },
+  "caps": [
+    {
+      "mimeType": "video/VP8",
+      "sdpFmtpLine": ""
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"
+    },
+    {
+      "mimeType": "video/H264",
+      "sdpFmtpLine": "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f"
+    }
+  ],
+  "samples": [
+    {
+      "mode": "camera",
+      "i": 0,
+      "source": "fake-device",
+      "rvfc": 160,
+      "duration_ms": 8026.59999999986,
+      "presented": 161,
+      "dropped": 0,
+      "width": 640,
+      "height": 480,
+      "settings": {
+        "aspectRatio": 1.3333333333333333,
+        "deviceId": "e7837333e84f72d30683dcc946770faa27a1019528fa44d92bdcd8e8ed36aaed",
+        "exposureMode": "manual",
+        "exposureTime": 50,
+        "focusDistance": 50,
+        "focusMode": "manual",
+        "frameRate": 20,
+        "groupId": "5617e50d7416353a5ca719b1c4f04c864295c9571806695bd23396d09c1b4aa8",
+        "height": 480,
+        "resizeMode": "none",
+        "width": 640
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.033,
+        "renderer_cpu_pct": 3.24,
+        "gpu_cpu_pct": 68.22,
+        "browser_cpu_pct": 0.75
+      }
+    },
+    {
+      "mode": "screen",
+      "i": 0,
+      "source": "getDisplayMedia",
+      "rvfc": 160,
+      "duration_ms": 8023.699999999953,
+      "presented": 161,
+      "dropped": 0,
+      "width": 800,
+      "height": 450,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "cursor": "never",
+        "deviceId": "screen:-3:0",
+        "displaySurface": "monitor",
+        "frameRate": 30,
+        "height": 450,
+        "logicalSurface": true,
+        "resizeMode": "crop-and-scale",
+        "width": 800
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.03,
+        "renderer_cpu_pct": 6.35,
+        "gpu_cpu_pct": 77.46,
+        "browser_cpu_pct": 1.37
+      }
+    },
+    {
+      "mode": "area",
+      "i": 0,
+      "error": "Error: Node is covered by <div> at the click point"
+    },
+    {
+      "mode": "camera",
+      "i": 1,
+      "source": "fake-device",
+      "rvfc": 161,
+      "duration_ms": 8025.600000000093,
+      "presented": 161,
+      "dropped": 0,
+      "width": 640,
+      "height": 480,
+      "settings": {
+        "aspectRatio": 1.3333333333333333,
+        "deviceId": "e7837333e84f72d30683dcc946770faa27a1019528fa44d92bdcd8e8ed36aaed",
+        "exposureMode": "manual",
+        "exposureTime": 50,
+        "focusDistance": 50,
+        "focusMode": "manual",
+        "frameRate": 20,
+        "groupId": "e277635212a7e897e992e2d150c317af3b600a2ad9e23196c7a4af9fb8444f7d",
+        "height": 480,
+        "resizeMode": "none",
+        "width": 640
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.03,
+        "renderer_cpu_pct": 2.99,
+        "gpu_cpu_pct": 67.62,
+        "browser_cpu_pct": 0.37
+      }
+    },
+    {
+      "mode": "screen",
+      "i": 1,
+      "source": "getDisplayMedia",
+      "rvfc": 161,
+      "duration_ms": 8028.90000000014,
+      "presented": 161,
+      "dropped": 0,
+      "width": 800,
+      "height": 450,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "cursor": "never",
+        "deviceId": "screen:-3:0",
+        "displaySurface": "monitor",
+        "frameRate": 30,
+        "height": 450,
+        "logicalSurface": true,
+        "resizeMode": "crop-and-scale",
+        "width": 800
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.032,
+        "renderer_cpu_pct": 5.6,
+        "gpu_cpu_pct": 76.2,
+        "browser_cpu_pct": 1.37
+      }
+    },
+    {
+      "mode": "area",
+      "i": 1,
+      "error": "Error: Node is covered by <div> at the click point"
+    },
+    {
+      "mode": "camera",
+      "i": 2,
+      "source": "fake-device",
+      "rvfc": 161,
+      "duration_ms": 8038.90000000014,
+      "presented": 161,
+      "dropped": 0,
+      "width": 640,
+      "height": 480,
+      "settings": {
+        "aspectRatio": 1.3333333333333333,
+        "deviceId": "e7837333e84f72d30683dcc946770faa27a1019528fa44d92bdcd8e8ed36aaed",
+        "exposureMode": "manual",
+        "exposureTime": 50,
+        "focusDistance": 50,
+        "focusMode": "manual",
+        "frameRate": 20,
+        "groupId": "e723dec9ef5524b7807cd4f105a282cea836c40ff54d126ba5dae1ac4125ac04",
+        "height": 480,
+        "resizeMode": "none",
+        "width": 640
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.049,
+        "renderer_cpu_pct": 3.11,
+        "gpu_cpu_pct": 70.07,
+        "browser_cpu_pct": 0.5
+      }
+    },
+    {
+      "mode": "screen",
+      "i": 2,
+      "source": "getDisplayMedia",
+      "rvfc": 161,
+      "duration_ms": 8032.800000000047,
+      "presented": 161,
+      "dropped": 0,
+      "width": 800,
+      "height": 450,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "cursor": "never",
+        "deviceId": "screen:-3:0",
+        "displaySurface": "monitor",
+        "frameRate": 30,
+        "height": 450,
+        "logicalSurface": true,
+        "resizeMode": "crop-and-scale",
+        "width": 800
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.037,
+        "renderer_cpu_pct": 5.97,
+        "gpu_cpu_pct": 78.76,
+        "browser_cpu_pct": 0.87
+      }
+    },
+    {
+      "mode": "area",
+      "i": 2,
+      "error": "Error: Node is covered by <div> at the click point"
+    },
+    {
+      "mode": "camera",
+      "i": 3,
+      "source": "fake-device",
+      "rvfc": 161,
+      "duration_ms": 8027.5,
+      "presented": 161,
+      "dropped": 1,
+      "width": 640,
+      "height": 480,
+      "settings": {
+        "aspectRatio": 1.3333333333333333,
+        "deviceId": "e7837333e84f72d30683dcc946770faa27a1019528fa44d92bdcd8e8ed36aaed",
+        "exposureMode": "manual",
+        "exposureTime": 50,
+        "focusDistance": 50,
+        "focusMode": "manual",
+        "frameRate": 20,
+        "groupId": "6547935a245ee6fdc8db16de52b9568e592ce74e4c6d868c8a1653b99e502376",
+        "height": 480,
+        "resizeMode": "none",
+        "width": 640
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.031,
+        "renderer_cpu_pct": 3.11,
+        "gpu_cpu_pct": 68.11,
+        "browser_cpu_pct": 0.5
+      }
+    },
+    {
+      "mode": "screen",
+      "i": 3,
+      "source": "getDisplayMedia",
+      "rvfc": 161,
+      "duration_ms": 8031.09999999986,
+      "presented": 161,
+      "dropped": 0,
+      "width": 800,
+      "height": 450,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "cursor": "never",
+        "deviceId": "screen:-3:0",
+        "displaySurface": "monitor",
+        "frameRate": 30,
+        "height": 450,
+        "logicalSurface": true,
+        "resizeMode": "crop-and-scale",
+        "width": 800
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.04,
+        "renderer_cpu_pct": 5.1,
+        "gpu_cpu_pct": 68.28,
+        "browser_cpu_pct": 5.97
+      }
+    },
+    {
+      "mode": "area",
+      "i": 3,
+      "error": "Error: Node is covered by <div> at the click point"
+    },
+    {
+      "mode": "camera",
+      "i": 4,
+      "source": "fake-device",
+      "rvfc": 161,
+      "duration_ms": 8033.199999999953,
+      "presented": 161,
+      "dropped": 1,
+      "width": 640,
+      "height": 480,
+      "settings": {
+        "aspectRatio": 1.3333333333333333,
+        "deviceId": "e7837333e84f72d30683dcc946770faa27a1019528fa44d92bdcd8e8ed36aaed",
+        "exposureMode": "manual",
+        "exposureTime": 50,
+        "focusDistance": 50,
+        "focusMode": "manual",
+        "frameRate": 20,
+        "groupId": "0063d2c24252ed713407a8342c877214ac0471e142fbe77f031638656b12e109",
+        "height": 480,
+        "resizeMode": "none",
+        "width": 640
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.037,
+        "renderer_cpu_pct": 3.11,
+        "gpu_cpu_pct": 66.44,
+        "browser_cpu_pct": 0.5
+      }
+    },
+    {
+      "mode": "screen",
+      "i": 4,
+      "source": "getDisplayMedia",
+      "rvfc": 161,
+      "duration_ms": 8024.5,
+      "presented": 161,
+      "dropped": 0,
+      "width": 800,
+      "height": 450,
+      "settings": {
+        "aspectRatio": 1.7777777777777777,
+        "cursor": "never",
+        "deviceId": "screen:-3:0",
+        "displaySurface": "monitor",
+        "frameRate": 30,
+        "height": 450,
+        "logicalSurface": true,
+        "resizeMode": "crop-and-scale",
+        "width": 800
+      },
+      "hint": "",
+      "draws": 0,
+      "cpu": {
+        "elapsed_sec": 8.033,
+        "renderer_cpu_pct": 5.85,
+        "gpu_cpu_pct": 76.31,
+        "browser_cpu_pct": 1.12
+      }
+    },
+    {
+      "mode": "area",
+      "i": 4,
+      "error": "Error: Node is covered by <div> at the click point"
+    }
+  ]
+}

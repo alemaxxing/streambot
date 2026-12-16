@@ -1,0 +1,238 @@
+{
+  "summary": {
+    "runs": 5,
+    "first_frame_ms": {
+      "median": 31,
+      "min": 28.1,
+      "max": 81
+    },
+    "note": "Headless Chrome exposed no paint entries. first_frame_ms is the first requestAnimationFrame timestamp.",
+    "load_ms": {
+      "median": 30.4000000001397,
+      "min": 26.300000000046566,
+      "max": 61.0999999998603
+    }
+  },
+  "samples": [
+    {
+      "i": 0,
+      "ttfb_ms": 3.5,
+      "dom_content_loaded_ms": 40.299999999813735,
+      "load_ms": 61.0999999998603,
+      "transfer_bytes": 26962,
+      "decoded_bytes": 26662,
+      "paints": [],
+      "resources": [
+        {
+          "name": "/assets/tokens.css",
+          "transferSize": 2566,
+          "decodedBodySize": 2266,
+          "duration": 8.6
+        },
+        {
+          "name": "/assets/components.css",
+          "transferSize": 18880,
+          "decodedBodySize": 18580,
+          "duration": 9.1
+        },
+        {
+          "name": "/api/presets",
+          "transferSize": 1079,
+          "decodedBodySize": 779,
+          "duration": 0.9
+        },
+        {
+          "name": "/assets/fonts/geist-sans-500.woff2",
+          "transferSize": 13104,
+          "decodedBodySize": 12804,
+          "duration": 15.6
+        },
+        {
+          "name": "/assets/fonts/geist-sans-400.woff2",
+          "transferSize": 12812,
+          "decodedBodySize": 12512,
+          "duration": 15.2
+        }
+      ],
+      "fonts_ready_ms": 0.10000000009313226,
+      "font_faces": 5,
+      "first_frame_ms": 28.1
+    },
+    {
+      "i": 1,
+      "ttfb_ms": 1.0999999998603016,
+      "dom_content_loaded_ms": 15.300000000046566,
+      "load_ms": 28.399999999906868,
+      "transfer_bytes": 26962,
+      "decoded_bytes": 26662,
+      "paints": [],
+      "resources": [
+        {
+          "name": "/assets/tokens.css",
+          "transferSize": 2566,
+          "decodedBodySize": 2266,
+          "duration": 2
+        },
+        {
+          "name": "/assets/components.css",
+          "transferSize": 18880,
+          "decodedBodySize": 18580,
+          "duration": 2
+        },
+        {
+          "name": "/api/presets",
+          "transferSize": 1079,
+          "decodedBodySize": 779,
+          "duration": 0.5
+        },
+        {
+          "name": "/assets/fonts/geist-sans-500.woff2",
+          "transferSize": 0,
+          "decodedBodySize": 12804,
+          "duration": 0.8
+        },
+        {
+          "name": "/assets/fonts/geist-sans-400.woff2",
+          "transferSize": 0,
+          "decodedBodySize": 12512,
+          "duration": 0.8
+        }
+      ],
+      "fonts_ready_ms": 4,
+      "font_faces": 5,
+      "first_frame_ms": 28.3
+    },
+    {
+      "i": 2,
+      "ttfb_ms": 1,
+      "dom_content_loaded_ms": 32.39999999990687,
+      "load_ms": 33.799999999813735,
+      "transfer_bytes": 26962,
+      "decoded_bytes": 26662,
+      "paints": [],
+      "resources": [
+        {
+          "name": "/assets/tokens.css",
+          "transferSize": 2566,
+          "decodedBodySize": 2266,
+          "duration": 4.7
+        },
+        {
+          "name": "/assets/components.css",
+          "transferSize": 18880,
+          "decodedBodySize": 18580,
+          "duration": 4.4
+        },
+        {
+          "name": "/assets/fonts/geist-sans-500.woff2",
+          "transferSize": 0,
+          "decodedBodySize": 12804,
+          "duration": 0.6
+        },
+        {
+          "name": "/assets/fonts/geist-sans-400.woff2",
+          "transferSize": 0,
+          "decodedBodySize": 12512,
+          "duration": 0.7
+        },
+        {
+          "name": "/api/presets",
+          "transferSize": 1079,
+          "decodedBodySize": 779,
+          "duration": 1.9
+        }
+      ],
+      "fonts_ready_ms": 46.4000000001397,
+      "font_faces": 5,
+      "first_frame_ms": 81
+    },
+    {
+      "i": 3,
+      "ttfb_ms": 1.1000000000931323,
+      "dom_content_loaded_ms": 15.900000000139698,
+      "load_ms": 30.4000000001397,
+      "transfer_bytes": 26962,
+      "decoded_bytes": 26662,
+      "paints": [],
+      "resources": [
+        {
+          "name": "/assets/tokens.css",
+          "transferSize": 2566,
+          "decodedBodySize": 2266,
+          "duration": 1.7
+        },
+        {
+          "name": "/assets/components.css",
+          "transferSize": 18880,
+          "decodedBodySize": 18580,
+          "duration": 1.9
+        },
+        {
+          "name": "/api/presets",
+          "transferSize": 1079,
+          "decodedBodySize": 779,
+          "duration": 1.1
+        },
+        {
+          "name": "/assets/fonts/geist-sans-500.woff2",
+          "transferSize": 0,
+          "decodedBodySize": 12804,
+          "duration": 0.8
+        },
+        {
+          "name": "/assets/fonts/geist-sans-400.woff2",
+          "transferSize": 0,
+          "decodedBodySize": 12512,
+          "duration": 0.9
+        }
+      ],
+      "fonts_ready_ms": 21.5999999998603,
+      "font_faces": 5,
+      "first_frame_ms": 48.3
+    },
+    {
+      "i": 4,
+      "ttfb_ms": 1,
+      "dom_content_loaded_ms": 15.800000000046566,
+      "load_ms": 26.300000000046566,
+      "transfer_bytes": 26962,
+      "decoded_bytes": 26662,
+      "paints": [],
+      "resources": [
+        {
+          "name": "/assets/tokens.css",
+          "transferSize": 2566,
+          "decodedBodySize": 2266,
+          "duration": 3.2
+        },
+        {
+          "name": "/assets/components.css",
+          "transferSize": 18880,
+          "decodedBodySize": 18580,
+          "duration": 3.1
+        },
+        {
+          "name": "/api/presets",
+          "transferSize": 1079,
+          "decodedBodySize": 779,
+          "duration": 3.4
+        },
+        {
+          "name": "/assets/fonts/geist-sans-500.woff2",
+          "transferSize": 0,
+          "decodedBodySize": 12804,
+          "duration": 0.9
+        },
+        {
+          "name": "/assets/fonts/geist-sans-400.woff2",
+          "transferSize": 0,
+          "decodedBodySize": 12512,
+          "duration": 1.2
+        }
+      ],
+      "fonts_ready_ms": 14.699999999953434,
+      "font_faces": 5,
+      "first_frame_ms": 31
+    }
+  ]
+}

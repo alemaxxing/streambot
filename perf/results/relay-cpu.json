@@ -1,0 +1,2097 @@
+{
+  "summary": {
+    "baseline": {
+      "median_cpu_pct": 0.59,
+      "min": 0.565,
+      "max": 0.887,
+      "ok_runs": 4,
+      "failed_runs": 1
+    },
+    "lto-thin": {
+      "median_cpu_pct": 0.571,
+      "min": 0.5,
+      "max": 0.734,
+      "ok_runs": 4,
+      "failed_runs": 1
+    },
+    "lto-fat": {
+      "median_cpu_pct": 0.537,
+      "min": 0.507,
+      "max": 0.581,
+      "ok_runs": 4,
+      "failed_runs": 1
+    },
+    "cg1": {
+      "median_cpu_pct": 0.552,
+      "min": 0.519,
+      "max": 0.778,
+      "ok_runs": 5,
+      "failed_runs": 0
+    },
+    "opt-s": {
+      "median_cpu_pct": 0.807,
+      "min": 0.605,
+      "max": 0.906,
+      "ok_runs": 4,
+      "failed_runs": 1
+    },
+    "opt-z": {
+      "median_cpu_pct": 0.658,
+      "min": 0.633,
+      "max": 0.827,
+      "ok_runs": 3,
+      "failed_runs": 2
+    },
+    "panic-abort": {
+      "median_cpu_pct": 0.545,
+      "min": 0.535,
+      "max": 0.748,
+      "ok_runs": 4,
+      "failed_runs": 1
+    },
+    "strip": {
+      "median_cpu_pct": 0.576,
+      "min": 0.563,
+      "max": 0.73,
+      "ok_runs": 5,
+      "failed_runs": 0
+    }
+  },
+  "samples": [
+    {
+      "label": "baseline",
+      "i": 0,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.59,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.15,
+        "rss_kib": 6976,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 39.039,
+      "sink_cpu_pct_sum": 1.02,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "lto-thin",
+      "i": 0,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.5,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.147,
+        "rss_kib": 7160,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.291,
+      "sink_cpu_pct_sum": 0.96,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "lto-fat",
+      "i": 0,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.513,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.134,
+        "rss_kib": 7084,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.494,
+      "sink_cpu_pct_sum": 0.97,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "cg1",
+      "i": 0,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.519,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.136,
+        "rss_kib": 6552,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.0,
+      "sink_cpu_pct_sum": 0.95,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-s",
+      "i": 0,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.605,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.154,
+        "rss_kib": 7364,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.177,
+      "sink_cpu_pct_sum": 0.98,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-z",
+      "i": 0,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.633,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.172,
+        "rss_kib": 7172,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.667,
+      "sink_cpu_pct_sum": 0.99,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "panic-abort",
+      "i": 0,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.538,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.157,
+        "rss_kib": 6364,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.703,
+      "sink_cpu_pct_sum": 0.98,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "strip",
+      "i": 0,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.572,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.143,
+        "rss_kib": 7060,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.52,
+      "sink_cpu_pct_sum": 0.99,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "baseline",
+      "i": 1,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.565,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.155,
+        "rss_kib": 7016,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.301,
+      "sink_cpu_pct_sum": 0.99,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "lto-thin",
+      "i": 1,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.571,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.159,
+        "rss_kib": 7232,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 39.765,
+      "sink_cpu_pct_sum": 1.02,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "lto-fat",
+      "i": 1,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.537,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.146,
+        "rss_kib": 7088,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.733,
+      "sink_cpu_pct_sum": 1.0,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "cg1",
+      "i": 1,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.543,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.145,
+        "rss_kib": 6600,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.334,
+      "sink_cpu_pct_sum": 1.01,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-s",
+      "i": 1,
+      "seconds": 12.0,
+      "errors": [
+        "bot log lines 2"
+      ],
+      "ok": false,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.586,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.175,
+        "rss_kib": 7384,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.318,
+      "sink_cpu_pct_sum": 1.01,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": [
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3",
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3"
+      ]
+    },
+    {
+      "label": "opt-z",
+      "i": 1,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.658,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.175,
+        "rss_kib": 7008,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.686,
+      "sink_cpu_pct_sum": 1.0,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "panic-abort",
+      "i": 1,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.545,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.152,
+        "rss_kib": 6412,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.452,
+      "sink_cpu_pct_sum": 1.01,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "strip",
+      "i": 1,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.576,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.175,
+        "rss_kib": 6892,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 39.66,
+      "sink_cpu_pct_sum": 1.0,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "baseline",
+      "i": 2,
+      "seconds": 12.0,
+      "errors": [
+        "bot log lines 2"
+      ],
+      "ok": false,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.584,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.157,
+        "rss_kib": 7140,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.85,
+      "sink_cpu_pct_sum": 0.99,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": [
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3",
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3"
+      ]
+    },
+    {
+      "label": "lto-thin",
+      "i": 2,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.505,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.154,
+        "rss_kib": 7272,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 37.989,
+      "sink_cpu_pct_sum": 0.95,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "lto-fat",
+      "i": 2,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.507,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.142,
+        "rss_kib": 7132,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.045,
+      "sink_cpu_pct_sum": 0.97,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 516
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "cg1",
+      "i": 2,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.552,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.154,
+        "rss_kib": 6400,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.969,
+      "sink_cpu_pct_sum": 0.98,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-s",
+      "i": 2,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.629,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.187,
+        "rss_kib": 7316,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 39.327,
+      "sink_cpu_pct_sum": 1.0,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-z",
+      "i": 2,
+      "seconds": 12.0,
+      "errors": [
+        "bot log lines 2"
+      ],
+      "ok": false,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.756,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.195,
+        "rss_kib": 7216,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 41.492,
+      "sink_cpu_pct_sum": 1.09,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": [
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3",
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3"
+      ]
+    },
+    {
+      "label": "panic-abort",
+      "i": 2,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.535,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.146,
+        "rss_kib": 6476,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.604,
+      "sink_cpu_pct_sum": 0.95,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "strip",
+      "i": 2,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.563,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.153,
+        "rss_kib": 7040,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 38.556,
+      "sink_cpu_pct_sum": 0.99,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "baseline",
+      "i": 3,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.583,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.165,
+        "rss_kib": 6828,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 44.136,
+      "sink_cpu_pct_sum": 1.02,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "lto-thin",
+      "i": 3,
+      "seconds": 12.0,
+      "errors": [
+        "bot log lines 2"
+      ],
+      "ok": false,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.593,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.17,
+        "rss_kib": 7480,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 40.212,
+      "sink_cpu_pct_sum": 1.03,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": [
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3",
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3"
+      ]
+    },
+    {
+      "label": "lto-fat",
+      "i": 3,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.581,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.161,
+        "rss_kib": 7036,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 40.67,
+      "sink_cpu_pct_sum": 1.05,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "cg1",
+      "i": 3,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.729,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.192,
+        "rss_kib": 6604,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 45.049,
+      "sink_cpu_pct_sum": 1.23,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-s",
+      "i": 3,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.906,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.248,
+        "rss_kib": 7324,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 50.376,
+      "sink_cpu_pct_sum": 1.41,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-z",
+      "i": 3,
+      "seconds": 12.0,
+      "errors": [
+        "bot log lines 2"
+      ],
+      "ok": false,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.919,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.238,
+        "rss_kib": 7160,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 48.746,
+      "sink_cpu_pct_sum": 1.32,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": [
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3",
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3"
+      ]
+    },
+    {
+      "label": "panic-abort",
+      "i": 3,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.748,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.206,
+        "rss_kib": 6480,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 47.935,
+      "sink_cpu_pct_sum": 1.23,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "strip",
+      "i": 3,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.73,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.195,
+        "rss_kib": 6956,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 45.668,
+      "sink_cpu_pct_sum": 1.18,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "baseline",
+      "i": 4,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.004,
+        "cpu_pct_one_core": 0.887,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.241,
+        "rss_kib": 7088,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 52.81,
+      "sink_cpu_pct_sum": 1.43,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "lto-thin",
+      "i": 4,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.734,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.199,
+        "rss_kib": 7144,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 48.89,
+      "sink_cpu_pct_sum": 1.28,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "lto-fat",
+      "i": 4,
+      "seconds": 12.0,
+      "errors": [
+        "bot log lines 2"
+      ],
+      "ok": false,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.778,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.212,
+        "rss_kib": 7092,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 48.901,
+      "sink_cpu_pct_sum": 1.32,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": [
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3",
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3"
+      ]
+    },
+    {
+      "label": "cg1",
+      "i": 4,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.778,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.215,
+        "rss_kib": 6448,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 48.283,
+      "sink_cpu_pct_sum": 1.26,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-s",
+      "i": 4,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.004,
+        "cpu_pct_one_core": 0.807,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.23,
+        "rss_kib": 7124,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 45.346,
+      "sink_cpu_pct_sum": 1.22,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "opt-z",
+      "i": 4,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.827,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.214,
+        "rss_kib": 7064,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 44.521,
+      "sink_cpu_pct_sum": 1.16,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    },
+    {
+      "label": "panic-abort",
+      "i": 4,
+      "seconds": 12.0,
+      "errors": [
+        "bot log lines 2"
+      ],
+      "ok": false,
+      "bot": {
+        "elapsed_sec": 8.002,
+        "cpu_pct_one_core": 0.678,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.186,
+        "rss_kib": 6476,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 42.07,
+      "sink_cpu_pct_sum": 1.1,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": [
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3",
+        "streambot: ingest connection closed: handshake: First byte of the handshake did not start with a 3"
+      ]
+    },
+    {
+      "label": "strip",
+      "i": 4,
+      "seconds": 12.0,
+      "errors": [],
+      "ok": true,
+      "bot": {
+        "elapsed_sec": 8.003,
+        "cpu_pct_one_core": 0.648,
+        "hottest_thread": "tokio-rt-worker",
+        "hottest_thread_cpu_pct": 0.171,
+        "rss_kib": 6920,
+        "n_threads": 5
+      },
+      "publisher_cpu_pct": 41.161,
+      "sink_cpu_pct_sum": 1.09,
+      "frames": [
+        {
+          "sink": 0,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 1,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        },
+        {
+          "sink": 2,
+          "ffprobe_exit": 0,
+          "video_frames": 360,
+          "video_codec": "h264",
+          "width": 1920,
+          "height": 1080,
+          "audio_codec": "aac",
+          "audio_frames": 517
+        }
+      ],
+      "bot_log_tail": []
+    }
+  ]
+}

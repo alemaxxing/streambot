@@ -1,0 +1,103 @@
+{
+  "initial_bytes": 116221,
+  "area_js_bytes": 25316,
+  "compressed": false,
+  "assets": [
+    {
+      "path": "/",
+      "status": 200,
+      "bytes": 26662,
+      "content_type": "text/html; charset=utf-8",
+      "cache_control": "no-store",
+      "content_encoding": null
+    },
+    {
+      "path": "/favicon.svg",
+      "status": 200,
+      "bytes": 569,
+      "content_type": "image/svg+xml",
+      "cache_control": "no-store",
+      "content_encoding": null
+    },
+    {
+      "path": "/area-capture.js",
+      "status": 200,
+      "bytes": 25316,
+      "content_type": "text/javascript; charset=utf-8",
+      "cache_control": "no-store",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/tokens.css",
+      "status": 200,
+      "bytes": 2266,
+      "content_type": "text/css; charset=utf-8",
+      "cache_control": "no-store",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/components.css",
+      "status": 200,
+      "bytes": 18580,
+      "content_type": "text/css; charset=utf-8",
+      "cache_control": "no-store",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/fonts/geist-sans-400.woff2",
+      "status": 200,
+      "bytes": 12512,
+      "content_type": "font/woff2",
+      "cache_control": "public, max-age=86400",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/fonts/geist-sans-500.woff2",
+      "status": 200,
+      "bytes": 12804,
+      "content_type": "font/woff2",
+      "cache_control": "public, max-age=86400",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/fonts/geist-sans-600.woff2",
+      "status": 200,
+      "bytes": 12812,
+      "content_type": "font/woff2",
+      "cache_control": "public, max-age=86400",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/fonts/geist-mono-400.woff2",
+      "status": 200,
+      "bytes": 14712,
+      "content_type": "font/woff2",
+      "cache_control": "public, max-age=86400",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/fonts/geist-mono-500.woff2",
+      "status": 200,
+      "bytes": 15304,
+      "content_type": "font/woff2",
+      "cache_control": "public, max-age=86400",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/fonts/OFL.txt",
+      "status": 200,
+      "bytes": 4368,
+      "content_type": "text/plain; charset=utf-8",
+      "cache_control": "public, max-age=86400",
+      "content_encoding": null
+    },
+    {
+      "path": "/assets/logo.svg",
+      "status": 200,
+      "bytes": 446,
+      "content_type": "image/svg+xml",
+      "cache_control": "no-store",
+      "content_encoding": null
+    }
+  ]
+}

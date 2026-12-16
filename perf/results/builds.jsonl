@@ -1,0 +1,8 @@
+{"name": "baseline", "exit": 0, "elapsed_sec": 94.933, "bytes": 14782928}
+{"name": "lto-thin", "exit": 0, "elapsed_sec": 93.925, "bytes": 14832760}
+{"name": "lto-fat", "exit": 0, "elapsed_sec": 127.157, "bytes": 11570840}
+{"name": "codegen-units-1", "exit": 0, "elapsed_sec": 112.376, "bytes": 12312248}
+{"name": "opt-s", "exit": 0, "elapsed_sec": 71.902, "bytes": 13933512}
+{"name": "opt-z", "exit": 0, "elapsed_sec": 67.974, "bytes": 15514264}
+{"name": "panic-abort", "exit": 0, "elapsed_sec": 91.095, "bytes": 12763800}
+{"name": "strip", "exit": 0, "elapsed_sec": 0.028, "bytes": 11557208, "note": "llvm/binutils strip of the baseline binary; no recompile"}
