@@ -64,7 +64,7 @@ export const features = [
   },
   {
     title: "Browser camera and screen",
-    body: "The dashboard can capture a camera, or a screen, window, or tab. Video stays H264. Audio arrives as Opus and is encoded to AAC.",
+    body: "The dashboard can capture a camera, or a screen, window, or tab. Area lets you drag a box and stream that part of the screen. Video stays H264. Audio arrives as Opus and is encoded to AAC.",
   },
   {
     title: "Per-destination toggle",
@@ -126,7 +126,7 @@ export const comparison = [
   },
   {
     topic: "Browser publishing",
-    self: "Yes. A camera, or a screen, window, or tab, from the dashboard on localhost.",
+    self: "Yes. A camera, a screen, window, or tab, or an area you drag on the preview, from the dashboard on localhost.",
     hosted: "Often included.",
   },
 ] as const;
@@ -174,7 +174,7 @@ export const faq = [
   },
   {
     q: "Can I go live from the browser?",
-    a: "Yes. Open the dashboard at http://127.0.0.1:8080 or http://localhost:8080, then pick a camera or share a screen, window, or tab. Video stays H264, and Stream Bot encodes the Opus audio to AAC. Only those loopback names count as a secure page.",
+    a: "Yes. Open the dashboard at http://127.0.0.1:8080 or http://localhost:8080, then pick a camera or share a screen, window, or tab. Click Area and drag a box on the preview to send that rectangle instead of the whole share. Video stays H264, Stream Bot encodes the Opus audio to AAC, and only those loopback names count as a secure page.",
   },
   {
     q: "What do I need to expose on a network?",
@@ -270,7 +270,7 @@ export function llmsTxt(origin: string): string {
 
 > Stream Bot (streambot) is free, self-hosted multistreaming software. It relays one RTMP ingest, unchanged, to each RTMP or RTMPS destination you enable.
 
-Stream Bot is one Rust binary and one Docker image. There is no account. The price is 0. The license is MIT OR Apache-2.0. An OBS or ffmpeg ingest is forwarded unchanged. A browser source keeps H264 video and encodes Opus audio to AAC. Stream keys are encrypted at rest with XChaCha20-Poly1305 and shown as [redacted] in logs.
+Stream Bot is one Rust binary and one Docker image. There is no account. The price is 0. The license is MIT OR Apache-2.0. An OBS or ffmpeg ingest is forwarded unchanged. A browser source can capture a camera, a screen, window, or tab, or an area you drag on the preview. Video stays H264 and Opus audio is encoded to AAC. Stream keys are encrypted at rest with XChaCha20-Poly1305 and shown as [redacted] in logs.
 
 ## Links
 
@@ -296,7 +296,7 @@ Stream Bot is one Rust binary and one Docker image. There is no account. The pri
 - Per-destination enable and disable
 - Reconnect backoff: 1s, 2s, 4s, 8s, while publishing and the relay is running
 - master.key: 32 random bytes, mode 0600, encrypts saved stream keys
-- Browser source: camera, or a screen, window, or tab, on http://127.0.0.1:8080 or http://localhost:8080. Video H264 is passed through. Opus audio is encoded to AAC. The Docker image binds UDP 5004 for that source.
+- Browser source: camera, or a screen, window, or tab, on http://127.0.0.1:8080 or http://localhost:8080. Area uses that share, then you drag a box on the preview and Stream Bot sends the rectangle instead of the whole share. Video H264 is passed through. Opus audio is encoded to AAC. The Docker image binds UDP 5004 for that source.
 
 ## Commands
 
