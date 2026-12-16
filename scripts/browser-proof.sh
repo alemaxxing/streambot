@@ -101,8 +101,11 @@ if ! node -e 'require(process.argv[1])' "$PLAY/node_modules/playwright" >/dev/nu
   mkdir -p "$PLAY"
   npm install --prefix "$PLAY" playwright
 fi
-if sudo -n true >/dev/null 2>&1; then
-  sudo env "PATH=$PATH" npx --prefix "$PLAY" playwright install-deps chromium
+# install-deps is apt. Skip it once Chromium is already on disk.
+if ! compgen -G "${HOME}/.cache/ms-playwright/chromium-*" >/dev/null; then
+  if sudo -n true >/dev/null 2>&1; then
+    sudo env "PATH=$PATH" npx --prefix "$PLAY" playwright install-deps chromium
+  fi
 fi
 npx --prefix "$PLAY" playwright install chromium
 
