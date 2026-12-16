@@ -490,6 +490,21 @@ mod tests {
         assert_eq!(later.len(), 1);
         assert!(!is_video_keyframe(&later[0].payload));
         assert_eq!(later[0].payload[0], 0x27);
+        let mut wider = vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0xbb];
+        wider.extend_from_slice(&[0, 0, 0, 1]);
+        wider.extend_from_slice(&pps);
+        wider.extend_from_slice(&[0, 0, 1]);
+        wider.extend_from_slice(&idr);
+        let changed = video.push(&wider, 270, true);
+        assert!(
+            changed
+                .iter()
+                .any(|packet| is_video_sequence(&packet.payload)),
+            "a new SPS must send a new sequence header"
+        );
+        assert!(changed
+            .iter()
+            .any(|packet| is_video_keyframe(&packet.payload)));
     }
 
     #[test]

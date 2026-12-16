@@ -139,19 +139,58 @@ function fail(message, code) {
     console.log("area-size width=" + size.width + " height=" + size.height);
   }
   const statusUrl = new URL("/api/status", url).toString();
+  const resizeAfter = Number(process.env.STREAMBOT_RESIZE_AFTER_MS || "0");
+  const holdStart = Date.now();
   let peak = 0;
-  const holdUntil = Date.now() + holdMs;
+  let resized = false;
+  const holdUntil = holdStart + holdMs;
   while (Date.now() < holdUntil) {
     await page.waitForTimeout(500);
+    if (mode === "camera" && resizeAfter && !resized && Date.now() - holdStart >= resizeAfter) {
+      resized = true;
+      const resize = await page.evaluate(async () => {
+        const preview = document.getElementById("preview");
+        const track = preview && preview.srcObject && preview.srcObject.getVideoTracks()[0];
+        let constraints = "no-track";
+        if (track) {
+          try {
+            await track.applyConstraints({ width: { ideal: 160 }, height: { ideal: 90 } });
+            constraints = "ok";
+          } catch (err) {
+            constraints = err && err.message ? err.message : "failed";
+          }
+        }
+        const pc = window.__streambotPc;
+        const sender = pc && pc.getSenders().find(function (item) {
+          return item.track && item.track.kind === "video";
+        });
+        if (sender) {
+          const params = sender.getParameters();
+          if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+          params.encodings[0].scaleResolutionDownBy = 2;
+          await sender.setParameters(params);
+        }
+        const settings = track && track.getSettings ? track.getSettings() : {};
+        return { constraints: constraints, width: settings.width || 0, height: settings.height || 0 };
+      });
+      console.log("resize", JSON.stringify(resize));
+    }
     if (mode !== "camera") continue;
-    const bits = await page.evaluate(async (statusUrl) => {
+    const snap = await page.evaluate(async (statusUrl) => {
       const res = await fetch(statusUrl);
-      if (!res.ok) return 0;
+      if (!res.ok) return { ingest: 0, dests: "" };
       const body = await res.json();
-      return body.ingest && body.ingest.bitrate ? body.ingest.bitrate : 0;
+      const dests = (body.destinations || []).map(function (dest) {
+        return dest.name + "=" + dest.state + ":" + dest.bitrate;
+      }).join(",");
+      return {
+        ingest: body.ingest && body.ingest.bitrate ? body.ingest.bitrate : 0,
+        dests: dests
+      };
     }, statusUrl);
-    if (bits > peak) peak = bits;
-    console.log("ingest-bitrate", bits);
+    if (snap.ingest > peak) peak = snap.ingest;
+    console.log("ingest-bitrate", snap.ingest);
+    console.log("dest-bitrate", snap.dests);
   }
   if (mode === "camera" && peak <= 0) {
     await browser.close();

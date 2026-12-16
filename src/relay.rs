@@ -1,6 +1,6 @@
 use crate::model::{redact_stream_url, scrub, ConnectionState, Destination};
 use crate::rtmp;
-use crate::session::{is_video_keyframe, Fanout, MediaKind, MediaPacket};
+use crate::session::{is_video_keyframe, is_video_sequence, Fanout, MediaKind, MediaPacket};
 use crate::status::{Board, SlidingBytes, StatusSink};
 use crate::store::Store;
 use kodecs_rtmp::handshake::PeerType;
@@ -365,14 +365,13 @@ where
         send_prelude(&mut *writer, &mut session, weak, meter).await?;
         write_media(&mut *writer, &mut session, &first_key, meter).await?;
     }
-    *state = state
-        .clone()
-        .live(0)
-        .map_err(|_| "destination was not connecting".to_string())?;
+    mark_live(state, meter);
     log_state(dest, state, sink);
     let mut buf = vec![0u8; 16 * 1024];
     let mut need_keyframe = false;
     let mut asked = false;
+    let mut stats = OutStats::default();
+    stats.note_video(&first_key);
     loop {
         tokio::select! {
             biased;
@@ -404,6 +403,7 @@ where
                             asked = false;
                         }
                         write_media(&mut *writer, &mut session, &packet, meter).await?;
+                        stats.note_video(&packet);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !need_keyframe {
@@ -417,6 +417,76 @@ where
                 }
             }
         }
+        if stats.report(dest, state, meter) {
+            log_state(dest, state, sink);
+        }
+    }
+}
+
+#[derive(Default)]
+struct OutStats {
+    since: Option<Instant>,
+    frames: u64,
+    keys: u64,
+}
+
+impl OutStats {
+    fn note_video(&mut self, packet: &MediaPacket) {
+        if self.since.is_none() {
+            self.since = Some(Instant::now());
+        }
+        if packet.kind != MediaKind::Video || is_video_sequence(&packet.payload) {
+            return;
+        }
+        self.frames = self.frames.saturating_add(1);
+        if is_video_keyframe(&packet.payload) {
+            self.keys = self.keys.saturating_add(1);
+        }
+    }
+
+    /// Log about every 5s and refresh the live bitrate from bytes actually written.
+    fn report(
+        &mut self,
+        dest: &Destination,
+        state: &mut ConnectionState,
+        meter: Option<&Meter>,
+    ) -> bool {
+        let Some(since) = self.since else {
+            return false;
+        };
+        if since.elapsed() < Duration::from_secs(5) {
+            return false;
+        }
+        let rate = meter_bps(meter);
+        note(
+            dest,
+            &format!(
+                "out bps={rate} frames={} keyframes={} last_error=none",
+                self.frames, self.keys
+            ),
+        );
+        self.since = Some(Instant::now());
+        self.frames = 0;
+        self.keys = 0;
+        mark_live(state, meter);
+        true
+    }
+}
+
+fn meter_bps(meter: Option<&Meter>) -> u64 {
+    let Some(meter) = meter else {
+        return 0;
+    };
+    meter
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .bits_per_sec()
+}
+
+fn mark_live(state: &mut ConnectionState, meter: Option<&Meter>) {
+    let bps = meter_bps(meter);
+    if let Ok(next) = state.clone().live(bps) {
+        *state = next;
     }
 }
 
