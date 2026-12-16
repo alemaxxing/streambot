@@ -2648,3 +2648,125 @@ fn relays_ffmpeg_over_rtmps_and_a_bad_cert_is_a_destination_error() {
     let (stdout, stderr) = bot.finish();
     assert_no_keys(&format!("{stdout}{stderr}"), &[key]);
 }
+
+#[test]
+fn a_cli_destination_reports_a_nonzero_bitrate() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-bitrate");
+    fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("sink.flv"));
+    let ingest = free_port();
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/out");
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "30");
+    let listen = format!("127.0.0.1:{ingest}");
+    let bot = spawn_bot(&dir, &listen, &[sink_url]);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "8");
+    let start = Instant::now();
+    let mut bitrate = 0u64;
+    while start.elapsed() < Duration::from_secs(20) {
+        for line in bot.stderr().lines() {
+            if let Some(rest) = line.split("live bitrate=").nth(1) {
+                if let Ok(value) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
+                    bitrate = bitrate.max(value);
+                }
+            }
+        }
+        if bitrate > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let _ = publisher.wait_timeout(Duration::from_secs(20));
+    let _ = sink.wait_timeout(Duration::from_secs(15));
+    assert!(
+        bitrate > 0,
+        "cli destination bitrate stayed 0\n{}",
+        bot.stderr()
+    );
+}
+
+#[test]
+fn a_missing_name_is_reported_without_waiting_for_a_keyframe() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dns-fast");
+    fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("sink.flv"));
+    let ingest = free_port();
+    let sink_port = free_port();
+    let good = format!("rtmp://127.0.0.1:{sink_port}/live/out");
+    let bad = "rtmp://streambot-missing.invalid:1935/live/missing".to_string();
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &good, "30");
+    let listen = format!("127.0.0.1:{ingest}");
+    let bot = spawn_bot(&dir, &listen, &[bad, good]);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let started = Instant::now();
+    let mut publisher = spawn_publisher(&dir, &publish_url, "6");
+    let mut connecting = None;
+    let mut reported = None;
+    while started.elapsed() < Duration::from_secs(8) {
+        let log = bot.stderr();
+        if connecting.is_none() && log.contains("destination dest-1 connecting") {
+            connecting = Some(Instant::now());
+        }
+        if log.contains("Name or service not known") {
+            reported = Some(Instant::now());
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = publisher.wait_timeout(Duration::from_secs(20));
+    let _ = sink.wait_timeout(Duration::from_secs(15));
+    let began = connecting.expect("no connecting line");
+    let ended = reported.unwrap_or_else(|| panic!("no resolve error\n{}", bot.stderr()));
+    let elapsed = ended.saturating_duration_since(began);
+    // Lookup used to run only after the first keyframe, about 1s later.
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "resolve took {elapsed:?}\n{}",
+        bot.stderr()
+    );
+    assert_playable(&dir.join("sink.flv"), &bot.stderr());
+}
+
+#[test]
+fn a_blackhole_hits_backoff_at_the_connect_timeout() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("blackhole");
+    fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("sink.flv"));
+    let ingest = free_port();
+    let sink_port = free_port();
+    let good = format!("rtmp://127.0.0.1:{sink_port}/live/out");
+    let bad = "rtmp://192.0.2.1:1935/live/blackhole".to_string();
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &good, "30");
+    let listen = format!("127.0.0.1:{ingest}");
+    let bot = spawn_bot(&dir, &listen, &[bad, good]);
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "14");
+    let mut connecting = None;
+    let mut timed_out = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        let log = bot.stderr();
+        if connecting.is_none() && log.contains("destination dest-1 connecting") {
+            connecting = Some(Instant::now());
+        }
+        if timed_out.is_none() && log.contains("connect to rtmp://192.0.2.1:1935/live timed out") {
+            timed_out = Some(Instant::now());
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = publisher.wait_timeout(Duration::from_secs(25));
+    let _ = sink.wait_timeout(Duration::from_secs(15));
+    let began = connecting.expect("no connecting line");
+    let ended = timed_out.unwrap_or_else(|| panic!("no timeout\n{}", bot.stderr()));
+    let waited = ended.saturating_duration_since(began);
+    assert!(
+        waited < Duration::from_millis(10_600) && waited > Duration::from_secs(8),
+        "blackhole backoff at {waited:?}, want about 10s\n{}",
+        bot.stderr()
+    );
+}
