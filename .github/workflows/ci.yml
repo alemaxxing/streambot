@@ -135,7 +135,7 @@ jobs:
           cache-on-failure: true
       - uses: ./.github/actions/ffmpeg
       - name: Cache Playwright
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             /home/runner/.cache/ms-playwright
