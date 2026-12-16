@@ -19,6 +19,32 @@ const VERSION_V2: u32 = 2;
 const MASTER_FILE: &str = "master.key";
 const DEST_FILE: &str = "destinations.json";
 
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("unknown destination {0}")]
+    Unknown(StoredId),
+    #[error("destination store lock poisoned")]
+    LockPoisoned,
+    #[error("stream key is empty")]
+    EmptyKey,
+    #[error("destination id space exhausted")]
+    IdExhausted,
+    #[error("destination was not saved")]
+    NotSaved,
+    #[error("command-line destinations are not stored")]
+    NotStored,
+    #[error("could not find a user data directory; pass --data-dir or set STREAMBOT_DATA_DIR")]
+    NoDataDir,
+    #[error(transparent)]
+    Parse(#[from] crate::model::ParseError),
+    #[error("{0}")]
+    Message(String),
+}
+
+fn message(text: impl Into<String>) -> Error {
+    Error::Message(text.into())
+}
+
 /// Saved destinations. Stream keys are encrypted with XChaCha20-Poly1305.
 ///
 /// The dashboard calls [`list`](Self::list), [`add`](Self::add),
@@ -58,9 +84,8 @@ struct DiskDest {
 }
 
 /// Per-OS user data directory, joined with `streambot`.
-pub fn default_data_dir() -> Result<PathBuf, String> {
-    let base = dirs::data_dir()
-        .ok_or("could not find a user data directory; pass --data-dir or set STREAMBOT_DATA_DIR")?;
+pub(crate) fn default_data_dir() -> Result<PathBuf, Error> {
+    let base = dirs::data_dir().ok_or(Error::NoDataDir)?;
     Ok(base.join("streambot"))
 }
 
@@ -69,7 +94,7 @@ impl Store {
     ///
     /// A file whose every stream key fails authentication is an error.
     /// One bad row is skipped. A version 1 file is rewritten as version 2.
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, String> {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
         let dir = dir.as_ref();
         ensure_private_dir(dir)?;
         let key_path = dir.join(MASTER_FILE);
@@ -99,20 +124,20 @@ impl Store {
         })
     }
 
-    pub fn list(&self) -> Result<Vec<Destination>, String> {
+    pub fn list(&self) -> Result<Vec<Destination>, Error> {
         Ok(self.lock()?.destinations.clone())
     }
 
     /// `url` is `rtmp://` or `rtmps://` `host[:port]/app` with no stream key.
-    pub fn add(&self, name: &str, url: &str, key: Secret) -> Result<Destination, String> {
+    pub fn add(&self, name: &str, url: &str, key: Secret) -> Result<Destination, Error> {
         let name = name.to_string();
         let url = PublishUrl::parse(url)?;
         if key.expose().is_empty() {
-            return Err("stream key is empty".into());
+            return Err(Error::EmptyKey);
         }
         self.update(move |state| {
             if state.next_id == u64::MAX {
-                return Err("destination id space exhausted".into());
+                return Err(Error::IdExhausted);
             }
             let id = state.next_id;
             state.next_id += 1;
@@ -120,29 +145,29 @@ impl Store {
             state.destinations.push(dest.clone());
             Ok(Some(dest))
         })?
-        .ok_or_else(|| "destination was not saved".to_string())
+        .ok_or(Error::NotSaved)
     }
 
-    pub fn remove(&self, id: StoredId) -> Result<(), String> {
+    pub fn remove(&self, id: StoredId) -> Result<(), Error> {
         self.update(|state| {
             let index = state
                 .destinations
                 .iter()
                 .position(|dest| dest.id().as_stored() == Some(id))
-                .ok_or_else(|| format!("unknown destination {id}"))?;
+                .ok_or(Error::Unknown(id))?;
             state.destinations.remove(index);
             Ok(Some(()))
         })?;
         Ok(())
     }
 
-    pub fn set_enabled(&self, id: StoredId, enabled: bool) -> Result<(), String> {
+    pub fn set_enabled(&self, id: StoredId, enabled: bool) -> Result<(), Error> {
         self.update(|state| {
             let dest = state
                 .destinations
                 .iter_mut()
                 .find(|dest| dest.id().as_stored() == Some(id))
-                .ok_or_else(|| format!("unknown destination {id}"))?;
+                .ok_or(Error::Unknown(id))?;
             if dest.enabled() == enabled {
                 return Ok(None);
             }
@@ -152,16 +177,16 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_key(&self, id: StoredId, key: Secret) -> Result<(), String> {
+    pub fn set_key(&self, id: StoredId, key: Secret) -> Result<(), Error> {
         if key.expose().is_empty() {
-            return Err("stream key is empty".into());
+            return Err(Error::EmptyKey);
         }
         self.update(move |state| {
             let dest = state
                 .destinations
                 .iter_mut()
                 .find(|dest| dest.id().as_stored() == Some(id))
-                .ok_or_else(|| format!("unknown destination {id}"))?;
+                .ok_or(Error::Unknown(id))?;
             if dest.key() == &key {
                 return Ok(None);
             }
@@ -177,8 +202,8 @@ impl Store {
 
     fn update<T>(
         &self,
-        change: impl FnOnce(&mut State) -> Result<Option<T>, String>,
-    ) -> Result<Option<T>, String> {
+        change: impl FnOnce(&mut State) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
         let mut guard = self.lock()?;
         let mut next = guard.clone();
         let Some(value) = change(&mut next)? else {
@@ -191,34 +216,33 @@ impl Store {
         Ok(Some(value))
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>, String> {
-        self.inner
-            .lock()
-            .map_err(|_| "destination store lock poisoned".to_string())
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>, Error> {
+        self.inner.lock().map_err(|_| Error::LockPoisoned)
     }
 }
 
-fn load_master(path: &Path, dest_exists: bool) -> Result<Zeroizing<[u8; 32]>, String> {
+fn load_master(path: &Path, dest_exists: bool) -> Result<Zeroizing<[u8; 32]>, Error> {
     if path.is_file() {
         return read_master(path);
     }
     if dest_exists {
-        return Err(format!(
+        return Err(message(format!(
             "{MASTER_FILE} is missing but {DEST_FILE} exists; refusing to drop saved destinations"
-        ));
+        )));
     }
     create_master(path)
 }
 
-fn read_master(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
-    let mut bytes = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+fn read_master(path: &Path) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let mut bytes =
+        fs::read(path).map_err(|err| message(format!("read {}: {err}", path.display())))?;
     let result = (|| {
         if bytes.len() != 32 {
-            return Err(format!(
+            return Err(message(format!(
                 "{} is {} bytes, expected 32; refusing to continue",
                 path.display(),
                 bytes.len()
-            ));
+            )));
         }
         owner_only(path)?;
         let mut key = [0u8; 32];
@@ -231,20 +255,20 @@ fn read_master(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
     result
 }
 
-fn create_master(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+fn create_master(path: &Path) -> Result<Zeroizing<[u8; 32]>, Error> {
     let mut key = random_bytes::<32>()?;
     let result = match open_new_private(path) {
         Ok(mut file) => (|| {
             file.write_all(&key)
-                .map_err(|err| format!("write {}: {err}", path.display()))?;
+                .map_err(|err| message(format!("write {}: {err}", path.display())))?;
             file.sync_all()
-                .map_err(|err| format!("sync {}: {err}", path.display()))?;
+                .map_err(|err| message(format!("sync {}: {err}", path.display())))?;
             owner_only(path)?;
             sync_dir(path)?;
             Ok(Zeroizing::new(key))
         })(),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => read_master(path),
-        Err(err) => Err(format!("create {}: {err}", path.display())),
+        Err(err) => Err(message(format!("create {}: {err}", path.display()))),
     };
     key.zeroize();
     result
@@ -262,15 +286,18 @@ enum DecodeErr {
     Invalid(String),
 }
 
-fn load_destinations(master: &[u8; 32], path: &Path) -> Result<Loaded, String> {
-    let bytes = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
-    let file: DiskFile = serde_json::from_slice(&bytes)
-        .map_err(|err| format!("{DEST_FILE} is not a valid destination store: {err}"))?;
+fn load_destinations(master: &[u8; 32], path: &Path) -> Result<Loaded, Error> {
+    let bytes = fs::read(path).map_err(|err| message(format!("read {}: {err}", path.display())))?;
+    let file: DiskFile = serde_json::from_slice(&bytes).map_err(|err| {
+        message(format!(
+            "{DEST_FILE} is not a valid destination store: {err}"
+        ))
+    })?;
     if file.version != VERSION_V1 && file.version != VERSION_V2 {
-        return Err(format!(
+        return Err(message(format!(
             "{DEST_FILE} version {} is not supported",
             file.version
-        ));
+        )));
     }
     let mut seen = std::collections::HashSet::new();
     let mut destinations = Vec::with_capacity(file.destinations.len());
@@ -278,10 +305,10 @@ fn load_destinations(master: &[u8; 32], path: &Path) -> Result<Loaded, String> {
     let mut auth_ids = Vec::new();
     for disk in &file.destinations {
         if disk.id == 0 || disk.id >= file.next_id || !seen.insert(disk.id) {
-            return Err(format!(
+            return Err(message(format!(
                 "{DEST_FILE} has a duplicate or out-of-range id {}; refusing to load",
                 disk.id
-            ));
+            )));
         }
         match decode_dest(master, disk, file.version) {
             Ok(dest) => destinations.push(dest),
@@ -295,10 +322,10 @@ fn load_destinations(master: &[u8; 32], path: &Path) -> Result<Loaded, String> {
         }
     }
     if destinations.is_empty() && !auth_ids.is_empty() {
-        return Err(auth_error(auth_ids[0]));
+        return Err(message(auth_error(auth_ids[0])));
     }
     if file.version == VERSION_V1 && !auth_ids.is_empty() {
-        return Err(auth_error(auth_ids[0]));
+        return Err(message(auth_error(auth_ids[0])));
     }
     Ok(Loaded {
         state: State {
@@ -323,7 +350,7 @@ fn auth_error(id: u64) -> String {
     )
 }
 
-fn write_destinations(master: &[u8; 32], path: &Path, state: &State) -> Result<(), String> {
+fn write_destinations(master: &[u8; 32], path: &Path, state: &State) -> Result<(), Error> {
     let mut destinations = Vec::with_capacity(state.destinations.len());
     for dest in &state.destinations {
         destinations.push(encrypt_dest(master, dest)?);
@@ -333,8 +360,8 @@ fn write_destinations(master: &[u8; 32], path: &Path, state: &State) -> Result<(
         next_id: state.next_id,
         destinations,
     };
-    let mut bytes =
-        serde_json::to_vec_pretty(&file).map_err(|err| format!("encode {DEST_FILE}: {err}"))?;
+    let mut bytes = serde_json::to_vec_pretty(&file)
+        .map_err(|err| message(format!("encode {DEST_FILE}: {err}")))?;
     bytes.push(b'\n');
     atomic_write(path, &bytes)
 }
@@ -358,18 +385,21 @@ fn aad_v2(id: u64, url: &str, name: &str, enabled: bool) -> Vec<u8> {
     out
 }
 
-fn stored_raw(dest: &Destination) -> Result<u64, String> {
+fn stored_raw(dest: &Destination) -> Result<u64, Error> {
     dest.id()
         .as_stored()
         .map(StoredId::raw)
-        .ok_or_else(|| "command-line destinations are not stored".into())
+        .ok_or(Error::NotStored)
 }
 
-fn encrypt_dest(master: &[u8; 32], dest: &Destination) -> Result<DiskDest, String> {
+fn encrypt_dest(master: &[u8; 32], dest: &Destination) -> Result<DiskDest, Error> {
     let id = stored_raw(dest)?;
     let aad = aad_v2(id, dest.url(), dest.name(), dest.enabled());
-    let (nonce, ciphertext) = seal(master, &aad, dest.key().expose())
-        .map_err(|_| format!("destination {id}: failed to encrypt the stream key"))?;
+    let (nonce, ciphertext) = seal(master, &aad, dest.key().expose()).map_err(|_| {
+        message(format!(
+            "destination {id}: failed to encrypt the stream key"
+        ))
+    })?;
     Ok(DiskDest {
         id,
         name: dest.name().to_string(),
@@ -380,7 +410,7 @@ fn encrypt_dest(master: &[u8; 32], dest: &Destination) -> Result<DiskDest, Strin
     })
 }
 
-fn seal(master: &[u8; 32], aad: &[u8], key: &str) -> Result<(String, String), String> {
+fn seal(master: &[u8; 32], aad: &[u8], key: &str) -> Result<(String, String), Error> {
     let nonce_raw = random_bytes::<24>()?;
     let nonce = xnonce(&nonce_raw)?;
     let cipher = cipher(master)?;
@@ -392,22 +422,23 @@ fn seal(master: &[u8; 32], aad: &[u8], key: &str) -> Result<(String, String), St
                 aad,
             },
         )
-        .map_err(|_| "failed to encrypt the stream key".to_string())?;
+        .map_err(|_| message("failed to encrypt the stream key"))?;
     Ok((STANDARD.encode(nonce_raw), STANDARD.encode(ciphertext)))
 }
 
 fn decode_dest(master: &[u8; 32], disk: &DiskDest, version: u32) -> Result<Destination, DecodeErr> {
     if version == VERSION_V1 {
         let key = open_secret(master, disk, &aad_v1(disk.id))?;
-        let url = PublishUrl::parse(&disk.url).map_err(DecodeErr::Invalid)?;
+        let url =
+            PublishUrl::parse(&disk.url).map_err(|err| DecodeErr::Invalid(err.to_string()))?;
         return Destination::try_new(DestId::stored(disk.id), &disk.name, url, key, disk.enabled)
-            .map_err(DecodeErr::Invalid);
+            .map_err(|err| DecodeErr::Invalid(err.to_string()));
     }
-    let url = PublishUrl::parse(&disk.url).map_err(DecodeErr::Invalid)?;
+    let url = PublishUrl::parse(&disk.url).map_err(|err| DecodeErr::Invalid(err.to_string()))?;
     let aad = aad_v2(disk.id, url.as_str(), &disk.name, disk.enabled);
     let key = open_secret(master, disk, &aad)?;
     Destination::try_new(DestId::stored(disk.id), &disk.name, url, key, disk.enabled)
-        .map_err(DecodeErr::Invalid)
+        .map_err(|err| DecodeErr::Invalid(err.to_string()))
 }
 
 fn open_secret(master: &[u8; 32], disk: &DiskDest, aad: &[u8]) -> Result<Secret, DecodeErr> {
@@ -445,22 +476,22 @@ fn secret_from_plain(plain: Vec<u8>) -> Result<Secret, DecodeErr> {
     }
 }
 
-fn cipher(master: &[u8; 32]) -> Result<XChaCha20Poly1305, String> {
-    XChaCha20Poly1305::new_from_slice(master).map_err(|_| "master key must be 32 bytes".to_string())
+fn cipher(master: &[u8; 32]) -> Result<XChaCha20Poly1305, Error> {
+    XChaCha20Poly1305::new_from_slice(master).map_err(|_| message("master key must be 32 bytes"))
 }
 
-fn xnonce(bytes: &[u8]) -> Result<XNonce, String> {
+fn xnonce(bytes: &[u8]) -> Result<XNonce, Error> {
     let array: [u8; 24] = bytes
         .try_into()
-        .map_err(|_| "stream key nonce must be 24 bytes".to_string())?;
+        .map_err(|_| message("stream key nonce must be 24 bytes"))?;
     Ok(array.into())
 }
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+fn random_bytes<const N: usize>() -> Result<[u8; N], Error> {
     let mut bytes = [0u8; N];
     SysRng
         .try_fill_bytes(&mut bytes)
-        .map_err(|err| format!("read system random: {err}"))?;
+        .map_err(|err| message(format!("read system random: {err}")))?;
     Ok(bytes)
 }
 
@@ -469,7 +500,7 @@ fn write_off_runtime(
     master: &Zeroizing<[u8; 32]>,
     path: &Path,
     state: &State,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let master = master.clone();
     let path = path.to_path_buf();
     let state = state.clone();
@@ -484,24 +515,25 @@ fn write_off_runtime(
         handle.block_on(async move {
             match tokio::task::spawn_blocking(work).await {
                 Ok(result) => result,
-                Err(err) => Err(format!("store write stopped: {err}")),
+                Err(err) => Err(message(format!("store write stopped: {err}"))),
             }
         })
     })
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|err| format!("create data dir {}: {err}", dir.display()))?;
+fn ensure_private_dir(dir: &Path) -> Result<(), Error> {
+    fs::create_dir_all(dir)
+        .map_err(|err| message(format!("create data dir {}: {err}", dir.display())))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|err| format!("set permissions on {}: {err}", dir.display()))?;
+            .map_err(|err| message(format!("set permissions on {}: {err}", dir.display())))?;
     }
     Ok(())
 }
 
-fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
+fn replace_file(from: &Path, to: &Path) -> Result<(), Error> {
     let replaced = {
         #[cfg(windows)]
         {
@@ -512,7 +544,7 @@ fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
             fs::rename(from, to)
         }
     };
-    replaced.map_err(|err| format!("replace {}: {err}", to.display()))
+    replaced.map_err(|err| message(format!("replace {}: {err}", to.display())))
 }
 
 #[cfg(windows)]
@@ -541,7 +573,7 @@ fn replace_file_windows(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("store");
@@ -550,12 +582,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let write = (|| -> Result<(), String> {
+    let write = (|| -> Result<(), Error> {
         let mut file = open_truncate_private(&tmp)?;
         file.write_all(bytes)
-            .map_err(|err| format!("write {}: {err}", tmp.display()))?;
+            .map_err(|err| message(format!("write {}: {err}", tmp.display())))?;
         file.sync_all()
-            .map_err(|err| format!("sync {}: {err}", tmp.display()))?;
+            .map_err(|err| message(format!("sync {}: {err}", tmp.display())))?;
         Ok(())
     })();
     if let Err(err) = write {
@@ -581,7 +613,7 @@ fn open_new_private(path: &Path) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
-fn open_truncate_private(path: &Path) -> Result<fs::File, String> {
+fn open_truncate_private(path: &Path) -> Result<fs::File, Error> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -591,15 +623,15 @@ fn open_truncate_private(path: &Path) -> Result<fs::File, String> {
     }
     options
         .open(path)
-        .map_err(|err| format!("open {}: {err}", path.display()))
+        .map_err(|err| message(format!("open {}: {err}", path.display())))
 }
 
-fn owner_only(path: &Path) -> Result<(), String> {
+fn owner_only(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|err| format!("set permissions on {}: {err}", path.display()))
+            .map_err(|err| message(format!("set permissions on {}: {err}", path.display())))
     }
     #[cfg(not(unix))]
     {
@@ -609,16 +641,17 @@ fn owner_only(path: &Path) -> Result<(), String> {
     }
 }
 
-fn sync_dir(path: &Path) -> Result<(), String> {
+fn sync_dir(path: &Path) -> Result<(), Error> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
-    let dir = fs::File::open(parent).map_err(|err| format!("open {}: {err}", parent.display()))?;
+    let dir = fs::File::open(parent)
+        .map_err(|err| message(format!("open {}: {err}", parent.display())))?;
     dir.sync_all()
-        .map_err(|err| format!("sync {}: {err}", parent.display()))
+        .map_err(|err| message(format!("sync {}: {err}", parent.display())))
 }
 
 #[cfg(test)]
@@ -708,7 +741,7 @@ mod tests {
     fn a_cli_id_cannot_be_passed_to_the_store() {
         let dir = scratch();
         let store = Store::open(&dir).unwrap();
-        let err = store.remove(StoredId::new(4)).unwrap_err();
+        let err = store.remove(StoredId::new(4)).unwrap_err().to_string();
         assert!(err.contains("unknown destination 4"), "{err}");
         store_writes_take_stored_id(&store, StoredId::new(4), Secret::new("unused-key"));
         assert_ne!(DestId::stored(4), DestId::cli(4));
@@ -857,7 +890,7 @@ mod tests {
 
     fn expect_open_err(dir: &Path) -> String {
         match Store::open(dir) {
-            Err(err) => err,
+            Err(err) => err.to_string(),
             Ok(_) => panic!("store opened"),
         }
     }

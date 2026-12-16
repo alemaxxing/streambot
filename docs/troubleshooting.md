@@ -39,7 +39,7 @@ Cause. `resolve` and `no address` mean the host name did not resolve. `Connectio
 
 Fix. Read the server on the row. It is the app URL without the key. For YouTube, Twitch, and Facebook, compare it with the preset in [Add a destination](destinations.md). For Kick, X, LinkedIn, and Custom, paste the server the platform is showing today. Remove the row and add it again when the host changed. A key-only mistake is Replace key, not a new URL.
 
-For `tls handshake`, Stream Bot trusts the built-in public CAs, plus the PEM file in `STREAMBOT_TLS_CA` when that variable is set. Certificate checks stay on. Set `STREAMBOT_TLS_CA` to your CA's PEM file and restart. Stream Bot reads that file on the first RTMPS connection and keeps the result until the restart. The CA bundle in the Docker image is not the store Stream Bot reads.
+For `tls handshake`, Stream Bot trusts the built-in public CAs, plus the PEM file in `STREAMBOT_TLS_CA` when that variable is set. Certificate checks stay on. Set `STREAMBOT_TLS_CA` to your CA's PEM file and restart. Stream Bot reads that file at startup and keeps the result until the restart. A bad file aborts startup. The CA bundle in the Docker image is not the store Stream Bot reads.
 
 ## Reconnecting
 

@@ -6,11 +6,19 @@ license = "MIT OR Apache-2.0"
 publish = false
 description = "Self-hosted passthrough RTMP relay"
 
+[lints.clippy]
+cloned_instead_of_copied = "warn"
+uninlined_format_args = "warn"
+needless_borrow = "warn"
+ptr_as_ptr = "warn"
+explicit_iter_loop = "warn"
+
 [features]
 # Compiles the destination panic hook into release test builds.
 test-hooks = []
 
 [dependencies]
+anyhow = "1"
 axum = "0.8.9"
 base64 = "0.23.1"
 bytes = "1"
@@ -26,6 +34,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11"
 subtle = "2.6"
+thiserror = "2"
 zeroize = { version = "1.8", features = ["derive"] }
 opus-decoder = "0.1.1"
 filmcraft-aac = "0.9.0"

@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use streambot::{Dashboard, Secret, Store};
+use streambot::{Secret, Service, Store, Tls};
 
 struct Proc {
     child: Option<Child>,
@@ -1847,16 +1847,19 @@ fn disabling_one_saved_destination_stops_only_that_output() {
         let _bind = bind_lock();
         release_port(ingest);
         runtime.spawn(async move {
-            if let Err(err) = streambot::run(
+            if let Err(err) = streambot::run(Service {
                 listen,
-                relay_store,
-                Vec::new(),
-                Dashboard {
-                    bind: "127.0.0.1:0".parse().unwrap(),
-                    token: None,
-                },
-                None,
-            )
+                http: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                ingest_key: None,
+                store: relay_store,
+                destinations: Vec::new(),
+                allowed_hosts: String::new(),
+                whip_udp: "0.0.0.0:0".parse().unwrap(),
+                whip_ip: None,
+                tls: Tls::build(None).expect("public roots"),
+                panic_dest: None,
+            })
             .await
             {
                 eprintln!("streambot: {err}");

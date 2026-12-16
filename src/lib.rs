@@ -1,3 +1,4 @@
+mod config;
 mod flv;
 mod http;
 mod ingest;
@@ -14,21 +15,21 @@ mod timeouts;
 mod tls;
 mod whip;
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
-pub use model::{parse_destinations, CliId, DestId, Destination, Secret, StoredId};
-pub use store::{default_data_dir, Store};
+pub use config::{Config, ConfigError};
+pub use model::{Destination, Secret, StoredId};
+pub use store::Store;
+pub use tls::Tls;
 
-/// HTTP dashboard bind. A non-loopback address requires `token`.
-pub struct Dashboard {
-    pub bind: SocketAddr,
-    pub token: Option<Secret>,
-}
-
-pub fn dashboard_bind_allowed(bind: SocketAddr, token: Option<&Secret>) -> Result<(), String> {
+/// A non-loopback dashboard bind requires `token`.
+pub(crate) fn dashboard_bind_allowed(
+    bind: SocketAddr,
+    token: Option<&Secret>,
+) -> Result<(), String> {
     let has_token = token.is_some_and(|token| !token.expose().is_empty());
     if bind.ip().is_loopback() || has_token {
         Ok(())
@@ -40,7 +41,7 @@ pub fn dashboard_bind_allowed(bind: SocketAddr, token: Option<&Secret>) -> Resul
 }
 
 /// RTMP ingest bind. A non-loopback address requires `key`.
-pub fn ingest_bind_allowed(bind: SocketAddr, key: Option<&str>) -> Result<(), String> {
+pub(crate) fn ingest_bind_allowed(bind: SocketAddr, key: Option<&str>) -> Result<(), String> {
     let has_key = key.is_some_and(|key| !key.is_empty());
     if bind.ip().is_loopback() || has_key {
         Ok(())
@@ -57,15 +58,36 @@ pub fn ingest_bind_allowed(bind: SocketAddr, key: Option<&str>) -> Result<(), St
 /// `--dest` / `STREAMBOT_DEST` list and is not written to the store.
 /// Store changes start and stop individual destination tasks while ingest
 /// stays up.
-pub async fn run(
-    listen: SocketAddr,
-    store: Arc<Store>,
-    ephemeral: Vec<Destination>,
-    dashboard: Dashboard,
-    ingest_key: Option<Secret>,
-) -> Result<(), String> {
-    let token = dashboard.token.and_then(trim_secret);
-    dashboard_bind_allowed(dashboard.bind, token.as_ref())?;
+pub struct Service {
+    pub listen: SocketAddr,
+    pub http: SocketAddr,
+    pub token: Option<Secret>,
+    pub ingest_key: Option<Secret>,
+    pub store: Arc<Store>,
+    pub destinations: Vec<Destination>,
+    pub allowed_hosts: String,
+    pub whip_udp: SocketAddr,
+    pub whip_ip: Option<std::net::IpAddr>,
+    pub tls: Tls,
+    pub panic_dest: Option<String>,
+}
+
+pub async fn run(service: Service) -> Result<(), String> {
+    let Service {
+        listen,
+        http: dashboard_bind,
+        token,
+        ingest_key,
+        store,
+        destinations: ephemeral,
+        allowed_hosts,
+        whip_udp,
+        whip_ip,
+        tls,
+        panic_dest,
+    } = service;
+    let token = token.and_then(trim_secret);
+    dashboard_bind_allowed(dashboard_bind, token.as_ref())?;
     ingest_bind_allowed(listen, ingest_key.as_ref().map(Secret::expose))?;
     let relay = Arc::new(status::RelaySwitch::new());
     let board = Arc::new(status::Board::new(Arc::clone(&relay)));
@@ -73,10 +95,10 @@ pub async fn run(
     let rtmp = TcpListener::bind(listen)
         .await
         .map_err(|err| format!("bind {listen}: {err}"))?;
-    let http = TcpListener::bind(dashboard.bind)
+    let http = TcpListener::bind(dashboard_bind)
         .await
-        .map_err(|err| format!("bind dashboard {}: {err}", dashboard.bind))?;
-    let whip_sock = UdpSocket::bind(whip_udp()?)
+        .map_err(|err| format!("bind dashboard {dashboard_bind}: {err}"))?;
+    let whip_sock = UdpSocket::bind(whip_udp)
         .await
         .map_err(|err| format!("bind whip udp: {err}"))?;
     let rtmp_addr = rtmp.local_addr().map_err(|err| err.to_string())?;
@@ -91,10 +113,10 @@ pub async fn run(
         Arc::clone(&slot),
         tx.clone(),
         Arc::clone(&board),
-        whip_ip()?,
+        whip_ip,
     )?;
     let listen_info = http::ListenInfo::from_bound(rtmp_addr, ingest_key.clone());
-    let hosts = http::HostAllow::from_bound(http_addr, &allowed_hosts())?;
+    let hosts = http::HostAllow::from_bound(http_addr, &allowed_hosts)?;
     let app = http::router(
         Arc::clone(&store),
         Arc::clone(&board),
@@ -120,10 +142,12 @@ pub async fn run(
         }
     });
     tasks.spawn(async move {
-        relay::run(store, ephemeral, rx, board, relayed).await;
+        relay::run(store, ephemeral, rx, board, relayed, tls, panic_dest).await;
     });
     tasks.spawn(async move {
-        let result = ingest::serve(rtmp, tx, ingest_board, slot, ingest_key).await;
+        let result = ingest::serve(rtmp, tx, ingest_board, slot, ingest_key)
+            .await
+            .map_err(|err| err.to_string());
         let _ = ingest_done_tx.send(result);
     });
     let result = match ingest_done_rx.await {
@@ -143,42 +167,5 @@ fn trim_secret(token: Secret) -> Option<Secret> {
         Some(token)
     } else {
         Some(Secret::new(trimmed.to_string()))
-    }
-}
-
-fn allowed_hosts() -> String {
-    std::env::var("STREAMBOT_ALLOWED_HOSTS").unwrap_or_default()
-}
-
-fn whip_udp() -> Result<SocketAddr, String> {
-    match std::env::var("STREAMBOT_WHIP_UDP") {
-        Ok(value) => {
-            let value = value.trim();
-            if value.is_empty() {
-                Ok(SocketAddr::from(([0, 0, 0, 0], 0)))
-            } else {
-                value
-                    .parse()
-                    .map_err(|_| format!("bad STREAMBOT_WHIP_UDP {value}"))
-            }
-        }
-        Err(_) => Ok(SocketAddr::from(([0, 0, 0, 0], 0))),
-    }
-}
-
-fn whip_ip() -> Result<Option<IpAddr>, String> {
-    match std::env::var("STREAMBOT_WHIP_IP") {
-        Ok(value) => {
-            let value = value.trim();
-            if value.is_empty() {
-                Ok(None)
-            } else {
-                value
-                    .parse()
-                    .map(Some)
-                    .map_err(|_| format!("bad STREAMBOT_WHIP_IP {value}"))
-            }
-        }
-        Err(_) => Ok(None),
     }
 }

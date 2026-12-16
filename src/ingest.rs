@@ -17,6 +17,36 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("accept: {0}")]
+    Accept(std::io::Error),
+    #[error("ingest read: {0}")]
+    Read(std::io::Error),
+    #[error("ingest write: {0}")]
+    Write(std::io::Error),
+    #[error("ingest idle: no media")]
+    IdleMedia,
+    #[error("ingest idle: publish did not start")]
+    IdlePublish,
+    #[error("ingest session ended")]
+    Ended,
+    #[error("{0}")]
+    Session(String),
+}
+
+impl From<String> for Error {
+    fn from(value: String) -> Self {
+        Self::Session(value)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(value: &str) -> Self {
+        Self::Session(value.to_string())
+    }
+}
+
 struct Conn {
     sock: TcpStream,
     started: Instant,
@@ -30,20 +60,20 @@ struct Conn {
     key: Option<Secret>,
 }
 
-pub async fn serve(
+pub(crate) async fn serve(
     listener: TcpListener,
     joins: mpsc::Sender<Weak<Fanout>>,
     board: Arc<Board>,
     slot: Arc<SourceSlot>,
     ingest_key: Option<Secret>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let pending = Arc::new(AtomicUsize::new(0));
     let mut conns = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             biased;
             accepted = listener.accept() => {
-                let (sock, _) = accepted.map_err(|e| format!("accept: {e}"))?;
+                let (sock, _) = accepted.map_err(Error::Accept)?;
                 if pending.load(Ordering::Acquire) >= timeouts::PENDING_ACCEPTS {
                     eprintln!("streambot: ingest dropped a connection: too many waiting to publish");
                     drop(sock);
@@ -107,10 +137,12 @@ async fn connection(
     board: Arc<Board>,
     ingest_key: Option<Secret>,
     pending: &mut PendingAccept,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let mut sock = sock;
     let _ = sock.set_nodelay(true);
-    let remaining = rtmp::handshake(&mut sock, PeerType::Server).await?;
+    let remaining = rtmp::handshake(&mut sock, PeerType::Server)
+        .await
+        .map_err(|err| err.to_string())?;
     let (session, initial) =
         ServerSession::new(ServerSessionConfig::new()).map_err(|e| e.to_string())?;
     let mut conn = Conn {
@@ -144,12 +176,12 @@ async fn connection(
         };
         let n = match tokio::time::timeout(idle, conn.sock.read(&mut buf)).await {
             Ok(Ok(n)) => n,
-            Ok(Err(err)) => return Err(format!("ingest read: {err}")),
+            Ok(Err(err)) => return Err(Error::Read(err)),
             Err(_) => {
                 return Err(if conn.fanout.is_some() {
-                    "ingest idle: no media".into()
+                    Error::IdleMedia
                 } else {
-                    "ingest idle: publish did not start".into()
+                    Error::IdlePublish
                 });
             }
         };
@@ -166,9 +198,9 @@ async fn connection(
 }
 
 impl Conn {
-    async fn pump(&mut self, bytes: &[u8]) -> Result<(), String> {
+    async fn pump(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let elapsed = self.started.elapsed();
-        let session = self.session.take().ok_or("ingest session ended")?;
+        let session = self.session.take().ok_or(Error::Ended)?;
         let (next, results) = session
             .handle_input(bytes, elapsed)
             .map_err(|e| e.to_string())?;
@@ -179,7 +211,7 @@ impl Conn {
                     self.sock
                         .write_all(&packet.bytes)
                         .await
-                        .map_err(|e| format!("ingest write: {e}"))?;
+                        .map_err(Error::Write)?;
                 }
                 ServerSessionResult::RaisedEvent(event) => self.on_event(event).await?,
                 ServerSessionResult::UnhandleableMessageReceived(_) => {}
@@ -188,9 +220,9 @@ impl Conn {
         Ok(())
     }
 
-    async fn on_event(&mut self, event: ServerSessionEvent) -> Result<(), String> {
+    async fn on_event(&mut self, event: ServerSessionEvent) -> Result<(), Error> {
         let elapsed = self.started.elapsed();
-        let session = self.session.take().ok_or("ingest session ended")?;
+        let session = self.session.take().ok_or(Error::Ended)?;
         let session = match (session, event) {
             (
                 ServerSessionAny::ConnectRequested(session),
@@ -322,13 +354,13 @@ impl Conn {
         });
     }
 
-    async fn write_results(&mut self, results: Vec<ServerSessionResult>) -> Result<(), String> {
+    async fn write_results(&mut self, results: Vec<ServerSessionResult>) -> Result<(), Error> {
         for result in results {
             if let ServerSessionResult::OutboundResponse(packet) = result {
                 self.sock
                     .write_all(&packet.bytes)
                     .await
-                    .map_err(|e| format!("ingest write: {e}"))?;
+                    .map_err(Error::Write)?;
             }
         }
         Ok(())
@@ -481,6 +513,7 @@ mod tests {
         let err = client_publish(addr)
             .await
             .expect_err("a full publish channel was accepted");
+        let err = err.to_string();
         assert!(
             err.contains("Publish.Failed") || err.contains("not receiving"),
             "{err}"
@@ -489,7 +522,7 @@ mod tests {
         serve_task.abort();
     }
 
-    async fn client_publish(addr: std::net::SocketAddr) -> Result<(), String> {
+    async fn client_publish(addr: std::net::SocketAddr) -> Result<(), Error> {
         use kodecs_rtmp::handshake::PeerType;
         use kodecs_rtmp::sessions::{
             ClientSession, ClientSessionAny, ClientSessionConfig, PublishMode,
@@ -497,7 +530,9 @@ mod tests {
         let mut sock = TcpStream::connect(addr)
             .await
             .map_err(|err| err.to_string())?;
-        let remaining = crate::rtmp::handshake(&mut sock, PeerType::Client).await?;
+        let remaining = crate::rtmp::handshake(&mut sock, PeerType::Client)
+            .await
+            .map_err(|err| err.to_string())?;
         let started = Instant::now();
         let mut config = ClientSessionConfig::new();
         config.tc_url = Some(format!("rtmp://{addr}/live"));
@@ -548,7 +583,7 @@ mod tests {
     async fn client_write(
         sock: &mut TcpStream,
         result: kodecs_rtmp::sessions::ClientSessionResult,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         use kodecs_rtmp::sessions::ClientSessionResult;
         if let ClientSessionResult::OutboundResponse(packet) = result {
             sock.write_all(&packet.bytes)

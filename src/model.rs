@@ -45,10 +45,52 @@ impl fmt::Display for Secret {
     }
 }
 
+/// A destination URL or name that cannot be saved or dialed.
+#[derive(Debug, thiserror::Error)]
+pub enum ParseError {
+    #[error("Server must start with rtmp:// or rtmps://.")]
+    Scheme,
+    #[error("The server URL needs an application name.")]
+    NeedApp,
+    #[error("The destination URL needs an application name and a stream key.")]
+    NeedAppAndKey,
+    #[error("Remove the user:password@ part from the server URL. Put the key in Stream key.")]
+    Userinfo,
+    #[error("Put the server in Server and the key in Stream key.")]
+    KeyInUrl,
+    #[error("The server URL has a space or a control character.")]
+    Garbage,
+    #[error("The server URL needs a host.")]
+    NeedHost,
+    #[error("The server URL has a bad host.")]
+    BadHost,
+    #[error("The server URL has a bad port.")]
+    BadPort,
+    #[error("destination name is empty")]
+    EmptyName,
+    #[error("destination name has control characters")]
+    NameControl,
+    #[error("stream key is empty")]
+    EmptyKey,
+    #[error("missing --dest or STREAMBOT_DEST")]
+    MissingDest,
+    #[error("Use a destination name made of letters, digits, '-' or '_'.")]
+    BadDestName,
+    #[error("Set {var} to the stream key for {name}.")]
+    MissingKey { var: String, name: String },
+}
+
+/// DNS failure for a destination host. The host is not a stream key.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ResolveError {
+    #[error("Can't find {0}. Check the server URL.")]
+    Dns(String),
+}
+
 /// Who is allowed to push into the fan-out. One of these is active at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum SourceKind {
+pub(crate) enum SourceKind {
     Rtmp,
     Browser,
 }
@@ -75,7 +117,7 @@ impl fmt::Display for StoredId {
 
 /// Id of a destination passed with `--dest` or `STREAMBOT_DEST`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct CliId(u64);
+pub(crate) struct CliId(u64);
 
 impl CliId {
     pub(crate) fn new(raw: u64) -> Self {
@@ -91,7 +133,7 @@ impl fmt::Display for CliId {
 
 /// Key for one destination on the status board.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum DestId {
+pub(crate) enum DestId {
     Stored(StoredId),
     Cli(CliId),
 }
@@ -180,27 +222,21 @@ impl Scheme {
 }
 
 impl PublishUrl {
-    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, ParseError> {
         reject_url_garbage(raw)?;
         let raw = raw.trim();
         let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
-        let (scheme, rest) =
-            split_scheme(raw).ok_or("Server must start with rtmp:// or rtmps://.")?;
-        let (authority, path) = rest
-            .split_once('/')
-            .ok_or("The server URL needs an application name.")?;
+        let (scheme, rest) = split_scheme(raw).ok_or(ParseError::Scheme)?;
+        let (authority, path) = rest.split_once('/').ok_or(ParseError::NeedApp)?;
         if authority.contains('@') {
-            return Err(
-                "Remove the user:password@ part from the server URL. Put the key in Stream key."
-                    .into(),
-            );
+            return Err(ParseError::Userinfo);
         }
         let mut parts = path.split('/').filter(|part| !part.is_empty());
         let Some(app) = parts.next() else {
-            return Err("The server URL needs an application name.".into());
+            return Err(ParseError::NeedApp);
         };
         if parts.next().is_some() {
-            return Err("Put the server in Server and the key in Stream key.".into());
+            return Err(ParseError::KeyInUrl);
         }
         let (host, port) = parse_authority(authority, scheme.default_port())?;
         Ok(Self::from_parts(scheme, host, port, app.to_string()))
@@ -284,10 +320,10 @@ impl Destination {
         url: PublishUrl,
         key: Secret,
         enabled: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ParseError> {
         let name = clean_name(name)?;
         if key.expose().is_empty() {
-            return Err("stream key is empty".into());
+            return Err(ParseError::EmptyKey);
         }
         Ok(Self {
             id,
@@ -298,11 +334,11 @@ impl Destination {
         })
     }
 
-    fn with_id(self, id: DestId, name: &str) -> Result<Self, String> {
+    fn with_id(self, id: DestId, name: &str) -> Result<Self, ParseError> {
         Self::try_new(id, name, self.url, self.key, self.enabled)
     }
 
-    pub fn id(&self) -> DestId {
+    pub(crate) fn id(&self) -> DestId {
         self.id
     }
 
@@ -330,9 +366,9 @@ impl Destination {
         self.enabled = enabled;
     }
 
-    pub(crate) fn set_key(&mut self, key: Secret) -> Result<(), String> {
+    pub(crate) fn set_key(&mut self, key: Secret) -> Result<(), ParseError> {
         if key.expose().is_empty() {
-            return Err("stream key is empty".into());
+            return Err(ParseError::EmptyKey);
         }
         self.key = key;
         Ok(())
@@ -350,71 +386,93 @@ impl Destination {
         self.url.tls()
     }
 
-    pub async fn resolve(&self) -> Result<SocketAddr, String> {
-        let host = self.host();
+    pub(crate) async fn resolve(&self) -> Result<SocketAddr, ResolveError> {
+        let host = self.host().to_string();
+        let query = host.clone();
         let port = self.url.port();
-        let lookup = tokio::net::lookup_host((host, port));
-        let mut addrs = tokio::time::timeout(IO, lookup)
-            .await
-            .map_err(|_| explain_destination_error(&format!("resolve {host} timed out")))?
-            .map_err(|e| explain_destination_error(&format!("resolve {host}: {e}")))?;
-        addrs
-            .next()
-            .ok_or_else(|| explain_destination_error(&format!("no address for {host}")))
+        let looked_up = tokio::time::timeout(IO, async move {
+            let mut addrs = tokio::net::lookup_host((query.as_str(), port)).await?;
+            Ok::<Option<SocketAddr>, std::io::Error>(addrs.next())
+        })
+        .await;
+        match looked_up {
+            Ok(Ok(Some(addr))) => Ok(addr),
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => Err(ResolveError::Dns(host)),
+        }
     }
 }
 
-/// Per-destination connection. The variants are the only legal phases.
+/// One destination's phase. The API serializes the variant name.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConnectionState {
+pub(crate) enum Phase {
     Disabled,
+    WaitingForSource,
     Connecting,
     Live { bitrate: u64 },
     Backoff { attempt: u32, last_error: String },
 }
 
-impl ConnectionState {
-    pub fn begin(self) -> Result<Self, Self> {
+impl Phase {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
-            Self::Disabled | Self::Backoff { .. } | Self::Connecting => Ok(Self::Connecting),
+            Self::Disabled => "disabled",
+            Self::WaitingForSource => "waiting_for_source",
+            Self::Connecting => "connecting",
+            Self::Live { .. } => "live",
+            Self::Backoff { .. } => "backoff",
+        }
+    }
+
+    pub(crate) fn begin(self) -> Result<Self, Self> {
+        match self {
+            Self::Disabled | Self::WaitingForSource | Self::Backoff { .. } | Self::Connecting => {
+                Ok(Self::Connecting)
+            }
             other => Err(other),
         }
     }
 
-    pub fn live(self, bitrate: u64) -> Result<Self, Self> {
+    pub(crate) fn live(self, bitrate: u64) -> Result<Self, Self> {
         match self {
             Self::Connecting | Self::Live { .. } => Ok(Self::Live { bitrate }),
             other => Err(other),
         }
     }
 
-    pub fn fail(self, attempt: u32, error: impl Into<String>) -> Result<Self, Self> {
+    pub(crate) fn fail(self, attempt: u32, error: impl Into<String>) -> Result<Self, Self> {
         match self {
             Self::Connecting | Self::Live { .. } | Self::Backoff { .. } => Ok(Self::Backoff {
                 attempt,
                 last_error: error.into(),
             }),
-            Self::Disabled => Err(self),
+            Self::Disabled | Self::WaitingForSource => Err(self),
         }
     }
 
     /// The ingest publish ended without a destination error.
-    pub fn publish_ended(self) -> Result<Self, Self> {
+    pub(crate) fn publish_ended(self) -> Result<Self, Self> {
         match self {
             Self::Live { .. } | Self::Connecting => Ok(Self::Connecting),
             other => Err(other),
         }
     }
 
-    pub fn disable(self) -> Self {
+    pub(crate) fn disable(self) -> Self {
         Self::Disabled
     }
 }
 
-impl fmt::Display for ConnectionState {
+impl Serialize for Phase {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl fmt::Display for Phase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Disabled => f.write_str("disabled"),
+            Self::WaitingForSource => f.write_str("waiting_for_source"),
             Self::Connecting => f.write_str("connecting"),
             Self::Live { bitrate } => write!(f, "live bitrate={bitrate}"),
             Self::Backoff {
@@ -430,10 +488,10 @@ impl fmt::Display for ConnectionState {
 /// `name=rtmp://host/app` reads the key from `key_for`. The lookup name is
 /// `STREAMBOT_DEST`, `_`, the name in uppercase, `_KEY`. A bare
 /// `rtmp://` or `rtmps://` URL still carries the key in the value.
-pub fn parse_destinations<'a>(
+pub(crate) fn parse_destinations<'a>(
     raws: impl IntoIterator<Item = &'a str>,
     mut key_for: impl FnMut(&str) -> Option<String>,
-) -> Result<Vec<Destination>, String> {
+) -> Result<Vec<Destination>, ParseError> {
     let mut destinations = Vec::new();
     let mut legacy = false;
     for raw in raws {
@@ -442,8 +500,10 @@ pub fn parse_destinations<'a>(
         let destination = if let Some((name, server)) = split_named(raw) {
             let url = PublishUrl::parse(server)?;
             let var = dest_key_var(name)?;
-            let key =
-                key_for(&var).ok_or_else(|| format!("Set {var} to the stream key for {name}."))?;
+            let key = key_for(&var).ok_or_else(|| ParseError::MissingKey {
+                var,
+                name: name.to_string(),
+            })?;
             Destination::try_new(id, name, url, Secret::new(key), true)?
         } else {
             legacy = true;
@@ -452,7 +512,7 @@ pub fn parse_destinations<'a>(
         destinations.push(destination);
     }
     if destinations.is_empty() {
-        return Err("missing --dest or STREAMBOT_DEST".into());
+        return Err(ParseError::MissingDest);
     }
     if legacy {
         warn_legacy_dest_key();
@@ -461,7 +521,7 @@ pub fn parse_destinations<'a>(
 }
 
 /// `rtmp://` or `rtmps://` `host[:port]/app/key`. The first path segment is the app.
-pub fn parse_destination(raw: &str) -> Result<Destination, String> {
+pub(crate) fn parse_destination(raw: &str) -> Result<Destination, ParseError> {
     let (url, key) = split_keyed_url(raw)?;
     Destination::try_new(DestId::cli(1), "primary", url, Secret::new(key), true)
 }
@@ -481,13 +541,13 @@ fn split_named(raw: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn dest_key_var(name: &str) -> Result<String, String> {
+fn dest_key_var(name: &str) -> Result<String, ParseError> {
     if name.is_empty()
         || !name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
     {
-        return Err("Use a destination name made of letters, digits, '-' or '_'.".into());
+        return Err(ParseError::BadDestName);
     }
     let mut var = String::from("STREAMBOT_DEST");
     var.push('_');
@@ -513,22 +573,18 @@ fn warn_legacy_dest_key() {
     );
 }
 
-fn split_keyed_url(raw: &str) -> Result<(PublishUrl, String), String> {
+fn split_keyed_url(raw: &str) -> Result<(PublishUrl, String), ParseError> {
     reject_url_garbage(raw)?;
     let raw = raw.trim();
     let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
-    let (scheme, rest) = split_scheme(raw).ok_or("Server must start with rtmp:// or rtmps://.")?;
-    let (authority, path) = rest
-        .split_once('/')
-        .ok_or("The destination URL needs an application name and a stream key.")?;
+    let (scheme, rest) = split_scheme(raw).ok_or(ParseError::Scheme)?;
+    let (authority, path) = rest.split_once('/').ok_or(ParseError::NeedAppAndKey)?;
     if authority.contains('@') {
-        return Err(
-            "Remove the user:password@ part from the server URL. Put the key in Stream key.".into(),
-        );
+        return Err(ParseError::Userinfo);
     }
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     if parts.len() < 2 {
-        return Err("The destination URL needs an application name and a stream key.".into());
+        return Err(ParseError::NeedAppAndKey);
     }
     let server = format!("{}://{authority}/{}", scheme.as_str(), parts[0]);
     let url = PublishUrl::parse(&server)?;
@@ -545,61 +601,57 @@ fn split_scheme(url: &str) -> Option<(Scheme, &str)> {
     }
 }
 
-fn reject_url_garbage(raw: &str) -> Result<(), String> {
+fn reject_url_garbage(raw: &str) -> Result<(), ParseError> {
     if raw.chars().any(|ch| ch.is_control()) || raw.trim().chars().any(|ch| ch.is_whitespace()) {
-        return Err("The server URL has a space or a control character.".into());
+        return Err(ParseError::Garbage);
     }
     Ok(())
 }
 
-fn clean_name(name: &str) -> Result<String, String> {
+fn clean_name(name: &str) -> Result<String, ParseError> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("destination name is empty".into());
+        return Err(ParseError::EmptyName);
     }
     if name.chars().any(|ch| ch.is_control()) {
-        return Err("destination name has control characters".into());
+        return Err(ParseError::NameControl);
     }
     Ok(name.to_string())
 }
 
-fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), ParseError> {
     if authority.is_empty() {
-        return Err("The server URL needs a host.".into());
+        return Err(ParseError::NeedHost);
     }
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, port) = if let Some((host, port)) = rest.split_once("]:") {
-            let port = port
-                .parse::<u16>()
-                .map_err(|_| "The server URL has a bad port.".to_string())?;
+            let port = port.parse::<u16>().map_err(|_| ParseError::BadPort)?;
             (host, port)
         } else if let Some(host) = rest.strip_suffix(']') {
             (host, default_port)
         } else {
-            return Err("The server URL has a bad host.".into());
+            return Err(ParseError::BadHost);
         };
         if host.is_empty() {
-            return Err("The server URL needs a host.".into());
+            return Err(ParseError::NeedHost);
         }
         return Ok((host.to_string(), port));
     }
     if let Some((host, port)) = authority.rsplit_once(':') {
         if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
-            return Err("The server URL has a bad port.".into());
+            return Err(ParseError::BadPort);
         }
         if host.is_empty() || host.contains(':') {
-            return Err("The server URL needs a host.".into());
+            return Err(ParseError::NeedHost);
         }
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| "The server URL has a bad port.".to_string())?;
+        let port = port.parse::<u16>().map_err(|_| ParseError::BadPort)?;
         return Ok((host.to_string(), port));
     }
     Ok((authority.to_string(), default_port))
 }
 
 /// `rtmp://` or `rtmps://` `host[:port]/app`, with the port filled in and no stream key.
-pub(crate) fn normalize_publish_url(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_publish_url(raw: &str) -> Result<String, ParseError> {
     Ok(PublishUrl::parse(raw)?.as_str().to_string())
 }
 
@@ -683,68 +735,6 @@ pub(crate) fn scrub(text: &str, secret: &Secret) -> String {
     }
 }
 
-pub(crate) fn explain_destination_error(raw: &str) -> String {
-    let owned = scrub_userinfo(raw);
-    let raw = owned.as_str();
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("close_notify") {
-        return "The server closed the secure connection. Check the key and server.".to_string();
-    }
-    if lower.contains("netstream.publish.badname") || lower.contains("publish rejected") {
-        return "The destination rejected the stream key. Check the key. Stream Bot keeps retrying."
-            .to_string();
-    }
-    if let Some(host) = dns_host(raw) {
-        return format!("Can't find {host}. Check the server URL.");
-    }
-    if is_connect_timeout(&lower) {
-        return "The server didn't answer. Check the server URL and port.".to_string();
-    }
-    if lower.contains("connection refused") || lower.contains("actively refused") {
-        return "Can't reach the server. Check the URL and port.".to_string();
-    }
-    if lower.contains("destination closed")
-        || lower.contains("peer closed")
-        || lower.contains("connection reset")
-        || lower.contains("broken pipe")
-        || lower.contains("destination ended the publish")
-    {
-        return "The server stopped accepting the stream. Stream Bot is retrying.".to_string();
-    }
-    if lower.contains("connect rejected") {
-        return "The server refused the connection. Stream Bot is retrying.".to_string();
-    }
-    raw.to_string()
-}
-
-fn dns_host(raw: &str) -> Option<&str> {
-    let rest = raw
-        .strip_prefix("resolve ")
-        .or_else(|| raw.strip_prefix("no address for "))?;
-    let host = if let Some((host, _)) = rest.split_once(" timed out") {
-        host
-    } else if let Some((host, _)) = rest.split_once(':') {
-        host
-    } else {
-        rest
-    };
-    let host = host.split_whitespace().next().unwrap_or("").trim();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
-}
-
-fn is_connect_timeout(lower: &str) -> bool {
-    if lower.contains("write timed out") {
-        return false;
-    }
-    lower.contains("handshake timed out")
-        || lower.contains("timed out waiting for the destination")
-        || (lower.contains("connect") && lower.contains("timed out"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,10 +803,14 @@ mod tests {
             "rtmps://live.example:443/app"
         );
         assert_eq!(
-            normalize_publish_url("https://example.com/live").unwrap_err(),
+            normalize_publish_url("https://example.com/live")
+                .unwrap_err()
+                .to_string(),
             "Server must start with rtmp:// or rtmps://."
         );
-        let keyed = normalize_publish_url("rtmps://live.example/app/topsecret").unwrap_err();
+        let keyed = normalize_publish_url("rtmps://live.example/app/topsecret")
+            .unwrap_err()
+            .to_string();
         assert_eq!(keyed, "Put the server in Server and the key in Stream key.");
         assert!(!keyed.contains("topsecret"));
         let tls = Destination::try_new(
@@ -933,14 +927,14 @@ mod tests {
             ("ftp://live.example/app", "rtmp:// or rtmps://", ""),
         ];
         for (raw, needle, secret) in rejected {
-            let err = PublishUrl::parse(raw).unwrap_err();
+            let err = PublishUrl::parse(raw).unwrap_err().to_string();
             assert!(err.contains(needle), "{raw} -> {err}");
             if !secret.is_empty() {
                 assert!(!err.contains(secret), "{err}");
             }
         }
         let raw = "rtmp://user:s3cret@cdn.example/live/topsecret blew up";
-        let got = scrub(&explain_destination_error(raw), &Secret::new("topsecret"));
+        let got = scrub(raw, &Secret::new("topsecret"));
         assert!(!got.contains("s3cret"), "{got}");
         assert!(!got.contains("topsecret"), "{got}");
         assert!(!got.contains("user:"), "{got}");
@@ -971,95 +965,39 @@ mod tests {
         assert_eq!(dests[0].key().expose(), "a,b");
         assert_eq!(dests[1].name(), "dest-2");
         assert_eq!(dests[1].key().expose(), "old");
-        let missing = parse_destinations(["edge=rtmp://127.0.0.1/live"], |_| None).unwrap_err();
+        let missing = parse_destinations(["edge=rtmp://127.0.0.1/live"], |_| None)
+            .unwrap_err()
+            .to_string();
         assert!(missing.contains("EDGE"), "{missing}");
         assert!(!missing.contains("rtmp://"), "{missing}");
-        let userinfo = parse_destination("rtmp://user:s3cret@127.0.0.1/live/key").unwrap_err();
+        let userinfo = parse_destination("rtmp://user:s3cret@127.0.0.1/live/key")
+            .unwrap_err()
+            .to_string();
         assert!(userinfo.contains("user:password@"), "{userinfo}");
         assert!(!userinfo.contains("s3cret"), "{userinfo}");
     }
 
     #[test]
-    fn destination_errors_are_plain_sentences_without_the_key() {
-        let key = "super-secret-key";
-        let secret = Secret::new(key);
-        let rejected =
-            "The destination rejected the stream key. Check the key. Stream Bot keeps retrying.";
-        let silent = "The server didn't answer. Check the server URL and port.";
-        let stopped = "The server stopped accepting the stream. Stream Bot is retrying.";
-        let cases = [
-            (
-                "resolve cdn.example: failed to lookup address information: Name or service not known",
-                "Can't find cdn.example. Check the server URL.",
-            ),
-            (
-                "resolve cdn.example timed out",
-                "Can't find cdn.example. Check the server URL.",
-            ),
-            (
-                "no address for cdn.example",
-                "Can't find cdn.example. Check the server URL.",
-            ),
-            ("publish rejected (NetStream.Publish.BadName)", rejected),
-            ("NetStream.Publish.BadName", rejected),
-            ("handshake timed out", silent),
-            ("tls handshake timed out", silent),
-            (
-                "connect to rtmps://127.0.0.1:9/live: tls handshake timed out",
-                silent,
-            ),
-            ("connect to rtmp://192.0.2.1:1935/live timed out", silent),
-            ("timed out waiting for the destination", silent),
-            (
-                "connect to rtmp://127.0.0.1:9/live: Connection refused (os error 111)",
-                "Can't reach the server. Check the URL and port.",
-            ),
-            ("destination closed", stopped),
-            ("destination closed before publish", stopped),
-            ("peer closed during handshake", stopped),
-            (
-                "tls handshake: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
-                "The server closed the secure connection. Check the key and server.",
-            ),
-        ];
-        for (raw, want) in cases {
-            let noisy = format!("{raw} {key}");
-            let got = explain_destination_error(&scrub(&noisy, &secret));
-            assert_eq!(got, want, "{raw}");
-            assert!(!got.contains(key), "{got}");
-            assert!(!got.contains("docs.rs"), "{got}");
-            assert!(!explain_destination_error(&noisy).contains(key), "{raw}");
-            assert_eq!(explain_destination_error(&got), got);
-        }
-        assert!(!explain_destination_error("destination write timed out").contains("didn't answer"));
-        let keyframe = "No keyframe from the source in 10s. Set OBS keyframe interval to 2s.";
-        assert_eq!(explain_destination_error(keyframe), keyframe);
-    }
-
-    #[test]
     fn connection_state_rejects_illegal_edges() {
-        let disabled = ConnectionState::Disabled;
-        assert!(matches!(
-            disabled.clone().begin(),
-            Ok(ConnectionState::Connecting)
-        ));
+        let disabled = Phase::Disabled;
+        assert!(matches!(disabled.clone().begin(), Ok(Phase::Connecting)));
         assert!(disabled.clone().live(1).is_err());
         assert!(disabled.fail(1, "nope").is_err());
 
-        let connecting = ConnectionState::Connecting;
+        let connecting = Phase::Connecting;
         let live = connecting.clone().live(128).unwrap();
-        assert_eq!(live, ConnectionState::Live { bitrate: 128 });
+        assert_eq!(live, Phase::Live { bitrate: 128 });
         let updated = live.clone().live(256).unwrap();
         assert_eq!(updated.bitrate(), Some(256));
         let backoff = live.fail(2, "reset by peer").unwrap();
         assert_eq!(
             backoff,
-            ConnectionState::Backoff {
+            Phase::Backoff {
                 attempt: 2,
                 last_error: "reset by peer".into(),
             }
         );
-        assert!(matches!(backoff.begin(), Ok(ConnectionState::Connecting)));
+        assert!(matches!(backoff.begin(), Ok(Phase::Connecting)));
         assert!(connecting
             .fail(1, "refused")
             .unwrap()
@@ -1067,7 +1005,7 @@ mod tests {
             .is_err());
     }
 
-    impl ConnectionState {
+    impl Phase {
         fn bitrate(&self) -> Option<u64> {
             match self {
                 Self::Live { bitrate } => Some(*bitrate),

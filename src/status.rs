@@ -1,4 +1,4 @@
-use crate::model::{redact_stream_url, ConnectionState, DestId, Destination, SourceKind};
+use crate::model::{redact_stream_url, DestId, Destination, Phase, SourceKind};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -78,13 +78,6 @@ impl RelaySwitch {
     pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
         self.tx.subscribe()
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Connecting,
-    Live,
-    Backoff,
 }
 
 struct Entry {
@@ -230,14 +223,7 @@ impl Board {
         }
     }
 
-    fn update(
-        &self,
-        id: DestId,
-        gen: u64,
-        phase: Phase,
-        last_error: Option<String>,
-        clear_meter: bool,
-    ) {
+    fn update(&self, id: DestId, gen: u64, state: &Phase) {
         let mut dests = self.dests();
         let Some(entry) = dests.get_mut(&id) else {
             return;
@@ -245,18 +231,32 @@ impl Board {
         if entry.gen != gen {
             return;
         }
-        entry.phase = phase;
-        match phase {
-            Phase::Live => entry.last_error = None,
-            Phase::Backoff => entry.last_error = last_error,
-            Phase::Connecting => {}
-        }
-        if clear_meter {
-            entry
-                .meter
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .clear();
+        match state {
+            Phase::Disabled | Phase::WaitingForSource => {}
+            Phase::Connecting => {
+                entry.phase = Phase::Connecting;
+                entry
+                    .meter
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clear();
+            }
+            Phase::Live { .. } => {
+                entry.phase = Phase::Live { bitrate: 0 };
+                entry.last_error = None;
+            }
+            Phase::Backoff { last_error, .. } => {
+                entry.last_error = Some(last_error.clone());
+                entry.phase = Phase::Backoff {
+                    attempt: 0,
+                    last_error: last_error.clone(),
+                };
+                entry
+                    .meter
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clear();
+            }
         }
     }
 
@@ -268,7 +268,7 @@ impl Board {
         if entry.gen != gen {
             return;
         }
-        if entry.phase == Phase::Live {
+        if matches!(entry.phase, Phase::Live { .. }) {
             dests.remove(&id);
             return;
         }
@@ -318,17 +318,8 @@ impl Board {
 }
 
 impl StatusSink {
-    pub(crate) fn set(&self, state: &ConnectionState) {
-        let (phase, last_error, clear_meter) = match state {
-            ConnectionState::Disabled => return,
-            ConnectionState::Connecting => (Phase::Connecting, None, true),
-            ConnectionState::Live { .. } => (Phase::Live, None, false),
-            ConnectionState::Backoff { last_error, .. } => {
-                (Phase::Backoff, Some(last_error.clone()), true)
-            }
-        };
-        self.board
-            .update(self.id, self.gen, phase, last_error, clear_meter);
+    pub(crate) fn set(&self, state: &Phase) {
+        self.board.update(self.id, self.gen, state);
     }
 }
 
@@ -339,27 +330,36 @@ fn dest_snap(
     entry: Option<&Entry>,
 ) -> DestSnap {
     let stored_error = entry.and_then(|entry| match entry.phase {
-        Phase::Live => None,
+        Phase::Live { .. } => None,
         _ => entry.last_error.clone(),
     });
     let (state, bitrate, last_error) = if !dest.enabled() || !relaying {
-        ("disabled", 0, stored_error)
+        (Phase::Disabled, 0, stored_error)
     } else if !publishing {
-        ("waiting_for_source", 0, stored_error)
+        (Phase::WaitingForSource, 0, stored_error)
     } else {
         match entry {
-            None => ("connecting", 0, None),
-            Some(entry) => match entry.phase {
-                Phase::Connecting => ("connecting", 0, entry.last_error.clone()),
-                Phase::Live => {
+            None => (Phase::Connecting, 0, None),
+            Some(entry) => match &entry.phase {
+                Phase::Connecting | Phase::Disabled | Phase::WaitingForSource => {
+                    (Phase::Connecting, 0, entry.last_error.clone())
+                }
+                Phase::Live { .. } => {
                     let bitrate = entry
                         .meter
                         .lock()
                         .unwrap_or_else(|err| err.into_inner())
                         .bits_per_sec();
-                    ("live", bitrate, None)
+                    (Phase::Live { bitrate }, bitrate, None)
                 }
-                Phase::Backoff => ("backoff", 0, entry.last_error.clone()),
+                Phase::Backoff { .. } => (
+                    Phase::Backoff {
+                        attempt: 0,
+                        last_error: entry.last_error.clone().unwrap_or_default(),
+                    },
+                    0,
+                    entry.last_error.clone(),
+                ),
             },
         }
     };
@@ -397,7 +397,7 @@ pub(crate) struct DestSnap {
     pub url: String,
     pub enabled: bool,
     pub key_set: bool,
-    pub state: &'static str,
+    pub state: Phase,
     pub bitrate: u64,
     pub last_error: Option<String>,
 }
@@ -466,32 +466,32 @@ mod tests {
         .unwrap();
         board.set_source(Some(SourceKind::Browser));
         let sink = board.open(dest.id());
-        sink.set(&ConnectionState::Backoff {
+        sink.set(&Phase::Backoff {
             attempt: 1,
             last_error: error.into(),
         });
-        sink.set(&ConnectionState::Connecting);
+        sink.set(&Phase::Connecting);
         let snap = board.snapshot(std::slice::from_ref(&dest));
-        assert_eq!(snap.destinations[0].state, "connecting");
+        assert_eq!(snap.destinations[0].state.as_str(), "connecting");
         assert_eq!(snap.destinations[0].last_error.as_deref(), Some(error));
 
         relay.set(false);
         let paused = board.snapshot(std::slice::from_ref(&dest));
-        assert_eq!(paused.destinations[0].state, "disabled");
+        assert_eq!(paused.destinations[0].state.as_str(), "disabled");
         assert_eq!(paused.destinations[0].last_error.as_deref(), Some(error));
         assert!(!paused.relaying);
 
         relay.set(true);
         board.set_source(None);
         let waiting = board.snapshot(std::slice::from_ref(&dest));
-        assert_eq!(waiting.destinations[0].state, "waiting_for_source");
+        assert_eq!(waiting.destinations[0].state.as_str(), "waiting_for_source");
         assert_eq!(waiting.destinations[0].last_error.as_deref(), Some(error));
 
         board.set_source(Some(SourceKind::Browser));
         let mut off = dest.clone();
         off.set_enabled(false);
         let disabled = board.snapshot(std::slice::from_ref(&off));
-        assert_eq!(disabled.destinations[0].state, "disabled");
+        assert_eq!(disabled.destinations[0].state.as_str(), "disabled");
         assert_eq!(disabled.destinations[0].last_error.as_deref(), Some(error));
 
         drop(sink);
@@ -499,14 +499,14 @@ mod tests {
         assert_eq!(kept.destinations[0].last_error.as_deref(), Some(error));
 
         let sink = board.open(dest.id());
-        sink.set(&ConnectionState::Connecting);
+        sink.set(&Phase::Connecting);
         let again = board.snapshot(std::slice::from_ref(&dest));
-        assert_eq!(again.destinations[0].state, "connecting");
+        assert_eq!(again.destinations[0].state.as_str(), "connecting");
         assert_eq!(again.destinations[0].last_error.as_deref(), Some(error));
 
-        sink.set(&ConnectionState::Live { bitrate: 2_500_000 });
+        sink.set(&Phase::Live { bitrate: 2_500_000 });
         let live = board.snapshot(std::slice::from_ref(&dest));
-        assert_eq!(live.destinations[0].state, "live");
+        assert_eq!(live.destinations[0].state.as_str(), "live");
         assert!(live.destinations[0].last_error.is_none());
         let json = serde_json::to_string(&live).unwrap();
         assert!(json.contains("\"state\":\"live\""));
@@ -536,18 +536,18 @@ mod tests {
         )
         .unwrap();
         let sink = board.open(stored.id());
-        sink.set(&ConnectionState::Live { bitrate: 100 });
+        sink.set(&Phase::Live { bitrate: 100 });
         let other = board.open(cli.id());
-        other.set(&ConnectionState::Backoff {
+        other.set(&Phase::Backoff {
             attempt: 1,
             last_error: "down".into(),
         });
         let snap = board.snapshot(&[stored, cli]);
         assert_eq!(snap.destinations.len(), 2);
         assert_eq!(snap.destinations[0].name, "saved");
-        assert_eq!(snap.destinations[0].state, "live");
+        assert_eq!(snap.destinations[0].state.as_str(), "live");
         assert_eq!(snap.destinations[1].name, "flag");
-        assert_eq!(snap.destinations[1].state, "backoff");
+        assert_eq!(snap.destinations[1].state.as_str(), "backoff");
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"id\":1"), "{json}");
         assert!(json.contains("\"id\":\"cli-1\""), "{json}");

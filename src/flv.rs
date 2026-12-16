@@ -7,7 +7,7 @@ const AAC_RATE: u32 = 48_000;
 const AAC_FRAME: u64 = 1024;
 
 /// Annex-B (start codes) or a bare NAL, into the NALs themselves.
-pub fn annexb_nalus(data: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn annexb_nalus(data: &[u8]) -> Vec<&[u8]> {
     let mut codes = Vec::new();
     let mut i = 0;
     while i + 3 <= data.len() {
@@ -52,7 +52,7 @@ fn nalu_type(nalu: &[u8]) -> u8 {
 }
 
 /// H264 from the browser, turned into FLV AVC tags. Video bytes are not re-encoded.
-pub struct VideoAssembler {
+pub(crate) struct VideoAssembler {
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     config: Option<Bytes>,
@@ -62,7 +62,7 @@ pub struct VideoAssembler {
 }
 
 impl VideoAssembler {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sps: None,
             pps: None,
@@ -73,7 +73,12 @@ impl VideoAssembler {
         }
     }
 
-    pub fn push(&mut self, annexb: &[u8], rtp_ms: u32, marked_key: bool) -> Vec<MediaPacket> {
+    pub(crate) fn push(
+        &mut self,
+        annexb: &[u8],
+        rtp_ms: u32,
+        marked_key: bool,
+    ) -> Vec<MediaPacket> {
         let nalus = annexb_nalus(annexb);
         for nalu in &nalus {
             match nalu_type(nalu) {
@@ -114,7 +119,7 @@ impl VideoAssembler {
         packets
     }
 
-    pub fn dimensions(&self) -> Option<(u32, u32)> {
+    pub(crate) fn dimensions(&self) -> Option<(u32, u32)> {
         self.sps.as_deref().and_then(sps_dimensions)
     }
 
@@ -174,7 +179,7 @@ fn avc_decoder_config(sps: &[u8], pps: &[u8]) -> Bytes {
 }
 
 /// Opus RTP payloads to FLV AAC. One stereo AAC-LC frame is 1024 samples.
-pub struct AudioAssembler {
+pub(crate) struct AudioAssembler {
     decoder: OpusDecoder,
     channels: usize,
     encoder: Encoder,
@@ -183,7 +188,7 @@ pub struct AudioAssembler {
 }
 
 impl AudioAssembler {
-    pub fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let decoder = OpusDecoder::new(AAC_RATE, 2).map_err(|err| err.to_string())?;
         let encoder = Encoder::new(EncoderConfig::cbr(AAC_RATE, 2, 128_000))
             .map_err(|err| err.to_string())?;
@@ -196,11 +201,11 @@ impl AudioAssembler {
         })
     }
 
-    pub fn sequence_packet(&self) -> MediaPacket {
+    pub(crate) fn sequence_packet(&self) -> MediaPacket {
         audio_packet(0, true, &self.encoder.audio_specific_config())
     }
 
-    pub fn push(&mut self, packet: &[u8]) -> Vec<MediaPacket> {
+    pub(crate) fn push(&mut self, packet: &[u8]) -> Vec<MediaPacket> {
         if packet.is_empty() {
             return Vec::new();
         }
@@ -272,7 +277,7 @@ fn audio_packet(timestamp: u32, sequence: bool, body: &[u8]) -> MediaPacket {
 }
 
 /// AMF0 onMetaData. Width and height are omitted until an SPS gives them.
-pub fn metadata_packet(width: Option<f64>, height: Option<f64>) -> MediaPacket {
+pub(crate) fn metadata_packet(width: Option<f64>, height: Option<f64>) -> MediaPacket {
     let mut body = Vec::new();
     amf_string(&mut body, "onMetaData");
     let mut count = 2u32;

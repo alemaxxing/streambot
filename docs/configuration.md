@@ -160,7 +160,7 @@ Set this when the browser reaches Stream Bot through an address that is not the 
 
 A PEM file of extra CA certificates for RTMPS. Unset or empty means the public roots only. The public roots from `webpki-roots` are always loaded. Certificate checks stay on. There is no setting that turns them off.
 
-Stream Bot reads the file on the first RTMPS connection and keeps that result until you restart the process. A missing file, a file with no certificates, or a certificate that cannot be added fails that connection. The CA bundle in the Docker image is not the store this variable selects.
+Stream Bot reads the file at startup and keeps that result until you restart the process. A missing file, a file with no certificates, or a certificate that cannot be added aborts startup with `bad STREAMBOT_TLS_CA` and exit 1. The CA bundle in the Docker image is not the store this variable selects.
 
 ## Ports
 
