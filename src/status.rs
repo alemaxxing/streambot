@@ -168,12 +168,14 @@ impl Board {
     pub(crate) fn open(self: &Arc<Self>, id: u64) -> StatusSink {
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let meter = Arc::new(Mutex::new(SlidingBytes::default()));
-        self.dests().insert(
+        let mut dests = self.dests();
+        let last_error = dests.get(&id).and_then(|entry| entry.last_error.clone());
+        dests.insert(
             id,
             Entry {
                 gen,
                 phase: Phase::Connecting,
-                last_error: None,
+                last_error,
                 meter: Arc::clone(&meter),
             },
         );
@@ -201,7 +203,11 @@ impl Board {
             return;
         }
         entry.phase = phase;
-        entry.last_error = last_error;
+        match phase {
+            Phase::Live => entry.last_error = None,
+            Phase::Backoff => entry.last_error = last_error,
+            Phase::Connecting => {}
+        }
         if clear_meter {
             entry
                 .meter
@@ -213,9 +219,17 @@ impl Board {
 
     fn clear(&self, id: u64, gen: u64) {
         let mut dests = self.dests();
-        if dests.get(&id).is_some_and(|entry| entry.gen == gen) {
-            dests.remove(&id);
+        let Some(entry) = dests.get_mut(&id) else {
+            return;
+        };
+        if entry.gen != gen {
+            return;
         }
+        if entry.phase == Phase::Live {
+            dests.remove(&id);
+            return;
+        }
+        entry.gen = 0;
     }
 
     pub(crate) fn snapshot(&self, destinations: &[Destination]) -> Snapshot {
@@ -226,7 +240,8 @@ impl Board {
         } else {
             0
         };
-        let dests = self.dests();
+        let mut dests = self.dests();
+        dests.retain(|id, _| destinations.iter().any(|dest| dest.id == *id));
         let destinations = destinations
             .iter()
             .map(|dest| dest_snap(dest, relaying, publishing, dests.get(&dest.id)))
@@ -286,15 +301,19 @@ fn dest_snap(
     publishing: bool,
     entry: Option<&Entry>,
 ) -> DestSnap {
+    let stored_error = entry.and_then(|entry| match entry.phase {
+        Phase::Live => None,
+        _ => entry.last_error.clone(),
+    });
     let (state, bitrate, last_error) = if !dest.enabled || !relaying {
-        ("disabled", 0, None)
+        ("disabled", 0, stored_error)
     } else if !publishing {
-        ("waiting_for_source", 0, None)
+        ("waiting_for_source", 0, stored_error)
     } else {
         match entry {
             None => ("connecting", 0, None),
             Some(entry) => match entry.phase {
-                Phase::Connecting => ("connecting", 0, None),
+                Phase::Connecting => ("connecting", 0, entry.last_error.clone()),
                 Phase::Live => {
                     let bitrate = entry
                         .meter
@@ -391,5 +410,68 @@ mod tests {
         assert!(json.contains("\"publishing\":true"), "{json}");
         assert!(json.contains("connecting"), "{json}");
         assert!(!json.contains("waiting_for_source"), "{json}");
+    }
+
+    #[test]
+    fn last_error_stays_until_the_destination_is_live() {
+        let relay = Arc::new(RelaySwitch::new());
+        let _rx = relay.subscribe();
+        let board = Arc::new(Board::new(Arc::clone(&relay)));
+        let error = "Can't reach the server. Check the URL and port.";
+        let dest = Destination {
+            id: 7,
+            name: "one".into(),
+            url: "rtmp://127.0.0.1:9/live".into(),
+            key: Secret::new("kept-out-of-status"),
+            enabled: true,
+        };
+        board.set_source(Some(SourceKind::Browser));
+        let sink = board.open(dest.id);
+        sink.set(&ConnectionState::Backoff {
+            attempt: 1,
+            last_error: error.into(),
+        });
+        sink.set(&ConnectionState::Connecting);
+        let snap = board.snapshot(std::slice::from_ref(&dest));
+        assert_eq!(snap.destinations[0].state, "connecting");
+        assert_eq!(snap.destinations[0].last_error.as_deref(), Some(error));
+
+        relay.set(false);
+        let paused = board.snapshot(std::slice::from_ref(&dest));
+        assert_eq!(paused.destinations[0].state, "disabled");
+        assert_eq!(paused.destinations[0].last_error.as_deref(), Some(error));
+        assert!(!paused.relaying);
+
+        relay.set(true);
+        board.set_source(None);
+        let waiting = board.snapshot(std::slice::from_ref(&dest));
+        assert_eq!(waiting.destinations[0].state, "waiting_for_source");
+        assert_eq!(waiting.destinations[0].last_error.as_deref(), Some(error));
+
+        board.set_source(Some(SourceKind::Browser));
+        let mut off = dest.clone();
+        off.enabled = false;
+        let disabled = board.snapshot(std::slice::from_ref(&off));
+        assert_eq!(disabled.destinations[0].state, "disabled");
+        assert_eq!(disabled.destinations[0].last_error.as_deref(), Some(error));
+
+        drop(sink);
+        let kept = board.snapshot(std::slice::from_ref(&dest));
+        assert_eq!(kept.destinations[0].last_error.as_deref(), Some(error));
+
+        let sink = board.open(dest.id);
+        sink.set(&ConnectionState::Connecting);
+        let again = board.snapshot(std::slice::from_ref(&dest));
+        assert_eq!(again.destinations[0].state, "connecting");
+        assert_eq!(again.destinations[0].last_error.as_deref(), Some(error));
+
+        sink.set(&ConnectionState::Live { bitrate: 2_500_000 });
+        let live = board.snapshot(std::slice::from_ref(&dest));
+        assert_eq!(live.destinations[0].state, "live");
+        assert!(live.destinations[0].last_error.is_none());
+        let json = serde_json::to_string(&live).unwrap();
+        assert!(json.contains("\"state\":\"live\""));
+        assert!(!json.contains("Reconnecting"));
+        assert!(!json.contains("kept-out-of-status"));
     }
 }

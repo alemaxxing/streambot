@@ -85,6 +85,18 @@ jobs:
           node-version: "22.24.0"
           cache: npm
           cache-dependency-path: site/package-lock.json
+      - name: Install Chrome
+        run: |
+          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get update
+          sudo apt-get install -y /tmp/chrome.deb
       - name: Install, build, and check
         working-directory: site
         run: npm ci && npm run build && npm run check
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check docs against the source
+        run: python3 scripts/check-docs.py

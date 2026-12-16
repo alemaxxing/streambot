@@ -1,0 +1,16 @@
+---
+import { getEntry, render } from "astro:content";
+import DocArticle from "../../components/DocArticle.astro";
+import { loadDocs } from "../../lib/docs";
+
+const { index, pages } = await loadDocs();
+const entry = index.entryId ? await getEntry("docs", index.entryId) : undefined;
+const rendered = entry ? await render(entry) : undefined;
+---
+
+<DocArticle
+  page={index}
+  pages={pages}
+  Content={rendered?.Content}
+  headings={rendered?.headings}
+/>

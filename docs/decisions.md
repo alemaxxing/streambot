@@ -30,6 +30,6 @@ A saved destination with the relay running and no source shows `waiting_for_sour
 
 ## Opus to AAC
 
-Video stays H264. The browser is offered H264 only (constrained baseline `42e01f` first, then the other profiles Chrome lists). RTP is depacketized to Annex B and rewritten as length-prefixed AVCC NALs plus an `AVCDecoderConfigurationRecord`. A destination that needs a keyframe sends PLI, and FIR when the offer included it.
+Video stays H264. The server enables H264 and disables VP8, VP9, AV1, H.265, and H.266. The page ranks the browser's H264 profiles as `42e01f`, then `42001f`, then `4d001f`, then `640c1f`. RTP is depacketized to Annex B and rewritten as length-prefixed AVCC NALs plus an `AVCDecoderConfigurationRecord`. A destination that needs a keyframe sends PLI, and FIR when the session can send that request.
 
 Audio cannot stay Opus. RTMP destinations need AAC. `opus-decoder` 0.1.1 (MIT OR Apache-2.0) turns each Opus packet into 48 kHz PCM, and `filmcraft-aac` 0.9.0 (MIT OR Apache-2.0) encodes AAC-LC access units. fdk-aac is not linked: the Fraunhofer license is neither MIT nor Apache-2.0, it grants no patent license, and Debian keeps the library in non-free. `opus-decoder` is a Rust implementation of the Opus specification, so the image does not build libopus. libopus itself is BSD-3-Clause, which can be shipped beside this license, and it was the fallback if the Rust decoder had failed a browser packet. AAC-LC patents in the old MPEG-4 pool are expired; the encoder's copyright license is the one this binary distributes under.

@@ -111,6 +111,7 @@ if (person) {
 
 for (const phrase of [
   "docker build -t streambot .",
+  "cargo run --release",
   "cargo build --release",
   "./target/release/streambot",
   "docker compose up --build",
@@ -118,6 +119,8 @@ for (const phrase of [
 ]) {
   if (!html.includes(phrase)) fail(`HTML missing command: ${phrase}`);
 }
+
+if (!html.includes('href="/docs"')) fail("home missing /docs");
 
 for (const word of ["seamless", "powerful", "blazing", "revolutionary"]) {
   if (html.toLowerCase().includes(word)) fail(`fluff word: ${word}`);
@@ -145,33 +148,105 @@ if (sitemap && origin && !robots.includes(`Sitemap: ${origin}/${sitemap}`)) {
   fail("robots sitemap URL");
 }
 
-const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]));
-const attrs = [...html.matchAll(/\s(?:href|src)="([^"]+)"/g)].map((match) => match[1]);
-for (const value of attrs) {
-  if (value.startsWith("data:") || value.startsWith("mailto:")) continue;
-  let url;
-  try {
-    url = new URL(value, `${origin}/`);
-  } catch {
-    fail(`bad URL ${value}`);
-    continue;
-  }
-  if (url.origin !== origin) continue;
-  if (value.startsWith("#") || (url.pathname === "/" && url.hash)) {
-    const id = decodeURIComponent((value.startsWith("#") ? value : url.hash).slice(1));
-    if (id && !ids.has(id)) fail(`missing #${id}`);
-    continue;
-  }
-  if (url.pathname.includes("..")) {
-    fail(`unsafe path ${url.pathname}`);
-    continue;
-  }
-  const rel = decodeURIComponent(url.pathname.replace(/^\//, ""));
+function fileForPath(pathname) {
+  const rel = decodeURIComponent(pathname.replace(/^\//, ""));
   const candidates = rel
     ? [rel, `${rel}.html`, path.join(rel, "index.html")]
     : ["index.html"];
-  const found = candidates.some((candidate) => fs.existsSync(path.join(dist, candidate)));
-  if (!found) fail(`unresolved ${url.pathname}`);
+  return candidates.find((candidate) => fs.existsSync(path.join(dist, candidate))) ?? "";
+}
+
+function checkLinks(pageHtml, fromPath) {
+  const ids = new Set([...pageHtml.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]));
+  const attrs = [...pageHtml.matchAll(/\s(?:href|src)="([^"]+)"/g)].map((match) => match[1]);
+  for (const value of attrs) {
+    if (value.startsWith("data:") || value.startsWith("mailto:")) continue;
+    let url;
+    try {
+      url = new URL(value, `${origin}/`);
+    } catch {
+      fail(`${fromPath} bad URL ${value}`);
+      continue;
+    }
+    if (url.origin !== origin) continue;
+    if (url.pathname.includes("..")) {
+      fail(`${fromPath} unsafe path ${url.pathname}`);
+      continue;
+    }
+    const target = url.pathname === "/" ? "/" : url.pathname.replace(/\/$/, "") || "/";
+    const samePage = value.startsWith("#") || target === fromPath;
+    if (url.hash && samePage) {
+      const id = decodeURIComponent(url.hash.slice(1));
+      if (id && !ids.has(id)) fail(`${fromPath} missing #${id}`);
+      continue;
+    }
+    const file = fileForPath(url.pathname);
+    if (!file) {
+      fail(`${fromPath} unresolved ${url.pathname}`);
+      continue;
+    }
+    if (!url.hash) continue;
+    const targetHtml = fs.readFileSync(path.join(dist, file), "utf8");
+    const targetIds = new Set([...targetHtml.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]));
+    const id = decodeURIComponent(url.hash.slice(1));
+    if (id && !targetIds.has(id)) fail(`${fromPath} missing ${url.pathname}#${id}`);
+  }
+}
+
+function htmlFiles(dir, base = "") {
+  const out = [];
+  for (const name of fs.readdirSync(dir)) {
+    const abs = path.join(dir, name);
+    const rel = base ? `${base}/${name}` : name;
+    if (fs.statSync(abs).isDirectory()) out.push(...htmlFiles(abs, rel));
+    else if (name.endsWith(".html")) out.push(rel);
+  }
+  return out;
+}
+
+function publicPath(rel) {
+  if (rel === "index.html") return "/";
+  if (rel.endsWith("/index.html")) return `/${rel.slice(0, -"/index.html".length)}`;
+  if (rel.endsWith(".html")) return `/${rel.slice(0, -".html".length)}`;
+  return `/${rel}`;
+}
+
+const sitemapXml = fs
+  .readdirSync(dist)
+  .filter((name) => name.startsWith("sitemap") && name.endsWith(".xml"))
+  .map((name) => read(name))
+  .join("\n");
+const pages = htmlFiles(dist);
+const docPages = pages.filter((rel) => publicPath(rel) === "/docs" || publicPath(rel).startsWith("/docs/"));
+if (!docPages.length) fail("missing /docs");
+
+for (const rel of pages) {
+  const page = rel === "index.html" ? html : read(rel);
+  const pagePath = publicPath(rel);
+  checkLinks(page, pagePath);
+  const pageCanonical = page.match(/<link rel="canonical" href="([^"]+)"/);
+  if (!pageCanonical) {
+    fail(`${rel} missing canonical`);
+  } else if (origin && new URL(pageCanonical[1]).pathname !== pagePath) {
+    fail(`${rel} canonical is ${pageCanonical[1]}`);
+  }
+  for (const tag of ['property="og:title"', 'property="og:description"', 'property="og:url"', 'property="og:image"']) {
+    if (!page.includes(tag)) fail(`${rel} missing ${tag}`);
+  }
+  if (pagePath.startsWith("/docs")) {
+    const h1s = page.match(/<h1[\s>]/g) || [];
+    if (h1s.length !== 1) fail(`${rel} expected one h1, found ${h1s.length}`);
+    const docH1 = page.match(/<h1[^>]*>([\s\S]*?)<\/h1>/);
+    const docTitle = docH1 ? docH1[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim() : "";
+    if (docTitle && !llmsFull.includes(docTitle)) fail(`llms-full missing ${docTitle}`);
+    if (origin && !llms.includes(`${origin}${pagePath}`)) fail(`llms.txt missing ${pagePath}`);
+    if (origin && sitemapXml && !sitemapXml.includes(`<loc>${origin}${pagePath}</loc>`)) {
+      fail(`sitemap missing ${pagePath}`);
+    }
+  }
+  for (const word of ["seamless", "powerful", "blazing", "revolutionary"]) {
+    if (page.toLowerCase().includes(word)) fail(`${rel} fluff word: ${word}`);
+  }
 }
 
 if (errors.length) {

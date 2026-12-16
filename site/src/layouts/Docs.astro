@@ -1,0 +1,42 @@
+---
+import Base from "./Base.astro";
+import SiteFooter from "../components/SiteFooter.astro";
+import SiteHeader from "../components/SiteHeader.astro";
+import type { DocPage } from "../lib/docs";
+
+interface Props {
+  title: string;
+  description: string;
+  path: string;
+  pages: DocPage[];
+  current: string;
+}
+
+const { title, description, path, pages, current } = Astro.props;
+---
+
+<Base title={title} description={description} path={path}>
+  <a class="skip" href="#content">Skip to content</a>
+  <div class="shell shell-docs">
+    <SiteHeader current="docs" />
+    <div class="docs">
+      <nav class="docs-nav" aria-label="Docs">
+        <ul>
+          {
+            pages.map((page) => (
+              <li>
+                <a href={page.href} aria-current={page.href === current ? "page" : undefined}>
+                  {page.navTitle}
+                </a>
+              </li>
+            ))
+          }
+        </ul>
+      </nav>
+      <article class="prose" id="content">
+        <slot />
+      </article>
+    </div>
+    <SiteFooter />
+  </div>
+</Base>
