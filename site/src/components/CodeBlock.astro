@@ -1,0 +1,13 @@
+---
+interface Props {
+  id: string;
+  text: string;
+}
+
+const { id, text } = Astro.props;
+---
+
+<div class="code">
+  <button class="btn btn-secondary copy" type="button" data-copy-for={id}>Copy</button>
+  <pre><code id={id}>{text}</code></pre>
+</div>

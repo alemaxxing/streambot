@@ -1,0 +1,306 @@
+---
+import Base from "../layouts/Base.astro";
+import StarLink from "../components/StarLink.astro";
+import CodeBlock from "../components/CodeBlock.astro";
+import Mark from "../components/Mark.astro";
+import {
+  authorX,
+  commands,
+  comparison,
+  description,
+  faq,
+  features,
+  jsonLd,
+  licenseApache,
+  licenseMit,
+  originOf,
+  platforms,
+  repoUrl,
+  title,
+} from "../data/facts";
+
+let stars: number | null = null;
+try {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  const res = await fetch("https://api.github.com/repos/alemaxxing/streambot", {
+    signal: ctrl.signal,
+    headers: {
+      accept: "application/vnd.github+json",
+      "user-agent": "streambot-site",
+    },
+  });
+  clearTimeout(timer);
+  if (res.ok) {
+    const data = await res.json();
+    if (typeof data.stargazers_count === "number") stars = data.stargazers_count;
+  }
+} catch {
+  stars = null;
+}
+
+const ld = JSON.stringify(jsonLd(originOf(Astro.site))).replace(/</g, "\\u003c");
+---
+
+<Base title={title} description={description}>
+  <script type="application/ld+json" slot="head" set:html={ld} />
+  <a class="skip" href="#content">Skip to content</a>
+  <div class="shell">
+    <header class="header" id="top">
+      <a class="brand" href="#top">
+        <Mark />
+        Stream Bot
+      </a>
+      <nav class="nav" aria-label="Page">
+        <a href="#how">How it works</a>
+        <a href="#platforms">Platforms</a>
+        <a href="#features">Features</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <StarLink stars={stars} variant="secondary" />
+    </header>
+
+    <main id="content">
+      <section class="hero" aria-labelledby="hero-title">
+        <p class="kicker">streambot</p>
+        <h1 id="hero-title">Free self-hosted multistreaming software</h1>
+        <p class="lede">
+          Stream Bot takes one live stream from OBS or ffmpeg and relays it, unchanged, to YouTube,
+          Twitch, and every other destination you add.
+        </p>
+        <div class="actions">
+          <StarLink stars={stars} variant="primary" />
+          <a class="btn btn-secondary" href="#quickstart">Quickstart</a>
+        </div>
+        <p class="meta-line">OBS and ffmpeg pass through unchanged. MIT OR Apache-2.0. Price 0.</p>
+      </section>
+
+      <section class="section" id="how" aria-labelledby="how-title">
+        <h2 id="how-title">How it works</h2>
+        <p class="answer">
+          One stream goes in. Stream Bot sends that same stream out to every destination you leave on.
+        </p>
+        <div class="flow">
+          <div class="node">
+            <p class="node-label">In</p>
+            <p><strong>OBS or ffmpeg</strong></p>
+            <p>One publisher.</p>
+          </div>
+          <p class="then">then</p>
+          <div class="node">
+            <p class="node-label">Relay</p>
+            <div class="relay">
+              <Mark large />
+              <p><strong>Stream Bot</strong></p>
+            </div>
+            <p>No re-encode.</p>
+          </div>
+          <p class="then">then</p>
+          <div class="node">
+            <p class="node-label">Out</p>
+            <ul class="outs">
+              <li>YouTube</li>
+              <li>Twitch</li>
+              <li>Kick</li>
+              <li>X</li>
+              <li>LinkedIn</li>
+              <li>Facebook</li>
+              <li>Custom RTMP</li>
+            </ul>
+          </div>
+        </div>
+        <p class="block-note">
+          streambot accepts one publisher. A second publisher is rejected until the first disconnects.
+          An OBS or ffmpeg ingest goes out unchanged. From the browser, video stays H264 and audio is
+          encoded to AAC.
+        </p>
+      </section>
+
+      <section class="section" id="platforms" aria-labelledby="platforms-title">
+        <h2 id="platforms-title">Platforms</h2>
+        <p class="answer">
+          Stream Bot can send one stream to YouTube and Twitch at the same time, and to Kick, X,
+          LinkedIn, Facebook, or a custom RTMP or RTMPS server.
+        </p>
+        <ul class="names">
+          {platforms.map((platform) => <li>{platform.name}</li>)}
+        </ul>
+        <dl class="platform-list">
+          {
+            platforms.map((platform) => (
+              <div>
+                <dt>{platform.name}</dt>
+                <dd>{platform.detail}</dd>
+              </div>
+            ))
+          }
+        </dl>
+      </section>
+
+      <section class="section" id="features" aria-labelledby="features-title">
+        <h2 id="features-title">Features</h2>
+        <p class="answer">
+          Stream Bot is open source multistream software for OBS. It relays the stream you publish. It
+          does not mix.
+        </p>
+        <div class="cards">
+          {
+            features.map((feature) => (
+              <article class="card">
+                <h3>{feature.title}</h3>
+                <p>{feature.body}</p>
+              </article>
+            ))
+          }
+        </div>
+      </section>
+
+      <section class="section" id="quickstart" aria-labelledby="quickstart-title">
+        <h2 id="quickstart-title">Quickstart</h2>
+        <p class="answer">
+          Install Stream Bot with Docker or with cargo. These commands match the project README. The
+          binary and the image are named streambot.
+        </p>
+        <h3>Docker</h3>
+        <p class="block-note">Build the image.</p>
+        <CodeBlock id="docker-build" text={commands.dockerBuild} />
+        <p class="block-note">
+          Replace <code>choose-a-long-token</code> with a long random string before you start. Leave this
+          terminal open. Saved keys and <code>master.key</code> stay in the <code>streambot-data</code> volume.
+        </p>
+        <CodeBlock id="docker-run" text={commands.dockerRun} />
+        <p class="block-note">
+          From this directory, with the token exported, Compose builds and runs the same image.
+        </p>
+        <CodeBlock id="compose" text={commands.compose} />
+        <h3>Cargo</h3>
+        <p class="block-note">
+          RTMP ingest listens on <code>0.0.0.0:1935</code>. The dashboard listens on <code>127.0.0.1:8080</code>. A loopback dashboard does not need a token.
+        </p>
+        <CodeBlock id="cargo" text={commands.cargo} />
+        <h3>OBS</h3>
+        <p class="block-note">
+          Open Settings, then Stream. Set Service to Custom, Server to <code>rtmp://127.0.0.1:1935/live</code>, and Stream Key to <code>live</code>. Use that server when OBS is on the same machine. Click Start Streaming. Open the dashboard at <code>http://127.0.0.1:8080</code>.
+        </p>
+        <h3>Browser</h3>
+        <p class="block-note">
+          Open the dashboard at <code>http://127.0.0.1:8080</code> or <code>http://localhost:8080</code>. Pick a camera, or share a screen, window, or tab. Area uses that share: drag a box on the preview to stream that part of the screen. The Docker image binds UDP 5004 for that source. Publish <code>5004/udp</code> on <code>127.0.0.1</code> when the browser is outside the container.
+        </p>
+      </section>
+
+      <section class="section" id="compare" aria-labelledby="compare-title">
+        <h2 id="compare-title">Self-hosted vs hosted multistreaming</h2>
+        <p class="answer">
+          Stream Bot is a self-hosted restream alternative: the relay runs on your machine, and a hosted
+          service runs it on theirs.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">
+              Self-hosted Stream Bot compared with hosted multistreaming
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col"><span class="sr-only">Topic</span></th>
+                <th scope="col">Stream Bot</th>
+                <th scope="col">Hosted multistreaming</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                comparison.map((row) => (
+                  <tr>
+                    <th scope="row">{row.topic}</th>
+                    <td data-col="Stream Bot">
+                      <span class="sr-only">Stream Bot: </span>
+                      {row.self}
+                    </td>
+                    <td data-col="Hosted multistreaming">
+                      <span class="sr-only">Hosted multistreaming: </span>
+                      {row.hosted}
+                    </td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section" id="faq" aria-labelledby="faq-title">
+        <h2 id="faq-title">FAQ</h2>
+        <p class="answer">
+          Direct answers about Stream Bot, streambot, and sending one stream to more than one place.
+        </p>
+        <div class="faq">
+          {
+            faq.map((item) => (
+              <article>
+                <h3>{item.q}</h3>
+                <p>{item.a}</p>
+              </article>
+            ))
+          }
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p class="footer-brand">
+        <Mark />
+        Stream Bot
+      </p>
+      <ul>
+        <li><a href={repoUrl}>GitHub</a></li>
+        <li><a href={authorX}>built by @iamavalex</a></li>
+        <li>
+          License: <a href={licenseMit}>MIT</a> OR <a href={licenseApache}>Apache-2.0</a>
+        </li>
+        <li><a href="/llms.txt">llms.txt</a></li>
+        <li><a href="/llms-full.txt">llms-full.txt</a></li>
+        <li><a href="/fonts/OFL.txt">Geist font license</a></li>
+      </ul>
+    </footer>
+  </div>
+  <script>
+    document.querySelectorAll("[data-copy-for]").forEach((node) => {
+      if (!(node instanceof HTMLButtonElement)) return;
+      const label = node.textContent ?? "Copy";
+      node.addEventListener("click", async () => {
+        const id = node.getAttribute("data-copy-for");
+        const source = id ? document.getElementById(id) : null;
+        const text = source?.textContent ?? "";
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          node.textContent = "Copied";
+          window.setTimeout(() => {
+            node.textContent = label;
+          }, 1500);
+        } catch {
+          node.textContent = label;
+        }
+      });
+    });
+
+    const counts = document.querySelectorAll("[data-stars]");
+    if (counts.length) {
+      fetch("https://api.github.com/repos/alemaxxing/streambot", {
+        headers: {
+          accept: "application/vnd.github+json",
+          "user-agent": "streambot-site",
+        },
+      })
+        .then((res) => (res.ok ? res.json() : Promise.reject(res)))
+        .then((data) => {
+          if (typeof data.stargazers_count !== "number") return;
+          const text = String(data.stargazers_count);
+          counts.forEach((el) => {
+            el.textContent = text;
+          });
+        })
+        .catch(() => {});
+    }
+  </script>
+</Base>

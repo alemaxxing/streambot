@@ -1,0 +1,23 @@
+---
+interface Props {
+  stars: number | null;
+  variant: "primary" | "secondary";
+}
+
+const { stars, variant } = Astro.props;
+---
+
+<a
+  class:list={["btn", variant === "primary" ? "btn-primary" : "btn-secondary"]}
+  href="https://github.com/alemaxxing/streambot"
+>
+  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+    <path
+      fill="currentColor"
+      d="M8 1.15 9.9 5.55l4.85.4-3.7 3.2 1.15 4.8L8 11.55 3.8 13.95l1.15-4.8-3.7-3.2 4.85-.4L8 1.15Z"
+    ></path>
+  </svg>
+  Star
+  <span class="star-count" data-stars>{stars === null ? "" : String(stars)}</span>
+  <span class="sr-only">on GitHub</span>
+</a>
