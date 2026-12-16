@@ -15,7 +15,7 @@
     <h1 class="sb-brand"><svg class="sb-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false"><rect x="2" y="12" width="8.5" height="8" rx="2" fill="currentColor"/><rect x="14.5" y="3.25" width="15.5" height="5.2" rx="1.6" fill="currentColor"/><rect x="14.5" y="13.4" width="15.5" height="5.2" rx="1.6" fill="currentColor"/><rect x="14.5" y="23.55" width="15.5" height="5.2" rx="1.6" fill="currentColor"/></svg><span class="sb-wordmark">Stream Bot</span></h1>
     <p id="ingest" class="sb-ingest">Idle</p>
   </header>
-  <p id="note" class="sb-note"></p>
+  <p id="note" class="sb-note" role="alert"></p>
   <p id="token-row" class="sb-token" hidden>
     <input id="token" class="sb-field" type="password" placeholder="Dashboard token" autocomplete="off">
     <button type="button" id="save-token" class="sb-btn">Save token</button>
@@ -106,10 +106,18 @@ function formatBits(bits) {
   return Math.round(kbps) + " kbps";
 }
 
+function formatLiveBitrate(bits) {
+  const mbps = Math.round((bits || 0) / 100000) / 10;
+  return mbps.toFixed(1) + " Mbps";
+}
+
 function stateText(dest, relaying) {
-  if (!dest.enabled) return "disabled";
-  if (!relaying) return "stopped";
-  if (dest.state === "waiting_for_source") return "waiting for source";
+  if (!dest.enabled) return "Off";
+  if (!relaying) return "Paused";
+  if (dest.state === "waiting_for_source") return "Not sending yet";
+  if (dest.state === "backoff") return "Reconnecting";
+  if (dest.state === "live") return "Live";
+  if (dest.state === "connecting") return "Connecting";
   return dest.state;
 }
 
@@ -232,10 +240,10 @@ function paint(status) {
     if (!dest.enabled) css = "disabled";
     else if (!status.relaying) css = "stopped";
     stateCell.className = "state " + css;
-    const liveBits = label === "live" ? dest.bitrate : 0;
+    const sending = !!dest.enabled && !!status.relaying && dest.state === "live";
     const rate = row.querySelector(".bitrate");
-    rate.textContent = formatBits(liveBits);
-    rate.classList.toggle("is-live", label === "live");
+    rate.textContent = sending ? formatLiveBitrate(dest.bitrate) : "\u2014";
+    rate.classList.toggle("is-live", sending);
     row.querySelector(".error").textContent = dest.last_error || "";
     row.querySelector(".enabled").textContent = dest.enabled ? "yes" : "no";
     row.querySelector(".key").textContent = dest.key_set ? "set" : "missing";
@@ -243,7 +251,6 @@ function paint(status) {
     toggle.dataset.enabled = dest.enabled ? "1" : "0";
     toggle.textContent = dest.enabled ? "Disable" : "Enable";
   });
-  document.getElementById("note").textContent = "";
 }
 
 function showError(err) {
@@ -374,6 +381,7 @@ document.getElementById("add").addEventListener("submit", function (ev) {
     document.getElementById("name").value = "";
     document.getElementById("url").value = "";
     filledName = "";
+    document.getElementById("note").textContent = "";
   }).catch(showError);
 });
 

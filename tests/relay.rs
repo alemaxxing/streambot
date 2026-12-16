@@ -2710,7 +2710,7 @@ fn a_missing_name_is_reported_without_waiting_for_a_keyframe() {
         if connecting.is_none() && log.contains("destination dest-1 connecting") {
             connecting = Some(Instant::now());
         }
-        if log.contains("Name or service not known") {
+        if log.contains("Can't find streambot-") {
             reported = Some(Instant::now());
             break;
         }
@@ -2753,7 +2753,7 @@ fn a_blackhole_hits_backoff_at_the_connect_timeout() {
         if connecting.is_none() && log.contains("destination dest-1 connecting") {
             connecting = Some(Instant::now());
         }
-        if timed_out.is_none() && log.contains("connect to rtmp://192.0.2.1:1935/live timed out") {
+        if timed_out.is_none() && log.contains("The server didn't answer") {
             timed_out = Some(Instant::now());
             break;
         }
