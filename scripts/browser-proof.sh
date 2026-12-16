@@ -246,6 +246,32 @@ assert_playable() {
   echo "$label duration=${dur}s playable"
 }
 
+assert_video_timestamps() {
+  local file=$1 label=$2
+  ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$file" \
+    | python3 -c '
+import sys
+prev = None
+count = 0
+for line in sys.stdin:
+    field = line.split(",")[0].strip()
+    if not field or field == "N/A":
+        continue
+    pts = float(field)
+    if prev is not None:
+        gap = pts - prev
+        if gap < -0.001:
+            raise SystemExit(f"backwards by {-gap:.3f}s at {pts:.3f}")
+        if gap >= 1:
+            raise SystemExit(f"gap {gap:.3f}s at {pts:.3f}")
+    prev = pts
+    count += 1
+if count <= 60:
+    raise SystemExit(f"only {count} video packets")
+' || fail "$label timestamps are not monotonic"
+  echo "$label timestamps monotonic"
+}
+
 assert_keyframes() {
   local file=$1 label=$2
   local times gap
@@ -319,11 +345,20 @@ try:
             rows.append((float(parts[0]), int(parts[1])))
 except FileNotFoundError:
     rows = []
-while len(rows) >= 2 and rows[-1][1] <= rows[-2][1]:
-    rows.pop()
-# The sample that first sees the final timestamp usually lands after the
-# encoder has already stopped, so it is not a live window.
-if len(rows) >= 3:
+# A destination stays up for a few seconds after the encoder stops. The
+# file then sits on one timestamp until the socket closes and the muxer
+# flushes a last frame. That plateau is not a live window. A stall in the
+# middle, followed by more than a couple of frames, still counts.
+stall = next(
+    (i for i in range(1, len(rows)) if rows[i][1] <= rows[i - 1][1]),
+    None,
+)
+if stall is not None and rows[-1][1] - rows[stall - 1][1] <= 100:
+    plateau = rows[stall - 1][1]
+    rows = [row for row in rows[:stall] if row[1] < plateau]
+elif len(rows) >= 3:
+    # The sample that first sees the final timestamp usually lands after the
+    # encoder has already stopped.
     final = rows[-1][1]
     live = [row for row in rows if row[1] < final]
     if len(live) >= 2:
@@ -431,6 +466,7 @@ jq '{ingest, destinations: [.destinations[] | {name, state}]}' "$WORK/status.jso
 mkdir -p /opt/cursor/artifacts
 NODE_PATH="$PLAY/node_modules" \
   STREAMBOT_HEADER_SHOT=/opt/cursor/artifacts/header-mark.png \
+  STREAMBOT_REJOINS=5 \
   node "$ROOT/scripts/browser-live.cjs" "http://127.0.0.1:${HTTP}/" camera 9000 \
   >"$LOGS/camera.log" 2>&1 || {
     cat "$LOGS/camera.log" >&2 || true
@@ -438,10 +474,15 @@ NODE_PATH="$PLAY/node_modules" \
   }
 cat "$LOGS/camera.log"
 
-wait_sinks 20
+wait_sinks 25
 for i in 0 1 2; do
   assert_playable "${FILES[$i]}" "sink${i}"
+  assert_video_timestamps "${FILES[$i]}" "sink${i}"
 done
+resumes="$(grep -c 'resumed publish on a keyframe' "$WORK/bot.err" || true)"
+if [[ "$resumes" -lt 5 ]]; then
+  fail "browser rejoin did not keep the destinations (${resumes} resumes)"
+fi
 
 wait_status '(.ingest.publishing | not) and (.destinations | length == 3 and all(.state == "waiting_for_source"))' 8 \
   || fail "destinations did not return to waiting after the browser stopped"

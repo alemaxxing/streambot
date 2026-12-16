@@ -10,15 +10,24 @@ use kodecs_rtmp::sessions::{
 };
 use kodecs_rtmp::time::RtmpTimestamp;
 use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::AbortHandle;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a live destination keeps its RTMP session after the source drops.
+const SOURCE_GAP: Duration = Duration::from_secs(10);
+/// One video frame when the stream has not shown a step yet. 30 fps.
+const DEFAULT_FRAME: u32 = 33;
+
+type SourceWatch = watch::Receiver<Option<Weak<Fanout>>>;
 
 type Meter = Arc<StdMutex<SlidingBytes>>;
 
@@ -36,49 +45,49 @@ pub(crate) async fn run(
     mut relayed: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut changes = store.subscribe();
-    while let Some(weak) = joins.recv().await {
-        let Some(fanout) = weak.upgrade() else {
-            continue;
-        };
-        let finished = fanout.finished();
-        let mut live = Live::new(*relayed.borrow());
-        drop(fanout);
-        loop {
-            if weak.upgrade().is_none() {
-                break;
-            }
-            let relaying = *relayed.borrow();
-            if let Err(err) = live.sync(&store, &ephemeral, &weak, &board, relaying) {
-                eprintln!("streambot: {err}");
-            }
-            tokio::select! {
-                biased;
-                _ = finished.wait() => break,
-                changed = changes.recv() => {
-                    match changed {
-                        Err(broadcast::error::RecvError::Closed) => break,
-                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+    let (source_tx, source_rx) = watch::channel(None::<Weak<Fanout>>);
+    let mut live = Live::new(*relayed.borrow());
+    loop {
+        let relaying = *relayed.borrow();
+        let current = source_rx.borrow().clone();
+        if let Err(err) = live.sync(&store, &ephemeral, current, &source_rx, &board, relaying) {
+            eprintln!("streambot: {err}");
+        }
+        tokio::select! {
+            biased;
+            joined = joins.recv() => {
+                match joined {
+                    Some(weak) => {
+                        let _ = source_tx.send(Some(weak));
                     }
+                    None => break,
                 }
-                result = relayed.changed() => {
-                    if result.is_err() {
-                        break;
-                    }
+            }
+            changed = changes.recv() => {
+                match changed {
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                }
+            }
+            result = relayed.changed() => {
+                if result.is_err() {
+                    break;
                 }
             }
         }
-        live.stop_all();
     }
+    live.stop_all();
 }
 
 struct Running {
     dest: Destination,
     abort: AbortHandle,
+    alive: Arc<AtomicBool>,
 }
 
 struct Live {
     stored: HashMap<u64, Running>,
-    ephemeral: Vec<AbortHandle>,
+    ephemeral: Vec<Running>,
     relaying: bool,
 }
 
@@ -92,8 +101,8 @@ impl Live {
     }
 
     fn stop_all(&mut self) {
-        for handle in self.ephemeral.drain(..) {
-            handle.abort();
+        for running in self.ephemeral.drain(..) {
+            running.abort.abort();
         }
         for (_, running) in self.stored.drain() {
             running.abort.abort();
@@ -104,7 +113,8 @@ impl Live {
         &mut self,
         store: &Store,
         ephemeral: &[Destination],
-        weak: &Weak<Fanout>,
+        source: Option<Weak<Fanout>>,
+        sources: &SourceWatch,
         board: &Arc<Board>,
         relaying: bool,
     ) -> Result<(), String> {
@@ -119,17 +129,17 @@ impl Live {
             self.stop_all();
             return Ok(());
         }
-        if self.ephemeral.is_empty() {
-            for dest in ephemeral {
-                let Some(abort) = spawn_dest(dest.clone(), weak, None) else {
-                    for started in self.ephemeral.drain(..) {
-                        started.abort();
-                    }
-                    return Ok(());
-                };
-                self.ephemeral.push(abort);
+        self.ephemeral.retain(|running| running.alive());
+        for dest in ephemeral {
+            if self.ephemeral.iter().any(|running| running.dest == *dest) {
+                continue;
             }
+            let Some(running) = spawn_dest(dest.clone(), source.clone(), sources, None) else {
+                continue;
+            };
+            self.ephemeral.push(running);
         }
+        self.stored.retain(|_, running| running.alive());
         let desired = store.list()?;
         let stale: Vec<u64> = self
             .stored
@@ -158,8 +168,13 @@ impl Live {
             if !dest.enabled || self.stored.contains_key(&dest.id) {
                 continue;
             }
-            if let Some(abort) = spawn_dest(dest.clone(), weak, Some(Arc::clone(board))) {
-                self.stored.insert(dest.id, Running { dest, abort });
+            if let Some(running) = spawn_dest(
+                dest.clone(),
+                source.clone(),
+                sources,
+                Some(Arc::clone(board)),
+            ) {
+                self.stored.insert(dest.id, running);
             }
         }
         Ok(())
@@ -171,20 +186,32 @@ fn note(dest: &Destination, rest: &str) {
     eprintln!("{}", scrub(&line, &dest.key));
 }
 
+impl Running {
+    fn alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
 fn spawn_dest(
     dest: Destination,
-    weak: &Weak<Fanout>,
+    source: Option<Weak<Fanout>>,
+    sources: &SourceWatch,
     board: Option<Arc<Board>>,
-) -> Option<AbortHandle> {
+) -> Option<Running> {
+    let weak = source?;
     let fanout = weak.upgrade()?;
     let packets = fanout.subscribe();
     drop(fanout);
     let sink = board.map(|board| board.open(dest.id));
-    let weak = Weak::clone(weak);
+    let sources = sources.clone();
     let name = dest.name.clone();
     let key = dest.key.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&alive);
+    let stored = dest.clone();
     let handle = tokio::spawn(async move {
-        drive(dest, weak, packets, sink).await;
+        drive(dest, weak, packets, sources, sink).await;
+        flag.store(false, Ordering::Release);
     });
     let abort = handle.abort_handle();
     tokio::spawn(async move {
@@ -195,13 +222,18 @@ fn spawn_dest(
             }
         }
     });
-    Some(abort)
+    Some(Running {
+        dest: stored,
+        abort,
+        alive,
+    })
 }
 
 async fn drive(
     dest: Destination,
-    weak: Weak<Fanout>,
+    mut weak: Weak<Fanout>,
     mut packets: broadcast::Receiver<MediaPacket>,
+    mut sources: SourceWatch,
     sink: Option<StatusSink>,
 ) {
     let mut state = ConnectionState::Connecting;
@@ -223,7 +255,16 @@ async fn drive(
             }
         };
         log_state(&dest, &state, &sink);
-        match forward(&dest, &weak, &mut packets, &mut state, &sink).await {
+        match forward(
+            &dest,
+            &mut weak,
+            &mut packets,
+            &mut sources,
+            &mut state,
+            &sink,
+        )
+        .await
+        {
             Ok(()) => {
                 state = match state.publish_ended() {
                     Ok(next) => next,
@@ -261,8 +302,9 @@ fn log_state(dest: &Destination, state: &ConnectionState, sink: &Option<StatusSi
 
 async fn forward(
     dest: &Destination,
-    weak: &Weak<Fanout>,
+    weak: &mut Weak<Fanout>,
     packets: &mut broadcast::Receiver<MediaPacket>,
+    sources: &mut SourceWatch,
     state: &mut ConnectionState,
     sink: &Option<StatusSink>,
 ) -> Result<(), String> {
@@ -288,14 +330,16 @@ async fn forward(
         let (session, started) = open_session(&mut tls, dest, meter).await?;
         let (reader, writer) = tokio::io::split(tls);
         pump(
-            reader, writer, session, dest, weak, packets, started, meter, state, sink, first_key,
+            reader, writer, session, dest, weak, packets, sources, started, meter, state, sink,
+            first_key,
         )
         .await
     } else {
         let (session, started) = open_session(&mut tcp, dest, meter).await?;
         let (reader, writer) = tcp.into_split();
         pump(
-            reader, writer, session, dest, weak, packets, started, meter, state, sink, first_key,
+            reader, writer, session, dest, weak, packets, sources, started, meter, state, sink,
+            first_key,
         )
         .await
     }
@@ -347,8 +391,9 @@ async fn pump<R, W>(
     writer: W,
     mut session: ClientSessionAny,
     dest: &Destination,
-    weak: &Weak<Fanout>,
+    weak: &mut Weak<Fanout>,
     packets: &mut broadcast::Receiver<MediaPacket>,
+    sources: &mut SourceWatch,
     started: Instant,
     meter: Option<&Meter>,
     state: &mut ConnectionState,
@@ -364,10 +409,12 @@ where
     let mut stats = OutStats::default();
     let mut last_video = u32::MAX;
     let mut last_audio = u32::MAX;
+    let mut video_step = DEFAULT_FRAME;
     {
         let mut writer = writer.lock().await;
-        send_prelude(&mut *writer, &mut session, weak, meter).await?;
+        send_prelude(&mut *writer, &mut session, weak, meter, &pace).await?;
         let packet = pace.stamp(first_key);
+        note_video_step(&mut video_step, last_video, &packet);
         let _ = keep_timestamp(&mut last_video, &mut last_audio, &packet);
         stats.note_video(&packet);
         write_media(&mut *writer, &mut session, &packet, meter).await?;
@@ -377,7 +424,31 @@ where
     let mut buf = vec![0u8; 16 * 1024];
     let mut need_keyframe = false;
     let mut asked = false;
+    // Bytes of one RTMP message. A full socket window abandons a message that
+    // has not hit the wire and waits for a keyframe. A message that is partly
+    // written has to finish; if it makes no progress for the write timeout the
+    // chunk stream is unsynchronizable and the destination reconnects.
+    let mut outgoing: Option<Outgoing> = None;
+    let mut stalled = false;
+    let mut wrote_key = false;
+    let mut held_key: Option<MediaPacket> = None;
     loop {
+        if outgoing.is_none() {
+            if let Some(key) = held_key.take() {
+                pace.cut_to(key.timestamp, Instant::now());
+                let packet = pace.stamp(key);
+                let mut bytes = prelude_bytes(weak, &pace, &mut session)?;
+                bytes.extend(encode_media(&mut session, &packet)?);
+                outgoing = Some(Outgoing::new(bytes));
+                wrote_key = true;
+                note_video_step(&mut video_step, last_video, &packet);
+                let _ = keep_timestamp(&mut last_video, &mut last_audio, &packet);
+                stats.note_video(&packet);
+            }
+        }
+        let write_timeout = outgoing.as_ref().and_then(|out| {
+            (out.pos > 0).then(|| WRITE_TIMEOUT.saturating_sub(out.progress.elapsed()))
+        });
         tokio::select! {
             biased;
             read = reader.read(&mut buf) => {
@@ -391,12 +462,41 @@ where
                     return Err("destination ended the publish".into());
                 }
             }
+            done = write_one(&writer, &mut outgoing, meter), if outgoing.is_some() => {
+                if done? {
+                    let was_key = wrote_key;
+                    wrote_key = false;
+                    if held_key.is_none() {
+                        stalled = false;
+                        if was_key {
+                            need_keyframe = false;
+                            asked = false;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(write_timeout.unwrap_or(WRITE_TIMEOUT)), if write_timeout.is_some() => {
+                return Err("destination write timed out".into());
+            }
             incoming = packets.recv() => {
                 match incoming {
                     Ok(packet) => {
+                        if stalled || outgoing.is_some() {
+                            if !stalled {
+                                note(dest, "socket stalled, waiting for a keyframe");
+                                stalled = true;
+                            }
+                            if starts_at_keyframe(&packet) {
+                                held_key = Some(packet);
+                            } else if !asked {
+                                ask_keyframe(weak);
+                                asked = true;
+                            }
+                            need_keyframe = true;
+                            continue;
+                        }
                         // A backlog is not flushed. Video resumes on the next IDR and audio
                         // older than that cut is dropped, then both continue at 1x.
-                        // Packets from before the cut share one output timestamp if stamped.
                         if packet.timestamp < pace.input {
                             continue;
                         }
@@ -424,32 +524,48 @@ where
                         }
                         let mut writer = writer.lock().await;
                         if need_keyframe && starts_at_keyframe(&packet) {
-                            send_prelude(&mut *writer, &mut session, weak, meter).await?;
+                            send_prelude(&mut *writer, &mut session, weak, meter, &pace).await?;
                             need_keyframe = false;
                             asked = false;
                         }
                         let packet = pace.stamp(packet);
+                        note_video_step(&mut video_step, last_video, &packet);
                         if !keep_timestamp(&mut last_video, &mut last_audio, &packet) {
                             continue;
                         }
                         stats.note_video(&packet);
-                        write_media(&mut *writer, &mut session, &packet, meter).await?;
+                        queue_media(&mut outgoing, &mut session, &packet)?;
+                        // Finish a writable packet before the next one is read, or
+                        // that next packet is treated as a stall.
+                        drive_now(&mut *writer, &mut outgoing, meter).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         note(dest, "dropping to the next keyframe");
                         ask_keyframe(weak);
                         match latest_keyframe(packets) {
+                            Some(key) if outgoing.is_some() => {
+                                held_key = Some(key);
+                                stalled = true;
+                                need_keyframe = true;
+                                asked = true;
+                            }
                             Some(key) => {
                                 pace.cut_to(key.timestamp, Instant::now());
                                 let mut writer = writer.lock().await;
-                                send_prelude(&mut *writer, &mut session, weak, meter).await?;
+                                send_prelude(&mut *writer, &mut session, weak, meter, &pace).await?;
                                 let packet = pace.stamp(key);
+                                note_video_step(&mut video_step, last_video, &packet);
                                 if keep_timestamp(&mut last_video, &mut last_audio, &packet) {
                                     stats.note_video(&packet);
-                                    write_media(&mut *writer, &mut session, &packet, meter).await?;
+                                    queue_media(&mut outgoing, &mut session, &packet)?;
+                                    wrote_key = true;
+                                    drive_now(&mut *writer, &mut outgoing, meter).await?;
+                                    if outgoing.is_none() {
+                                        wrote_key = false;
+                                        need_keyframe = false;
+                                        asked = false;
+                                    }
                                 }
-                                need_keyframe = false;
-                                asked = false;
                             }
                             None => {
                                 need_keyframe = true;
@@ -457,12 +573,162 @@ where
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    Err(broadcast::error::RecvError::Closed) => {
+                        note(dest, "holding the publish across a source gap");
+                        let Some((next_weak, next_packets)) =
+                            wait_source(sources, weak, SOURCE_GAP).await
+                        else {
+                            return Ok(());
+                        };
+                        *weak = next_weak;
+                        *packets = next_packets;
+                        let Some(key) = wait_for_keyframe(weak, packets).await? else {
+                            return Ok(());
+                        };
+                        if last_video != u32::MAX {
+                            pace.resume_at(key.timestamp, last_video, video_step, Instant::now());
+                        } else {
+                            pace = Pace::new(key.timestamp);
+                        }
+                        let mut writer = writer.lock().await;
+                        if let Some(buf) = outgoing.take() {
+                            if buf.pos < buf.bytes.len() {
+                                write_all(&mut *writer, &buf.bytes[buf.pos..], meter).await?;
+                            }
+                        }
+                        wrote_key = false;
+                        send_prelude(&mut *writer, &mut session, weak, meter, &pace).await?;
+                        let packet = pace.stamp(key);
+                        note_video_step(&mut video_step, last_video, &packet);
+                        if keep_timestamp(&mut last_video, &mut last_audio, &packet) {
+                            stats.note_video(&packet);
+                            write_media(&mut *writer, &mut session, &packet, meter).await?;
+                        }
+                        need_keyframe = false;
+                        asked = false;
+                        stalled = false;
+                        held_key = None;
+                        outgoing = None;
+                        note(dest, "resumed publish on a keyframe");
+                    }
                 }
             }
         }
         if stats.report(dest, state, meter) {
             log_state(dest, state, sink);
+        }
+    }
+}
+
+struct Outgoing {
+    bytes: Vec<u8>,
+    pos: usize,
+    progress: Instant,
+}
+
+impl Outgoing {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            progress: Instant::now(),
+        }
+    }
+}
+
+fn queue_media(
+    outgoing: &mut Option<Outgoing>,
+    session: &mut ClientSessionAny,
+    packet: &MediaPacket,
+) -> Result<(), String> {
+    let bytes = encode_media(session, packet)?;
+    if bytes.is_empty() {
+        *outgoing = None;
+        return Ok(());
+    }
+    *outgoing = Some(Outgoing::new(bytes));
+    Ok(())
+}
+
+/// Write whatever the socket will take right now. A full window returns without
+/// waiting, so a wedged destination cannot sit in `write_all`.
+async fn drive_now<W>(
+    sock: &mut W,
+    outgoing: &mut Option<Outgoing>,
+    meter: Option<&Meter>,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    std::future::poll_fn(|cx| match poll_outgoing(sock, outgoing, meter, cx) {
+        Poll::Pending => Poll::Ready(Ok(())),
+        Poll::Ready(result) => Poll::Ready(result.map(|_| ())),
+    })
+    .await
+}
+
+/// Finish one step of the in-flight message. `true` means the message is fully
+/// written. `false` means some bytes landed and the socket then blocked, so the
+/// caller can restart the write timeout from that progress. A full window with
+/// nothing written stays pending, and the socket's waker wakes this task. The
+/// mutex is not held across that wait.
+async fn write_one<W>(
+    writer: &Mutex<W>,
+    outgoing: &mut Option<Outgoing>,
+    meter: Option<&Meter>,
+) -> Result<bool, String>
+where
+    W: AsyncWrite + Unpin,
+{
+    std::future::poll_fn(|cx| {
+        let Ok(mut sock) = writer.try_lock() else {
+            return Poll::Pending;
+        };
+        poll_outgoing(&mut *sock, outgoing, meter, cx)
+    })
+    .await
+}
+
+fn poll_outgoing<W>(
+    sock: &mut W,
+    outgoing: &mut Option<Outgoing>,
+    meter: Option<&Meter>,
+    cx: &mut Context<'_>,
+) -> Poll<Result<bool, String>>
+where
+    W: AsyncWrite + Unpin,
+{
+    let Some(buf) = outgoing.as_mut() else {
+        return Poll::Ready(Ok(true));
+    };
+    if buf.bytes.is_empty() {
+        *outgoing = None;
+        return Poll::Ready(Ok(true));
+    }
+    let mut wrote = false;
+    loop {
+        if buf.pos >= buf.bytes.len() {
+            *outgoing = None;
+            return Poll::Ready(Ok(true));
+        }
+        match Pin::new(&mut *sock).poll_write(cx, &buf.bytes[buf.pos..]) {
+            Poll::Pending => {
+                if buf.pos > 0 && buf.progress.elapsed() > WRITE_TIMEOUT {
+                    return Poll::Ready(Err("destination write timed out".into()));
+                }
+                if wrote {
+                    return Poll::Ready(Ok(false));
+                }
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(0)) => return Poll::Ready(Err("destination closed".into())),
+            Poll::Ready(Ok(n)) => {
+                buf.pos += n;
+                buf.progress = Instant::now();
+                note_meter(meter, n);
+                wrote = true;
+            }
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(format!("destination write: {err}"))),
         }
     }
 }
@@ -511,10 +777,78 @@ impl Pace {
         self.wall = now;
     }
 
+    /// A new publish's timestamps start over. The next output dts is the last
+    /// one this destination sent, plus one frame.
+    fn resume_at(&mut self, input: u32, last_output: u32, frame: u32, now: Instant) {
+        let step = frame.clamp(1, 1_000);
+        self.output = last_output.saturating_add(step);
+        self.input = input;
+        self.wall = now;
+    }
+
     fn stamp(&self, mut packet: MediaPacket) -> MediaPacket {
         packet.timestamp = self.map(packet.timestamp);
         packet
     }
+}
+
+fn note_video_step(step: &mut u32, previous: u32, packet: &MediaPacket) {
+    if packet.kind != MediaKind::Video || is_video_sequence(&packet.payload) {
+        return;
+    }
+    if previous != u32::MAX && packet.timestamp > previous {
+        let delta = packet.timestamp - previous;
+        if (1..1_000).contains(&delta) {
+            *step = delta;
+        }
+    }
+}
+
+fn note_meter(meter: Option<&Meter>, n: usize) {
+    if n == 0 {
+        return;
+    }
+    if let Some(meter) = meter {
+        meter
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .add(n as u64);
+    }
+}
+
+async fn wait_source(
+    sources: &mut SourceWatch,
+    current: &Weak<Fanout>,
+    limit: Duration,
+) -> Option<(Weak<Fanout>, broadcast::Receiver<MediaPacket>)> {
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    loop {
+        if let Some(next) = fresh_source(sources.borrow().as_ref(), current) {
+            return Some(next);
+        }
+        tokio::select! {
+            _ = &mut deadline => return None,
+            changed = sources.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn fresh_source(
+    slot: Option<&Weak<Fanout>>,
+    current: &Weak<Fanout>,
+) -> Option<(Weak<Fanout>, broadcast::Receiver<MediaPacket>)> {
+    let weak = slot?;
+    if Weak::ptr_eq(weak, current) {
+        return None;
+    }
+    let fanout = weak.upgrade()?;
+    let packets = fanout.subscribe();
+    Some((Arc::downgrade(&fanout), packets))
 }
 
 fn keep_timestamp(last_video: &mut u32, last_audio: &mut u32, packet: &MediaPacket) -> bool {
@@ -630,17 +964,29 @@ async fn send_prelude<W>(
     session: &mut ClientSessionAny,
     weak: &Weak<Fanout>,
     meter: Option<&Meter>,
+    pace: &Pace,
 ) -> Result<(), String>
 where
     W: AsyncWrite + Unpin,
 {
+    let bytes = prelude_bytes(weak, pace, session)?;
+    write_all(sock, &bytes, meter).await
+}
+
+fn prelude_bytes(
+    weak: &Weak<Fanout>,
+    pace: &Pace,
+    session: &mut ClientSessionAny,
+) -> Result<Vec<u8>, String> {
     let fanout = weak.upgrade().ok_or("publish ended")?;
     let prelude = fanout.headers.lock().expect("headers").prelude();
     drop(fanout);
+    let mut bytes = Vec::new();
     for packet in prelude {
-        write_media(sock, session, &packet, meter).await?;
+        let packet = pace.stamp(packet);
+        bytes.extend(encode_media(session, &packet)?);
     }
-    Ok(())
+    Ok(bytes)
 }
 
 async fn open_publish<S>(
@@ -754,15 +1100,7 @@ where
     Ok(session)
 }
 
-async fn write_media<W>(
-    sock: &mut W,
-    session: &mut ClientSessionAny,
-    packet: &MediaPacket,
-    meter: Option<&Meter>,
-) -> Result<(), String>
-where
-    W: AsyncWrite + Unpin,
-{
+fn encode_media(session: &mut ClientSessionAny, packet: &MediaPacket) -> Result<Vec<u8>, String> {
     let ClientSessionAny::Publishing(inner) = session else {
         return Err("client session is not publishing".into());
     };
@@ -773,7 +1111,19 @@ where
         MediaKind::Script => inner.publish_data(packet.payload.clone(), timestamp),
     }
     .map_err(|e| e.to_string())?;
-    let bytes = outbound(result)?;
+    outbound(result)
+}
+
+async fn write_media<W>(
+    sock: &mut W,
+    session: &mut ClientSessionAny,
+    packet: &MediaPacket,
+    meter: Option<&Meter>,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let bytes = encode_media(session, packet)?;
     write_all(sock, &bytes, meter).await
 }
 
@@ -828,6 +1178,9 @@ mod tests {
             Duration::from_millis(33)
         );
         assert!(!pace.behind(8033, t0 + Duration::from_secs(2)));
+        pace.resume_at(0, 5000, 33, t0);
+        assert_eq!(pace.map(0), 5033);
+        assert_eq!(pace.map(1000), 6033);
     }
 
     #[tokio::test]

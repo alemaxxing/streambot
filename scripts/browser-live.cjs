@@ -196,6 +196,20 @@ function fail(message, code) {
     await browser.close();
     fail("ingest bitrate stayed 0", 1);
   }
+  const rejoins = Number(process.env.STREAMBOT_REJOINS || "0");
+  for (let i = 0; i < rejoins; i++) {
+    await page.click("#live-stop");
+    await page.waitForFunction(() => window.__streambotLive === "down", null, {
+      timeout: 10000,
+    });
+    await page.waitForTimeout(400);
+    await page.click("#live-start");
+    await page.waitForFunction(() => window.__streambotLive === "up", null, {
+      timeout: 20000,
+    });
+    await page.waitForTimeout(1500);
+    console.log("rejoin", i + 1);
+  }
   await page.click("#live-stop");
   await page.waitForFunction(() => window.__streambotLive === "down", null, {
     timeout: 10000,

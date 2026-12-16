@@ -79,34 +79,8 @@ pub fn is_video_keyframe(data: &[u8]) -> bool {
 pub struct Fanout {
     tx: broadcast::Sender<MediaPacket>,
     pub headers: Mutex<Headers>,
-    stopped: Arc<AtomicBool>,
-    notify: Arc<Notify>,
     need_key: AtomicBool,
     key_notify: Arc<Notify>,
-}
-
-impl Drop for Fanout {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        self.notify.notify_one();
-    }
-}
-
-/// Wakes when the ingest drops the [`Fanout`].
-pub struct Finish {
-    stopped: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-}
-
-impl Finish {
-    pub async fn wait(&self) {
-        loop {
-            if self.stopped.load(Ordering::Acquire) {
-                return;
-            }
-            self.notify.notified().await;
-        }
-    }
 }
 
 impl Fanout {
@@ -115,8 +89,6 @@ impl Fanout {
         Arc::new(Self {
             tx,
             headers: Mutex::new(Headers::default()),
-            stopped: Arc::new(AtomicBool::new(false)),
-            notify: Arc::new(Notify::new()),
             need_key: AtomicBool::new(false),
             key_notify: Arc::new(Notify::new()),
         })
@@ -135,13 +107,6 @@ impl Fanout {
 
     pub fn keyframe_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.key_notify)
-    }
-
-    pub fn finished(&self) -> Finish {
-        Finish {
-            stopped: Arc::clone(&self.stopped),
-            notify: Arc::clone(&self.notify),
-        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<MediaPacket> {
