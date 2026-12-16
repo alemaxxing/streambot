@@ -1,5 +1,4 @@
-use crate::model::{redact_stream_url, ConnectionState, Destination};
-use crate::source::SourceKind;
+use crate::model::{redact_stream_url, ConnectionState, DestId, Destination, SourceKind};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -97,26 +96,59 @@ struct Entry {
 
 pub(crate) struct Board {
     relay: Arc<RelaySwitch>,
-    /// 0 idle, 1 RTMP, 2 browser.
-    source: AtomicU8,
+    source: AtomicSource,
     ingest_meter: Mutex<SlidingBytes>,
     ingest_warnings: Mutex<Vec<String>>,
-    dests: Mutex<HashMap<u64, Entry>>,
+    dests: Mutex<HashMap<DestId, Entry>>,
     next_gen: AtomicU64,
 }
 
 pub(crate) struct StatusSink {
     board: Arc<Board>,
-    id: u64,
+    id: DestId,
     gen: u64,
     pub(crate) meter: Arc<Mutex<SlidingBytes>>,
+}
+
+/// `SourceKind` stored in an atomic byte. Callers pass [`SourceKind`].
+struct AtomicSource(AtomicU8);
+
+impl AtomicSource {
+    fn new() -> Self {
+        Self(AtomicU8::new(0))
+    }
+
+    fn swap(&self, kind: Option<SourceKind>) -> Option<SourceKind> {
+        let prev = self.0.swap(encode_source(kind), Ordering::AcqRel);
+        decode_source(prev)
+    }
+
+    fn load(&self) -> Option<SourceKind> {
+        decode_source(self.0.load(Ordering::Acquire))
+    }
+}
+
+fn encode_source(kind: Option<SourceKind>) -> u8 {
+    match kind {
+        None => 0,
+        Some(SourceKind::Rtmp) => 1,
+        Some(SourceKind::Browser) => 2,
+    }
+}
+
+fn decode_source(tag: u8) -> Option<SourceKind> {
+    match tag {
+        1 => Some(SourceKind::Rtmp),
+        2 => Some(SourceKind::Browser),
+        _ => None,
+    }
 }
 
 impl Board {
     pub(crate) fn new(relay: Arc<RelaySwitch>) -> Self {
         Self {
             relay,
-            source: AtomicU8::new(0),
+            source: AtomicSource::new(),
             ingest_meter: Mutex::new(SlidingBytes::default()),
             ingest_warnings: Mutex::new(Vec::new()),
             dests: Mutex::new(HashMap::new()),
@@ -125,16 +157,11 @@ impl Board {
     }
 
     pub(crate) fn set_source(&self, kind: Option<SourceKind>) {
-        let next = match kind {
-            None => 0,
-            Some(SourceKind::Rtmp) => 1,
-            Some(SourceKind::Browser) => 2,
-        };
-        let prev = self.source.swap(next, Ordering::AcqRel);
-        if prev != 0 && next == 0 {
+        let prev = self.source.swap(kind);
+        if prev.is_some() && kind.is_none() {
             self.ingest_meter().clear();
         }
-        if next != 1 {
+        if kind != Some(SourceKind::Rtmp) {
             self.set_ingest_warnings(Vec::new());
         }
     }
@@ -147,15 +174,11 @@ impl Board {
     }
 
     fn publishing(&self) -> bool {
-        self.source.load(Ordering::Acquire) != 0
+        self.source.load().is_some()
     }
 
     fn source_kind(&self) -> Option<SourceKind> {
-        match self.source.load(Ordering::Acquire) {
-            1 => Some(SourceKind::Rtmp),
-            2 => Some(SourceKind::Browser),
-            _ => None,
-        }
+        self.source.load()
     }
 
     pub(crate) fn ingest_add(&self, n: u64) {
@@ -165,7 +188,7 @@ impl Board {
         self.ingest_meter().add(n);
     }
 
-    pub(crate) fn open(self: &Arc<Self>, id: u64) -> StatusSink {
+    pub(crate) fn open(self: &Arc<Self>, id: DestId) -> StatusSink {
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let meter = Arc::new(Mutex::new(SlidingBytes::default()));
         let mut dests = self.dests();
@@ -189,7 +212,7 @@ impl Board {
 
     fn update(
         &self,
-        id: u64,
+        id: DestId,
         gen: u64,
         phase: Phase,
         last_error: Option<String>,
@@ -217,7 +240,7 @@ impl Board {
         }
     }
 
-    fn clear(&self, id: u64, gen: u64) {
+    fn clear(&self, id: DestId, gen: u64) {
         let mut dests = self.dests();
         let Some(entry) = dests.get_mut(&id) else {
             return;
@@ -263,7 +286,7 @@ impl Board {
         }
     }
 
-    fn dests(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Entry>> {
+    fn dests(&self) -> std::sync::MutexGuard<'_, HashMap<DestId, Entry>> {
         self.dests.lock().unwrap_or_else(|err| err.into_inner())
     }
 
@@ -355,7 +378,7 @@ pub(crate) struct IngestSnap {
 
 #[derive(Serialize)]
 pub(crate) struct DestSnap {
-    pub id: u64,
+    pub id: DestId,
     pub name: String,
     pub url: String,
     pub enabled: bool,
@@ -368,7 +391,7 @@ pub(crate) struct DestSnap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Secret;
+    use crate::model::{DestId, Secret};
     use crate::source::SourceKind;
 
     #[test]
@@ -390,7 +413,7 @@ mod tests {
         let board = Board::new(Arc::clone(&relay));
         let key = "snapshot-secret-key-77aa19";
         let dest = crate::model::Destination::try_new(
-            7,
+            DestId::stored(7),
             "one",
             crate::model::PublishUrl::parse("rtmp://127.0.0.1:9/live").unwrap(),
             Secret::new(key),
@@ -420,7 +443,7 @@ mod tests {
         let board = Arc::new(Board::new(Arc::clone(&relay)));
         let error = "Can't reach the server. Check the URL and port.";
         let dest = crate::model::Destination::try_new(
-            7,
+            DestId::stored(7),
             "one",
             crate::model::PublishUrl::parse("rtmp://127.0.0.1:9/live").unwrap(),
             Secret::new("kept-out-of-status"),
@@ -475,5 +498,46 @@ mod tests {
         assert!(json.contains("\"state\":\"live\""));
         assert!(!json.contains("Reconnecting"));
         assert!(!json.contains("kept-out-of-status"));
+    }
+
+    #[test]
+    fn stored_and_cli_rows_do_not_overwrite_each_other() {
+        let relay = Arc::new(RelaySwitch::new());
+        let board = Arc::new(Board::new(Arc::clone(&relay)));
+        board.set_source(Some(SourceKind::Rtmp));
+        let stored = crate::model::Destination::try_new(
+            DestId::stored(1),
+            "saved",
+            crate::model::PublishUrl::parse("rtmp://127.0.0.1:9/live").unwrap(),
+            Secret::new("stored-key-kept-out"),
+            true,
+        )
+        .unwrap();
+        let cli = crate::model::Destination::try_new(
+            DestId::cli(1),
+            "flag",
+            crate::model::PublishUrl::parse("rtmp://127.0.0.1:10/live").unwrap(),
+            Secret::new("cli-key-kept-out"),
+            true,
+        )
+        .unwrap();
+        let sink = board.open(stored.id());
+        sink.set(&ConnectionState::Live { bitrate: 100 });
+        let other = board.open(cli.id());
+        other.set(&ConnectionState::Backoff {
+            attempt: 1,
+            last_error: "down".into(),
+        });
+        let snap = board.snapshot(&[stored, cli]);
+        assert_eq!(snap.destinations.len(), 2);
+        assert_eq!(snap.destinations[0].name, "saved");
+        assert_eq!(snap.destinations[0].state, "live");
+        assert_eq!(snap.destinations[1].name, "flag");
+        assert_eq!(snap.destinations[1].state, "backoff");
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"id\":1"), "{json}");
+        assert!(json.contains("\"id\":\"cli-1\""), "{json}");
+        assert!(!json.contains("stored-key-kept-out"), "{json}");
+        assert!(!json.contains("cli-key-kept-out"), "{json}");
     }
 }

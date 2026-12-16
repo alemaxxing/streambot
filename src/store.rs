@@ -1,4 +1,4 @@
-use crate::model::{scrub_userinfo, Destination, PublishUrl, Secret};
+use crate::model::{scrub_userinfo, DestId, Destination, PublishUrl, Secret, StoredId};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -116,19 +116,19 @@ impl Store {
             }
             let id = state.next_id;
             state.next_id += 1;
-            let dest = Destination::try_new(id, &name, url, key, true)?;
+            let dest = Destination::try_new(DestId::stored(id), &name, url, key, true)?;
             state.destinations.push(dest.clone());
             Ok(Some(dest))
         })?
         .ok_or_else(|| "destination was not saved".to_string())
     }
 
-    pub fn remove(&self, id: u64) -> Result<(), String> {
+    pub fn remove(&self, id: StoredId) -> Result<(), String> {
         self.update(|state| {
             let index = state
                 .destinations
                 .iter()
-                .position(|dest| dest.id() == id)
+                .position(|dest| dest.id().as_stored() == Some(id))
                 .ok_or_else(|| format!("unknown destination {id}"))?;
             state.destinations.remove(index);
             Ok(Some(()))
@@ -136,12 +136,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_enabled(&self, id: u64, enabled: bool) -> Result<(), String> {
+    pub fn set_enabled(&self, id: StoredId, enabled: bool) -> Result<(), String> {
         self.update(|state| {
             let dest = state
                 .destinations
                 .iter_mut()
-                .find(|dest| dest.id() == id)
+                .find(|dest| dest.id().as_stored() == Some(id))
                 .ok_or_else(|| format!("unknown destination {id}"))?;
             if dest.enabled() == enabled {
                 return Ok(None);
@@ -152,7 +152,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_key(&self, id: u64, key: Secret) -> Result<(), String> {
+    pub fn set_key(&self, id: StoredId, key: Secret) -> Result<(), String> {
         if key.expose().is_empty() {
             return Err("stream key is empty".into());
         }
@@ -160,7 +160,7 @@ impl Store {
             let dest = state
                 .destinations
                 .iter_mut()
-                .find(|dest| dest.id() == id)
+                .find(|dest| dest.id().as_stored() == Some(id))
                 .ok_or_else(|| format!("unknown destination {id}"))?;
             if dest.key() == &key {
                 return Ok(None);
@@ -350,16 +350,20 @@ fn aad_v2(id: u64, url: &str, name: &str, enabled: bool) -> Vec<u8> {
     out
 }
 
+fn stored_raw(dest: &Destination) -> Result<u64, String> {
+    dest.id()
+        .as_stored()
+        .map(StoredId::raw)
+        .ok_or_else(|| "command-line destinations are not stored".into())
+}
+
 fn encrypt_dest(master: &[u8; 32], dest: &Destination) -> Result<DiskDest, String> {
-    let aad = aad_v2(dest.id(), dest.url(), dest.name(), dest.enabled());
-    let (nonce, ciphertext) = seal(master, &aad, dest.key().expose()).map_err(|_| {
-        format!(
-            "destination {}: failed to encrypt the stream key",
-            dest.id()
-        )
-    })?;
+    let id = stored_raw(dest)?;
+    let aad = aad_v2(id, dest.url(), dest.name(), dest.enabled());
+    let (nonce, ciphertext) = seal(master, &aad, dest.key().expose())
+        .map_err(|_| format!("destination {id}: failed to encrypt the stream key"))?;
     Ok(DiskDest {
-        id: dest.id(),
+        id,
         name: dest.name().to_string(),
         url: dest.url().to_string(),
         enabled: dest.enabled(),
@@ -388,13 +392,14 @@ fn decode_dest(master: &[u8; 32], disk: &DiskDest, version: u32) -> Result<Desti
     if version == VERSION_V1 {
         let key = open_secret(master, disk, &aad_v1(disk.id))?;
         let url = PublishUrl::parse(&disk.url).map_err(DecodeErr::Invalid)?;
-        return Destination::try_new(disk.id, &disk.name, url, key, disk.enabled)
+        return Destination::try_new(DestId::stored(disk.id), &disk.name, url, key, disk.enabled)
             .map_err(DecodeErr::Invalid);
     }
     let url = PublishUrl::parse(&disk.url).map_err(DecodeErr::Invalid)?;
     let aad = aad_v2(disk.id, url.as_str(), &disk.name, disk.enabled);
     let key = open_secret(master, disk, &aad)?;
-    Destination::try_new(disk.id, &disk.name, url, key, disk.enabled).map_err(DecodeErr::Invalid)
+    Destination::try_new(DestId::stored(disk.id), &disk.name, url, key, disk.enabled)
+        .map_err(DecodeErr::Invalid)
 }
 
 fn open_secret(master: &[u8; 32], disk: &DiskDest, aad: &[u8]) -> Result<Secret, DecodeErr> {
@@ -565,6 +570,23 @@ mod tests {
         false
     }
 
+    fn store_writes_take_stored_id(store: &Store, id: StoredId, key: Secret) {
+        let _ = store.remove(id);
+        let _ = store.set_enabled(id, false);
+        let _ = store.set_key(id, key);
+    }
+
+    #[test]
+    fn a_cli_id_cannot_be_passed_to_the_store() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let err = store.remove(StoredId::new(4)).unwrap_err();
+        assert!(err.contains("unknown destination 4"), "{err}");
+        store_writes_take_stored_id(&store, StoredId::new(4), Secret::new("unused-key"));
+        assert_ne!(DestId::stored(4), DestId::cli(4));
+        assert!(DestId::cli(4).as_stored().is_none());
+    }
+
     #[test]
     fn round_trip_keeps_keys_and_enabled_flag() {
         let dir = scratch();
@@ -575,11 +597,13 @@ mod tests {
             let dest = store
                 .add("twitch", "rtmp://live.example/app", Secret::new(first))
                 .unwrap();
-            assert_eq!(dest.id(), 1);
+            assert_eq!(dest.id(), DestId::stored(1));
             assert_eq!(dest.url(), "rtmp://live.example:1935/app");
             assert!(dest.enabled());
-            store.set_enabled(dest.id(), false).unwrap();
-            store.set_key(dest.id(), Secret::new(second)).unwrap();
+            store.set_enabled(dest.stored_id().unwrap(), false).unwrap();
+            store
+                .set_key(dest.stored_id().unwrap(), Secret::new(second))
+                .unwrap();
             let again = store
                 .add(
                     "kick",
@@ -587,9 +611,9 @@ mod tests {
                     Secret::new("other-dest-key-445566"),
                 )
                 .unwrap();
-            assert_eq!(again.id(), 2);
-            store.remove(again.id()).unwrap();
-            assert!(store.set_enabled(9, true).is_err());
+            assert_eq!(again.id(), DestId::stored(2));
+            store.remove(again.stored_id().unwrap()).unwrap();
+            assert!(store.set_enabled(StoredId::new(9), true).is_err());
             assert!(store
                 .add("bad", "rtmp://127.0.0.1/live/secret-key", Secret::new("k"))
                 .is_err());
@@ -610,7 +634,7 @@ mod tests {
                 Secret::new("next-key-1234567890"),
             )
             .unwrap();
-        assert_eq!(added.id(), 3);
+        assert_eq!(added.id(), DestId::stored(3));
         let text = fs::read_to_string(dir.join(DEST_FILE)).unwrap();
         assert!(text.contains("\"version\": 2"), "{text}");
     }
