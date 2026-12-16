@@ -530,11 +530,11 @@ async fn set_relay(State(st): State<AppState>, Json(body): Json<RelayBody>) -> J
 
 fn public_dest(dest: &crate::model::Destination) -> PublicDest {
     PublicDest {
-        id: dest.id,
-        name: dest.name.clone(),
-        url: redact_stream_url(&dest.url),
-        enabled: dest.enabled,
-        key_set: !dest.key.expose().is_empty(),
+        id: dest.id(),
+        name: dest.name().to_string(),
+        url: redact_stream_url(dest.url()),
+        enabled: dest.enabled(),
+        key_set: !dest.key().expose().is_empty(),
     }
 }
 

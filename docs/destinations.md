@@ -119,4 +119,4 @@ Choose Custom when the platform gives you a server URL, or when you are sending 
 
 Paste an `rtmp://` or `rtmps://` URL of the form `host[:port]/app`. Stream Bot fills in port 1935 for `rtmp` and port 443 for `rtmps`. Paste the stream key in the stream key field. A URL that already contains the key is rejected. The error says to pass the stream key separately.
 
-`--dest` on the command line does not accept `rtmps://`. Add RTMPS destinations in the dashboard. The flag list is in [Configuration](configuration.md).
+`--dest` accepts `rtmp://` and `rtmps://`. Use `name=url` and put the key in the environment variable described in [Configuration](configuration.md). The older form, with the key in the URL, still works.

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// A stream key or other credential. `Debug` and `Display` never show the value.
@@ -44,14 +45,125 @@ pub(crate) fn constant_time_eq(expected: &str, got: &str) -> bool {
     diff == 0
 }
 
-/// Where one ingest is relayed. `url` is `rtmp://host:port/app` and does not include the key.
+/// `rtmp://` or `rtmps://` server URL. The stream key is never part of this value.
+///
+/// Built only by [`PublishUrl::parse`]. Display is `scheme://host[:port]/app`
+/// with the port filled in and no userinfo.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PublishUrl {
+    scheme: Scheme,
+    host: String,
+    port: u16,
+    app: String,
+    canonical: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Rtmp,
+    Rtmps,
+}
+
+impl Scheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rtmp => "rtmp",
+            Self::Rtmps => "rtmps",
+        }
+    }
+
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Rtmp => 1935,
+            Self::Rtmps => 443,
+        }
+    }
+}
+
+impl PublishUrl {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        reject_url_garbage(raw)?;
+        let raw = raw.trim();
+        let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
+        let (scheme, rest) =
+            split_scheme(raw).ok_or("Server must start with rtmp:// or rtmps://.")?;
+        let (authority, path) = rest
+            .split_once('/')
+            .ok_or("The server URL needs an application name.")?;
+        if authority.contains('@') {
+            return Err(
+                "Remove the user:password@ part from the server URL. Put the key in Stream key."
+                    .into(),
+            );
+        }
+        let mut parts = path.split('/').filter(|part| !part.is_empty());
+        let Some(app) = parts.next() else {
+            return Err("The server URL needs an application name.".into());
+        };
+        if parts.next().is_some() {
+            return Err("Put the server in Server and the key in Stream key.".into());
+        }
+        let (host, port) = parse_authority(authority, scheme.default_port())?;
+        Ok(Self::from_parts(scheme, host, port, app.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.canonical
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn app(&self) -> &str {
+        &self.app
+    }
+
+    pub(crate) fn tls(&self) -> bool {
+        self.scheme == Scheme::Rtmps
+    }
+
+    fn from_parts(scheme: Scheme, host: String, port: u16, app: String) -> Self {
+        let shown = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let canonical = format!("{}://{shown}:{port}/{app}", scheme.as_str());
+        Self {
+            scheme,
+            host,
+            port,
+            app,
+            canonical,
+        }
+    }
+}
+
+impl fmt::Display for PublishUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for PublishUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where one ingest is relayed. The URL is a [`PublishUrl`] and does not include the key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Destination {
-    pub id: u64,
-    pub name: String,
-    pub url: String,
-    pub key: Secret,
-    pub enabled: bool,
+    id: u64,
+    name: String,
+    url: PublishUrl,
+    key: Secret,
+    enabled: bool,
 }
 
 impl fmt::Debug for Destination {
@@ -59,7 +171,7 @@ impl fmt::Debug for Destination {
         f.debug_struct("Destination")
             .field("id", &self.id)
             .field("name", &self.name)
-            .field("url", &redact_stream_url(&self.url))
+            .field("url", &self.url())
             .field("key", &self.key)
             .field("enabled", &self.enabled)
             .finish()
@@ -67,24 +179,78 @@ impl fmt::Debug for Destination {
 }
 
 impl Destination {
-    pub fn app(&self) -> &str {
-        let Some((_, rest)) = split_scheme(&self.url) else {
-            return "";
-        };
-        rest.split_once('/').map(|(_, app)| app).unwrap_or("")
+    pub(crate) fn try_new(
+        id: u64,
+        name: &str,
+        url: PublishUrl,
+        key: Secret,
+        enabled: bool,
+    ) -> Result<Self, String> {
+        let name = clean_name(name)?;
+        if key.expose().is_empty() {
+            return Err("stream key is empty".into());
+        }
+        Ok(Self {
+            id,
+            name,
+            url,
+            key,
+            enabled,
+        })
     }
 
-    pub(crate) fn host(&self) -> Result<String, String> {
-        host_port(&self.url).map(|(host, _)| host)
+    fn with_id(self, id: u64, name: &str) -> Result<Self, String> {
+        Self::try_new(id, name, self.url, self.key, self.enabled)
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub fn key(&self) -> &Secret {
+        &self.key
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub(crate) fn set_key(&mut self, key: Secret) -> Result<(), String> {
+        if key.expose().is_empty() {
+            return Err("stream key is empty".into());
+        }
+        self.key = key;
+        Ok(())
+    }
+
+    pub fn app(&self) -> &str {
+        self.url.app()
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        self.url.host()
     }
 
     pub(crate) fn tls(&self) -> bool {
-        self.url.starts_with("rtmps://")
+        self.url.tls()
     }
 
     pub async fn resolve(&self) -> Result<SocketAddr, String> {
-        let (host, port) = host_port(&self.url)?;
-        let lookup = tokio::net::lookup_host((host.as_str(), port));
+        let host = self.host();
+        let port = self.url.port();
+        let lookup = tokio::net::lookup_host((host, port));
         let mut addrs = tokio::time::timeout(Duration::from_secs(10), lookup)
             .await
             .map_err(|_| explain_destination_error(&format!("resolve {host} timed out")))?
@@ -156,104 +322,195 @@ impl fmt::Display for ConnectionState {
     }
 }
 
-/// Number `raws` as `dest-1`, `dest-2`, ... in order.
+/// Parse CLI destinations.
+///
+/// `name=rtmp://host/app` reads the key from `key_for`. The lookup name is
+/// `STREAMBOT_DEST`, `_`, the name in uppercase, `_KEY`. A bare
+/// `rtmp://` or `rtmps://` URL still carries the key in the value.
 pub fn parse_destinations<'a>(
     raws: impl IntoIterator<Item = &'a str>,
+    mut key_for: impl FnMut(&str) -> Option<String>,
 ) -> Result<Vec<Destination>, String> {
     let mut destinations = Vec::new();
+    let mut legacy = false;
     for raw in raws {
-        let mut destination = parse_destination(raw)?;
         let id = destinations.len() as u64 + 1;
-        destination.id = id;
-        destination.name = format!("dest-{id}");
+        let destination = if let Some((name, server)) = split_named(raw) {
+            let url = PublishUrl::parse(server)?;
+            let var = dest_key_var(name)?;
+            let key =
+                key_for(&var).ok_or_else(|| format!("Set {var} to the stream key for {name}."))?;
+            Destination::try_new(id, name, url, Secret::new(key), true)?
+        } else {
+            legacy = true;
+            parse_destination(raw)?.with_id(id, &format!("dest-{id}"))?
+        };
         destinations.push(destination);
     }
     if destinations.is_empty() {
         return Err("missing --dest or STREAMBOT_DEST".into());
     }
+    if legacy {
+        warn_legacy_dest_key();
+    }
     Ok(destinations)
 }
 
-/// `rtmp://host[:port]/app/key`. The first path segment is the app; the rest is the key.
+/// `rtmp://` or `rtmps://` `host[:port]/app/key`. The first path segment is the app.
 pub fn parse_destination(raw: &str) -> Result<Destination, String> {
-    let raw = raw.trim();
-    let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
-    let rest = raw
-        .strip_prefix("rtmp://")
-        .ok_or("destination must be rtmp://host[:port]/app/key")?;
-    let (authority, path) = rest
-        .split_once('/')
-        .ok_or("destination needs an app and stream key")?;
-    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.len() < 2 {
-        return Err("destination needs an app and stream key".into());
-    }
-    let app = parts[0];
-    let key = parts[1..].join("/");
-    if key.is_empty() {
-        return Err("destination needs a stream key".into());
-    }
-    let (host, port) = host_port_authority(authority, 1935)?;
-    Ok(Destination {
-        id: 1,
-        name: "primary".into(),
-        url: format!("rtmp://{host}:{port}/{app}"),
-        key: Secret::new(key),
-        enabled: true,
-    })
+    let (url, key) = split_keyed_url(raw)?;
+    Destination::try_new(1, "primary", url, Secret::new(key), true)
 }
 
-fn split_scheme(url: &str) -> Option<(&'static str, &str)> {
-    if let Some(rest) = url.strip_prefix("rtmps://") {
-        Some(("rtmps", rest))
-    } else if let Some(rest) = url.strip_prefix("rtmp://") {
-        Some(("rtmp", rest))
+fn split_named(raw: &str) -> Option<(&str, &str)> {
+    let raw = raw.trim();
+    let (name, rest) = raw.split_once('=')?;
+    let name = name.trim();
+    let rest = rest.trim();
+    if name.is_empty() || name.contains("://") {
+        return None;
+    }
+    if rest.starts_with("rtmp://") || rest.starts_with("rtmps://") {
+        Some((name, rest))
     } else {
         None
     }
 }
 
-fn default_port(scheme: &str) -> u16 {
-    if scheme == "rtmps" {
-        443
-    } else {
-        1935
+fn dest_key_var(name: &str) -> Result<String, String> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err("Use a destination name made of letters, digits, '-' or '_'.".into());
     }
+    let mut var = String::from("STREAMBOT_DEST");
+    var.push('_');
+    for ch in name.chars() {
+        if ch == '-' {
+            var.push('_');
+        } else {
+            var.push(ch.to_ascii_uppercase());
+        }
+    }
+    var.push('_');
+    var.push_str("KEY");
+    Ok(var)
 }
 
-fn host_port(url: &str) -> Result<(String, u16), String> {
-    let (scheme, rest) = split_scheme(url)
-        .ok_or_else(|| format!("bad destination url {}", redact_stream_url(url)))?;
-    let authority = rest.split('/').next().unwrap_or("");
-    host_port_authority(authority, default_port(scheme))
+fn warn_legacy_dest_key() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    eprintln!(
+        "streambot: a destination URL includes the stream key, which other local users can read. Use --dest name=url and put the key in the environment."
+    );
 }
 
-/// `rtmp://` or `rtmps://` `host[:port]/app`, with the port filled in and no stream key.
-pub(crate) fn normalize_publish_url(raw: &str) -> Result<String, String> {
+fn split_keyed_url(raw: &str) -> Result<(PublishUrl, String), String> {
+    reject_url_garbage(raw)?;
     let raw = raw.trim();
     let raw = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
     let (scheme, rest) = split_scheme(raw).ok_or("Server must start with rtmp:// or rtmps://.")?;
     let (authority, path) = rest
         .split_once('/')
-        .ok_or("Server must start with rtmp:// or rtmps://.")?;
+        .ok_or("The destination URL needs an application name and a stream key.")?;
+    if authority.contains('@') {
+        return Err(
+            "Remove the user:password@ part from the server URL. Put the key in Stream key.".into(),
+        );
+    }
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.len() > 1 {
-        return Err("Put the server in Server and the key in Stream key.".into());
+    if parts.len() < 2 {
+        return Err("The destination URL needs an application name and a stream key.".into());
     }
-    if parts.len() != 1 {
-        return Err("destination url must be rtmp:// or rtmps://host[:port]/app".into());
-    }
-    let (host, port) = host_port_authority(authority, default_port(scheme))?;
-    Ok(format!("{scheme}://{host}:{port}/{}", parts[0]))
+    let server = format!("{}://{authority}/{}", scheme.as_str(), parts[0]);
+    let url = PublishUrl::parse(&server)?;
+    Ok((url, parts[1..].join("/")))
 }
 
-/// Hide everything after the app segment of an RTMP url. A url that already
-/// stops at the app is unchanged. Query strings are dropped.
+fn split_scheme(url: &str) -> Option<(Scheme, &str)> {
+    if let Some(rest) = url.strip_prefix("rtmps://") {
+        Some((Scheme::Rtmps, rest))
+    } else if let Some(rest) = url.strip_prefix("rtmp://") {
+        Some((Scheme::Rtmp, rest))
+    } else {
+        None
+    }
+}
+
+fn reject_url_garbage(raw: &str) -> Result<(), String> {
+    if raw.chars().any(|ch| ch.is_control()) || raw.trim().chars().any(|ch| ch.is_whitespace()) {
+        return Err("The server URL has a space or a control character.".into());
+    }
+    Ok(())
+}
+
+fn clean_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("destination name is empty".into());
+    }
+    if name.chars().any(|ch| ch.is_control()) {
+        return Err("destination name has control characters".into());
+    }
+    Ok(name.to_string())
+}
+
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+    if authority.is_empty() {
+        return Err("The server URL needs a host.".into());
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = if let Some((host, port)) = rest.split_once("]:") {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| "The server URL has a bad port.".to_string())?;
+            (host, port)
+        } else if let Some(host) = rest.strip_suffix(']') {
+            (host, default_port)
+        } else {
+            return Err("The server URL has a bad host.".into());
+        };
+        if host.is_empty() {
+            return Err("The server URL needs a host.".into());
+        }
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+            return Err("The server URL has a bad port.".into());
+        }
+        if host.is_empty() || host.contains(':') {
+            return Err("The server URL needs a host.".into());
+        }
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| "The server URL has a bad port.".to_string())?;
+        return Ok((host.to_string(), port));
+    }
+    Ok((authority.to_string(), default_port))
+}
+
+/// `rtmp://` or `rtmps://` `host[:port]/app`, with the port filled in and no stream key.
+pub(crate) fn normalize_publish_url(raw: &str) -> Result<String, String> {
+    Ok(PublishUrl::parse(raw)?.as_str().to_string())
+}
+
+/// Hide userinfo and everything after the app segment of an RTMP url.
+/// A url that already stops at the app is unchanged. Query strings are dropped.
 pub(crate) fn redact_stream_url(raw: &str) -> String {
-    let base = raw.split_once('?').map(|(url, _)| url).unwrap_or(raw);
+    let cleaned = scrub_userinfo(raw);
+    let base = cleaned
+        .split_once('?')
+        .map(|(url, _)| url)
+        .unwrap_or(cleaned.as_str());
     let Some((scheme, rest)) = split_scheme(base) else {
         return base.to_string();
     };
+    let scheme = scheme.as_str();
     let Some((authority, path)) = rest.split_once('/') else {
         return format!("{scheme}://{rest}");
     };
@@ -268,16 +525,63 @@ pub(crate) fn redact_stream_url(raw: &str) -> String {
     }
 }
 
+pub(crate) fn scrub_userinfo(text: &str) -> String {
+    let mut rest = text;
+    let mut out = String::with_capacity(text.len());
+    loop {
+        let Some(start) = find_rtmp_scheme(rest) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let scheme_len = if rest[start..].starts_with("rtmps://") {
+            "rtmps://".len()
+        } else {
+            "rtmp://".len()
+        };
+        out.push_str(&rest[start..start + scheme_len]);
+        let tail = &rest[start + scheme_len..];
+        let auth_end = tail
+            .find(['/', '?', ' ', '\t', '\r', '\n'])
+            .unwrap_or(tail.len());
+        let auth = &tail[..auth_end];
+        if let Some(at) = auth.find('@') {
+            out.push_str(&auth[at + 1..]);
+        } else {
+            out.push_str(auth);
+        }
+        rest = &tail[auth_end..];
+    }
+    out
+}
+
+fn find_rtmp_scheme(text: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.starts_with("rtmps://") || rest.starts_with("rtmp://") {
+            return Some(offset);
+        }
+        let ch = rest.chars().next()?;
+        offset += ch.len_utf8();
+        rest = &rest[ch.len_utf8()..];
+    }
+    None
+}
+
 pub(crate) fn scrub(text: &str, secret: &Secret) -> String {
+    let text = scrub_userinfo(text);
     let key = secret.expose();
     if key.is_empty() {
-        text.to_string()
+        text
     } else {
         text.replace(key, "[redacted]")
     }
 }
 
 pub(crate) fn explain_destination_error(raw: &str) -> String {
+    let owned = scrub_userinfo(raw);
+    let raw = owned.as_str();
     let lower = raw.to_ascii_lowercase();
     if lower.contains("close_notify") {
         return "The server closed the secure connection. Check the key and server.".to_string();
@@ -337,30 +641,6 @@ fn is_connect_timeout(lower: &str) -> bool {
         || (lower.contains("connect") && lower.contains("timed out"))
 }
 
-fn host_port_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
-    if authority.is_empty() {
-        return Err("destination is missing a host".into());
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, port) = rest
-            .split_once("]:")
-            .ok_or("bad bracketed destination host")?;
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| "bad destination port".to_string())?;
-        return Ok((host.to_string(), port));
-    }
-    if let Some((host, port)) = authority.rsplit_once(':') {
-        if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-            let port = port
-                .parse::<u16>()
-                .map_err(|_| "bad destination port".to_string())?;
-            return Ok((host.to_string(), port));
-        }
-    }
-    Ok((authority.to_string(), default_port))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,10 +657,10 @@ mod tests {
     #[test]
     fn destination_splits_app_and_key() {
         let dest = parse_destination("rtmp://127.0.0.1:1936/live/nested/topsecret").unwrap();
-        assert_eq!(dest.url, "rtmp://127.0.0.1:1936/live");
+        assert_eq!(dest.url(), "rtmp://127.0.0.1:1936/live");
         assert_eq!(dest.app(), "live");
-        assert_eq!(dest.key.expose(), "nested/topsecret");
-        assert!(dest.enabled);
+        assert_eq!(dest.key().expose(), "nested/topsecret");
+        assert!(dest.enabled());
         let rendered = format!("{dest:?}");
         assert!(!rendered.contains("topsecret"));
         assert!(rendered.contains("[redacted]"));
@@ -411,38 +691,148 @@ mod tests {
         let keyed = normalize_publish_url("rtmps://live.example/app/topsecret").unwrap_err();
         assert_eq!(keyed, "Put the server in Server and the key in Stream key.");
         assert!(!keyed.contains("topsecret"));
-        let tls = Destination {
-            id: 1,
-            name: "edge".into(),
-            url: normalize_publish_url("rtmps://live.example/app").unwrap(),
-            key: Secret::new("topsecret"),
-            enabled: true,
-        };
+        let tls = Destination::try_new(
+            1,
+            "edge",
+            PublishUrl::parse("rtmps://live.example/app").unwrap(),
+            Secret::new("topsecret"),
+            true,
+        )
+        .unwrap();
         assert!(tls.tls());
-        assert_eq!(tls.host().unwrap(), "live.example");
+        assert_eq!(tls.host(), "live.example");
         assert_eq!(tls.app(), "app");
+        assert!(!format!("{tls:?}").contains("topsecret"));
     }
 
     #[test]
     fn destination_list_numbers_each_entry() {
-        let dests =
-            parse_destinations(["rtmp://127.0.0.1:1/live/one", "rtmp://127.0.0.1:2/live/two"])
-                .unwrap();
+        let dests = parse_destinations(
+            ["rtmp://127.0.0.1:1/live/one", "rtmp://127.0.0.1:2/live/two"],
+            |_| None,
+        )
+        .unwrap();
         assert_eq!(dests.len(), 2);
-        assert_eq!(dests[0].id, 1);
-        assert_eq!(dests[0].name, "dest-1");
-        assert_eq!(dests[0].key.expose(), "one");
-        assert_eq!(dests[1].id, 2);
-        assert_eq!(dests[1].url, "rtmp://127.0.0.1:2/live");
-        assert!(parse_destinations(std::iter::empty()).is_err());
+        assert_eq!(dests[0].id(), 1);
+        assert_eq!(dests[0].name(), "dest-1");
+        assert_eq!(dests[0].key().expose(), "one");
+        assert_eq!(dests[1].id(), 2);
+        assert_eq!(dests[1].url(), "rtmp://127.0.0.1:2/live");
+        assert!(parse_destinations(std::iter::empty(), |_| None).is_err());
     }
 
     #[test]
-    fn destination_defaults_port_and_rejects_rtmps() {
+    fn destination_defaults_port_for_rtmp_and_rtmps() {
         let dest = parse_destination("rtmp://localhost/live/key").unwrap();
-        assert_eq!(dest.url, "rtmp://localhost:1935/live");
-        assert!(parse_destination("rtmps://localhost/live/key").is_err());
+        assert_eq!(dest.url(), "rtmp://localhost:1935/live");
+        let secure = parse_destination("rtmps://localhost/live/key").unwrap();
+        assert_eq!(secure.url(), "rtmps://localhost:443/live");
+        assert!(secure.tls());
         assert!(parse_destination("rtmp://localhost/live").is_err());
+    }
+
+    #[test]
+    fn publish_url_rejects_userinfo_whitespace_and_bad_schemes() {
+        let accepted = [
+            ("rtmp://live.example/app", "rtmp://live.example:1935/app"),
+            ("rtmps://live.example/app", "rtmps://live.example:443/app"),
+            (
+                "rtmp://live.example:1936/live",
+                "rtmp://live.example:1936/live",
+            ),
+            ("rtmp://[::1]/app", "rtmp://[::1]:1935/app"),
+            ("rtmps://[::1]:8443/app", "rtmps://[::1]:8443/app"),
+            (
+                "  rtmp://live.example/app  ",
+                "rtmp://live.example:1935/app",
+            ),
+            (
+                "rtmp://live.example/app?token=s3cret",
+                "rtmp://live.example:1935/app",
+            ),
+        ];
+        for (raw, want) in accepted {
+            let url = PublishUrl::parse(raw).unwrap();
+            assert_eq!(url.as_str(), want, "{raw}");
+            assert!(!url.as_str().contains("s3cret"), "{raw}");
+            assert!(!format!("{url:?}").contains("s3cret"), "{raw}");
+        }
+        let rejected = [
+            (
+                "rtmp://user:s3cret@live.example/app",
+                "Remove the user:password@ part",
+                "s3cret",
+            ),
+            (
+                "rtmp://user@live.example/app",
+                "Remove the user:password@ part",
+                "user@",
+            ),
+            ("rtmp:///app", "needs a host", ""),
+            ("rtmp://:1935/app", "needs a host", ""),
+            ("https://example.com/live", "rtmp:// or rtmps://", ""),
+            (
+                "rtmp://live.example/app/s3cret",
+                "Put the server in Server",
+                "s3cret",
+            ),
+            (
+                "rtmp://live.example/my app",
+                "space or a control character",
+                "",
+            ),
+            (
+                "rtmp://live.example/app\n",
+                "space or a control character",
+                "",
+            ),
+            ("ftp://live.example/app", "rtmp:// or rtmps://", ""),
+        ];
+        for (raw, needle, secret) in rejected {
+            let err = PublishUrl::parse(raw).unwrap_err();
+            assert!(err.contains(needle), "{raw} -> {err}");
+            if !secret.is_empty() {
+                assert!(!err.contains(secret), "{err}");
+            }
+        }
+        let raw = "rtmp://user:s3cret@cdn.example/live/topsecret blew up";
+        let got = scrub(&explain_destination_error(raw), &Secret::new("topsecret"));
+        assert!(!got.contains("s3cret"), "{got}");
+        assert!(!got.contains("topsecret"), "{got}");
+        assert!(!got.contains("user:"), "{got}");
+        let redacted = redact_stream_url("rtmp://user:s3cret@127.0.0.1/live/topsecret");
+        assert!(!redacted.contains("s3cret"), "{redacted}");
+        assert!(!redacted.contains("topsecret"), "{redacted}");
+        assert!(redacted.contains("[redacted]"), "{redacted}");
+    }
+
+    #[test]
+    fn named_cli_destination_reads_the_key_from_the_lookup() {
+        let dests = parse_destinations(
+            [
+                "twitch=rtmps://live.example/app",
+                "rtmp://127.0.0.1/live/old",
+            ],
+            |var| {
+                if var.contains("TWITCH") {
+                    Some("a,b".into())
+                } else {
+                    None
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(dests[0].name(), "twitch");
+        assert_eq!(dests[0].url(), "rtmps://live.example:443/app");
+        assert_eq!(dests[0].key().expose(), "a,b");
+        assert_eq!(dests[1].name(), "dest-2");
+        assert_eq!(dests[1].key().expose(), "old");
+        let missing = parse_destinations(["edge=rtmp://127.0.0.1/live"], |_| None).unwrap_err();
+        assert!(missing.contains("EDGE"), "{missing}");
+        assert!(!missing.contains("rtmp://"), "{missing}");
+        let userinfo = parse_destination("rtmp://user:s3cret@127.0.0.1/live/key").unwrap_err();
+        assert!(userinfo.contains("user:password@"), "{userinfo}");
+        assert!(!userinfo.contains("s3cret"), "{userinfo}");
     }
 
     #[test]

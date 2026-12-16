@@ -69,11 +69,17 @@ A missing value prints `missing value for --data-dir`.
 
 ### --dest
 
-One unsaved RTMP destination. Repeat the flag for another. The value is `rtmp://host[:port]/app/key`. The default port is 1935. The first path segment is the application. The rest is the stream key, and it may contain slashes. A query string is discarded.
+One unsaved destination. Repeat the flag for another. Two forms are accepted.
 
-Stream Bot names these destinations `dest-1`, `dest-2`, and so on, in the order you pass them. It does not write them to the data directory. `GET /api/destinations` and `GET /api/status` list saved destinations only. Numeric ids start at 1, which is the same id space as saved destinations.
+Use `name=url`. `name` is letters, digits, `-`, or `_`. `url` is `rtmp://` or `rtmps://`, then `host[:port]/app`. The default port is 1935 for `rtmp` and 443 for `rtmps`. The stream key is not in the URL. Stream Bot reads it from an environment variable. Build that name from `STREAMBOT_DEST`, then `_`, then `name` in uppercase with `-` turned into `_`, then `_KEY`. A missing variable prints `Set`, the variable name, and `to the stream key`. An empty key is rejected.
 
-`rtmps://` is rejected. The error is `destination must be rtmp://host[:port]/app/key`. Add RTMPS destinations from the dashboard or `POST /api/destinations`.
+A key that contains a comma belongs in that variable. `STREAMBOT_DEST` is split on commas, so a key inside the list is split too.
+
+The older form is `rtmp://host[:port]/app/key` or the same shape with `rtmps://`. The first path segment is the application. The rest is the stream key, and it may contain slashes. A query string is discarded. Stream Bot names these destinations `dest-1`, `dest-2`, and so on. The first time a process sees this form, it prints one warning that other local users can read the key.
+
+Stream Bot does not write these destinations to the data directory. `GET /api/destinations` and `GET /api/status` list saved destinations only. Numeric ids start at 1, which is the same id space as saved destinations.
+
+A server URL with `user:password@`, a space, a control character, an empty host, or a scheme other than `rtmp` or `rtmps` is rejected. The error does not include the userinfo or the key.
 
 When you pass `--dest` at least once, `STREAMBOT_DEST` is ignored. A missing value prints `missing value for --dest`.
 
@@ -83,7 +89,7 @@ Prints usage and exits 2. `-h` does the same thing.
 
 ```text
 streambot: show usage
-usage: streambot [--listen 127.0.0.1:1935] [--ingest-key KEY] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest rtmp://host:1935/app/key ...]
+usage: streambot [--listen 127.0.0.1:1935] [--ingest-key KEY] [--http 127.0.0.1:8080] [--dashboard-token TOKEN] [--data-dir DIR] [--dest name=rtmp://host:1935/app ...]
 ```
 
 An unknown argument prints `unknown argument` and the argument, then the same usage line, and exits 2.
@@ -120,9 +126,9 @@ Same as `--data-dir`. The Docker image sets `/data`.
 
 ### STREAMBOT_DEST
 
-A comma-separated list of `rtmp://host[:port]/app/key` destinations. Stream Bot trims each entry and drops empty entries. Names, ports, and storage match `--dest`. Any `--dest` flag ignores this variable. An empty list, or a value that is only commas, adds no destinations. `rtmps://` is rejected.
+A comma-separated list of destinations. Each entry uses the same two forms as `--dest`. Stream Bot trims each entry and drops empty entries. Any `--dest` flag ignores this variable. An empty list, or a value that is only commas, adds no destinations.
 
-These destinations are not saved.
+These destinations are not saved. A key inside an `rtmp://` or `rtmps://` entry is part of the process environment. Use `name=url` and put the key in the variable described under `--dest`.
 
 ### STREAMBOT_WHIP_UDP
 
@@ -170,7 +176,7 @@ Stream Bot creates the directory on first use and writes `master.key` then. `des
 | File | Contents |
 | --- | --- |
 | `master.key` | 32 raw bytes. This is the master key. It is not a passphrase and it is not base64. |
-| `destinations.json` | Saved destinations. Stream keys in this file are ciphertext. Version is `1`. |
+| `destinations.json` | Saved destinations. Stream keys in this file are ciphertext. New files are version `2`. A version `1` file is rewritten as version `2` when it opens. |
 
 On Unix it sets `master.key` to mode 0600 when it creates the file and again each time the store opens. It sets `destinations.json` to mode 0600 each time it writes the file. It does not set a private mode on the directory itself.
 
@@ -178,7 +184,7 @@ On Windows those mode bits are not applied. The files keep the access list of th
 
 `--dest` and `STREAMBOT_DEST` are not written here.
 
-If `destinations.json` exists and `master.key` is missing, startup stops. Stream Bot does not create a new master key in that case. If `master.key` is not 32 bytes, startup stops. If a stream key fails authentication, startup stops and the file is left as it is.
+If `destinations.json` exists and `master.key` is missing, startup stops. Stream Bot does not create a new master key in that case. If `master.key` is not 32 bytes, startup stops. If every saved stream key fails authentication, startup stops and the file is left as it is. If one version `2` row fails authentication and another row succeeds, Stream Bot skips the failed row, loads the rest, and leaves the file as it is. A version `1` row that decrypts but has an empty key, a control character in the name, or a server URL Stream Bot will not dial is skipped. That file is then rewritten as version `2` without the skipped row. A version `1` file with any failed tag check is not rewritten.
 
 The on-disk object has `version`, `next_id`, and `destinations`. Each destination has `id`, `name`, `url`, `enabled`, `nonce`, and `ciphertext`. `name`, `url`, and `enabled` are plaintext. The scheme is in [Security](security.md).
 

@@ -111,6 +111,10 @@ impl Proc {
         }
     }
 
+    fn id(&self) -> u32 {
+        self.child.as_ref().expect("child").id()
+    }
+
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -1641,8 +1645,8 @@ fn persisted_destination_relays_after_restart() {
         let store = Store::open(&data).unwrap();
         let saved = store.list().unwrap();
         assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].key.expose(), key);
-        assert_eq!(saved[0].url, url);
+        assert_eq!(saved[0].key().expose(), key);
+        assert_eq!(saved[0].url(), url);
     }
     assert!(
         !bytes_contain(&data.join("destinations.json"), key),
@@ -1830,7 +1834,7 @@ fn disabling_one_saved_destination_stops_only_that_output() {
     wait_len(&out0, 20_000, Duration::from_secs(20));
     wait_len(&out1, 20_000, Duration::from_secs(5));
 
-    store.set_enabled(first.id, false).unwrap();
+    store.set_enabled(first.id(), false).unwrap();
     let stalled = wait_quiet(&out0, &mut sink0, Duration::from_secs(8));
     let mid1 = file_len(&out1);
     thread::sleep(Duration::from_secs(2));
@@ -1848,7 +1852,7 @@ fn disabling_one_saved_destination_stops_only_that_output() {
     sink0.stop();
     let restarted = dir.join("sink0-back.flv");
     let mut sink0b = spawn_listening_sink(&dir, "sink0-back.flv", &url0, "40");
-    store.set_enabled(first.id, true).unwrap();
+    store.set_enabled(first.id(), true).unwrap();
     wait_len(&restarted, 20_000, Duration::from_secs(20));
     assert!(
         file_len(&out1) > later1,
@@ -1872,7 +1876,7 @@ fn disabling_one_saved_destination_stops_only_that_output() {
     assert!(sink0_status.success(), "re-enabled sink failed\n{context}");
     assert_playable(&out1, &context);
     assert_playable(&restarted, &context);
-    assert!(store.list().unwrap().iter().all(|dest| dest.enabled));
+    assert!(store.list().unwrap().iter().all(|dest| dest.enabled()));
 }
 
 fn wait_quiet(path: &Path, proc: &mut Proc, limit: Duration) -> u64 {
@@ -3120,6 +3124,67 @@ fn relays_ffmpeg_over_rtmps_and_a_bad_cert_is_a_destination_error() {
     assert_playable(&dir.join("rtmps.flv"), &context);
     let (stdout, stderr) = bot.finish();
     assert_no_keys(&format!("{stdout}{stderr}"), &[key]);
+}
+
+#[test]
+fn cli_dest_key_from_the_environment_is_not_in_argv() {
+    let _guard = ffmpeg_lock();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-env-key");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("sink.flv"));
+    let key = "env-key,with-comma-91c4e0aa";
+    let sink_port = free_port();
+    let sink_url = format!("rtmp://127.0.0.1:{sink_port}/live/{key}");
+    let mut sink = spawn_listening_sink(&dir, "sink.flv", &sink_url, "30");
+    let ingest = free_port();
+    let listen = format!("127.0.0.1:{ingest}");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let server = format!("local=rtmp://127.0.0.1:{sink_port}/live");
+    let args = bot_args(&listen, &data, &[server]);
+    assert!(
+        !args.iter().any(|arg| arg.contains(key)),
+        "test put the key on the command line"
+    );
+    let bin = env!("CARGO_BIN_EXE_streambot");
+    let port = listen_port(&listen);
+    let refs: Vec<String> = args.clone();
+    let mut bot = spawn_bound(port, || {
+        let argv: Vec<&str> = refs.iter().map(String::as_str).collect();
+        Proc::spawn_env(bin, &argv, &dir, &[("STREAMBOT_DEST_LOCAL_KEY", key)])
+    });
+    let cmdline = fs::read(format!("/proc/{}/cmdline", bot.id())).unwrap();
+    assert!(
+        !cmdline
+            .windows(key.len())
+            .any(|window| window == key.as_bytes()),
+        "stream key is in process argv"
+    );
+    let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
+    let mut publisher = spawn_publisher(&dir, &publish_url, "8");
+    let publish_status = publisher.wait_timeout(Duration::from_secs(40));
+    stop_bot(&mut bot);
+    let sink_status = sink.wait_timeout(Duration::from_secs(20));
+    let (stdout, stderr) = bot.finish();
+    let logs = format!("{stdout}{stderr}");
+    let context = format!(
+        "streambot:\n{logs}\npublish:\n{}\nsink:\n{}",
+        publisher.stderr(),
+        sink.stderr()
+    );
+    assert!(publish_status.success(), "ffmpeg publish failed\n{context}");
+    assert!(sink_status.success(), "ffmpeg sink failed\n{context}");
+    assert_playable(&dir.join("sink.flv"), &context);
+    assert!(
+        !logs.contains(key),
+        "stream key leaked in streambot logs\n{logs}"
+    );
+    assert!(
+        !data_dir_contains_key(&data, key),
+        "environment stream key was written under {}",
+        data.display()
+    );
 }
 
 #[test]

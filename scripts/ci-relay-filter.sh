@@ -28,12 +28,13 @@ shard2=(
   relays_ffmpeg_over_rtmps_and_a_bad_cert_is_a_destination_error
   a_fast_publisher_is_not_forwarded_faster_than_realtime
 )
-# ~80s
+# ~100s
 shard3=(
   dashboard_stop_drops_destinations_and_keeps_ingest
   a_blackhole_hits_backoff_at_the_connect_timeout
   persisted_destination_relays_after_restart
   a_cli_destination_reports_a_nonzero_bitrate
+  cli_dest_key_from_the_environment_is_not_in_argv
   stream_keys_never_appear_in_trace_logs
   five_source_restarts_keep_monotonic_timestamps
 )
