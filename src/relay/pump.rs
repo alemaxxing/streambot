@@ -232,30 +232,23 @@ where
                         }
                         // A backlog is not flushed. Video resumes on the next IDR and audio
                         // older than that cut is dropped, then both continue at 1x.
-                        if packet.timestamp < pace.input {
+                        let decision = admit(
+                            &mut pace,
+                            &packet,
+                            Instant::now(),
+                            need_keyframe,
+                            asked,
+                        );
+                        need_keyframe = decision.need_keyframe;
+                        asked = decision.asked;
+                        if decision.ask {
+                            ask_keyframe(weak);
+                        }
+                        if !decision.send {
                             continue;
                         }
-                        let late = pace.behind(packet.timestamp, Instant::now());
-                        let video_key = starts_at_keyframe(&packet);
-                        if (need_keyframe || late) && packet.kind == MediaKind::Video && !video_key {
-                            if !asked {
-                                ask_keyframe(weak);
-                                asked = true;
-                            }
-                            need_keyframe = true;
-                            continue;
-                        }
-                        if (need_keyframe || late) && packet.kind == MediaKind::Audio {
-                            continue;
-                        }
-                        if video_key && (need_keyframe || late) {
-                            pace.cut_to(packet.timestamp, Instant::now());
-                        }
-                        let delay = pace.delay(packet.timestamp, Instant::now());
-                        if delay > Duration::from_secs(1) {
-                            pace.cut_to(packet.timestamp, Instant::now());
-                        } else if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
+                        if !decision.sleep.is_zero() {
+                            tokio::time::sleep(decision.sleep).await;
                         }
                         let mut writer = writer.lock().await;
                         if need_keyframe && starts_at_keyframe(&packet) {
@@ -532,6 +525,82 @@ impl Pace {
     }
 }
 
+struct Admit {
+    send: bool,
+    ask: bool,
+    need_keyframe: bool,
+    asked: bool,
+    sleep: Duration,
+}
+
+/// Decide whether this packet is written, dropped, or held to the media clock.
+/// Only a video packet sleeps or cuts `Pace`. Audio is written on that clock
+/// and cannot move it: a mic that leads the camera used to sleep or cut ahead
+/// of the next P-frame, which then looked late and was dropped.
+fn admit(
+    pace: &mut Pace,
+    packet: &MediaPacket,
+    now: Instant,
+    need_keyframe: bool,
+    asked: bool,
+) -> Admit {
+    if packet.timestamp < pace.input {
+        return Admit {
+            send: false,
+            ask: false,
+            need_keyframe,
+            asked,
+            sleep: Duration::ZERO,
+        };
+    }
+    let late = pace.behind(packet.timestamp, now);
+    let video_key = starts_at_keyframe(packet);
+    if (need_keyframe || late) && packet.kind == MediaKind::Video && !video_key {
+        return Admit {
+            send: false,
+            ask: !asked,
+            need_keyframe: true,
+            asked: true,
+            sleep: Duration::ZERO,
+        };
+    }
+    if (need_keyframe || late) && packet.kind == MediaKind::Audio {
+        return Admit {
+            send: false,
+            ask: false,
+            need_keyframe,
+            asked,
+            sleep: Duration::ZERO,
+        };
+    }
+    if packet.kind == MediaKind::Audio {
+        return Admit {
+            send: true,
+            ask: false,
+            need_keyframe,
+            asked,
+            sleep: Duration::ZERO,
+        };
+    }
+    if video_key && (need_keyframe || late) {
+        pace.cut_to(packet.timestamp, now);
+    }
+    let delay = pace.delay(packet.timestamp, now);
+    let sleep = if delay > Duration::from_secs(1) {
+        pace.cut_to(packet.timestamp, now);
+        Duration::ZERO
+    } else {
+        delay
+    };
+    Admit {
+        send: true,
+        ask: false,
+        need_keyframe,
+        asked,
+        sleep,
+    }
+}
+
 fn note_video_step(step: &mut u32, previous: u32, packet: &MediaPacket) {
     if packet.kind != MediaKind::Video || is_video_sequence(&packet.payload) {
         return;
@@ -746,5 +815,167 @@ mod tests {
             .expect("task")
             .expect("wait");
         assert!(got.is_some());
+    }
+
+    struct RelayRun {
+        frames: u64,
+        keys: u64,
+        asks: u64,
+        audio: u64,
+        pace_input: u32,
+        fed_video: u64,
+        fed_audio: u64,
+    }
+
+    fn video_tag(timestamp: u32, key: bool) -> MediaPacket {
+        let payload: &[u8] = if key {
+            &[0x17, 0x01, 0x00, 0x00, 0x00, 0x65]
+        } else {
+            &[0x27, 0x01, 0x00, 0x00, 0x00, 0x41]
+        };
+        MediaPacket {
+            kind: MediaKind::Video,
+            timestamp,
+            payload: bytes::Bytes::from_static(payload),
+        }
+    }
+
+    fn audio_tag(timestamp: u32) -> MediaPacket {
+        MediaPacket {
+            kind: MediaKind::Audio,
+            timestamp,
+            payload: bytes::Bytes::from_static(&[0xaf, 0x01, 0x11]),
+        }
+    }
+
+    /// Packets arrive on one queue. `lead_ms` is how far audio timestamps sit
+    /// ahead of video. The pump sleeps only inside `admit`, so this clock is
+    /// the same wait the relay would take.
+    fn relay_with_audio_lead(lead_ms: u32) -> RelayRun {
+        const SPAN_MS: u32 = 5_000;
+        let t0 = Instant::now();
+        let mut pace = Pace::new(0);
+        pace.wall = t0;
+        let mut now = t0;
+        let mut need_keyframe = false;
+        let mut asked = false;
+        let mut frames = 0u64;
+        let mut keys = 0u64;
+        let mut asks = 0u64;
+        let mut audio = 0u64;
+        struct Arrived {
+            wall: u32,
+            audio_first: u8,
+            packet: MediaPacket,
+        }
+        let mut evs = Vec::new();
+        let mut ts = 33u32;
+        while ts <= SPAN_MS {
+            let key = ts / 2_000 != ts.saturating_sub(33) / 2_000;
+            evs.push(Arrived {
+                wall: ts,
+                audio_first: 1,
+                packet: video_tag(ts, key),
+            });
+            ts += 33;
+        }
+        let fed_video = evs.len() as u64;
+        let mut audio_ts = lead_ms;
+        let mut fed_audio = 0u64;
+        while audio_ts <= SPAN_MS + lead_ms {
+            let wall = audio_ts - lead_ms;
+            if wall <= SPAN_MS {
+                evs.push(Arrived {
+                    wall,
+                    audio_first: 0,
+                    packet: audio_tag(audio_ts),
+                });
+                fed_audio += 1;
+            }
+            audio_ts += 20;
+        }
+        evs.sort_by(|a, b| a.wall.cmp(&b.wall).then(a.audio_first.cmp(&b.audio_first)));
+        for ev in evs {
+            let arrival = t0 + Duration::from_millis(u64::from(ev.wall));
+            if arrival > now {
+                now = arrival;
+            }
+            let decision = admit(&mut pace, &ev.packet, now, need_keyframe, asked);
+            need_keyframe = decision.need_keyframe;
+            asked = decision.asked;
+            if decision.ask {
+                asks += 1;
+            }
+            if !decision.send {
+                continue;
+            }
+            now += decision.sleep;
+            if need_keyframe && starts_at_keyframe(&ev.packet) {
+                need_keyframe = false;
+                asked = false;
+            }
+            match ev.packet.kind {
+                MediaKind::Video if !crate::session::is_video_sequence(&ev.packet.payload) => {
+                    frames += 1;
+                    if crate::session::is_video_keyframe(&ev.packet.payload) {
+                        keys += 1;
+                    }
+                }
+                MediaKind::Audio if !crate::session::is_audio_sequence(&ev.packet.payload) => {
+                    audio += 1;
+                }
+                _ => {}
+            }
+        }
+        RelayRun {
+            frames,
+            keys,
+            asks,
+            audio,
+            pace_input: pace.input,
+            fed_video,
+            fed_audio,
+        }
+    }
+
+    fn assert_full_video(run: &RelayRun) {
+        assert!(
+            run.frames * 10 >= run.fed_video * 9,
+            "video thinned to {} of {} frames, {} keyframes, {} keyframe requests",
+            run.frames,
+            run.fed_video,
+            run.keys,
+            run.asks
+        );
+        assert!(
+            run.keys * 4 < run.frames,
+            "keyframes {} of {} frames",
+            run.keys,
+            run.frames
+        );
+        assert!(run.asks <= 1, "keyframe requests {} over 5s", run.asks);
+        assert_eq!(
+            run.pace_input, 0,
+            "audio moved the video pace to {}",
+            run.pace_input
+        );
+        assert!(
+            run.audio * 10 >= run.fed_audio * 9,
+            "audio thinned to {} of {}",
+            run.audio,
+            run.fed_audio
+        );
+    }
+
+    #[test]
+    fn audio_leading_by_1500ms_does_not_drop_video_to_keyframes() {
+        let run = relay_with_audio_lead(1_500);
+        assert_full_video(&run);
+    }
+
+    #[test]
+    fn a_modest_audio_offset_still_relays_every_video_frame() {
+        let run = relay_with_audio_lead(80);
+        assert_full_video(&run);
     }
 }
