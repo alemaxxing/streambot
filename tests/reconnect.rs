@@ -540,11 +540,17 @@ fn a_sink_that_stops_reading_hits_the_write_deadline() {
         bot.stderr()
     );
     proxy.stop();
-    let publish_status = publisher.wait_timeout(Duration::from_secs(20));
+    // The publish is 45s and the stall above already used part of it. Wait
+    // long enough for ffmpeg to exit on its own; a shorter wait kills it.
+    let publish_status = publisher.wait_timeout(Duration::from_secs(50));
     stop_bot(&mut bot);
     let _ = slow.wait_timeout(Duration::from_secs(15));
     let fast_status = fast.wait_timeout(Duration::from_secs(20));
-    let context = format!("streambot:\n{}", bot.stderr());
+    let context = format!(
+        "publish exit {publish_status}\npublish:\n{}\nstreambot:\n{}",
+        publisher.stderr(),
+        bot.stderr()
+    );
     assert!(publish_status.success(), "publish failed\n{context}");
     assert!(
         fast_status.success(),

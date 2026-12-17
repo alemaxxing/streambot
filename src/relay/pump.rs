@@ -157,28 +157,14 @@ where
     let mut buf = vec![0u8; 16 * 1024];
     let mut need_keyframe = false;
     let mut asked = false;
-    // Bytes of one RTMP message. A full socket window abandons a message that
-    // has not hit the wire and waits for a keyframe. No progress for
-    // `WRITE_STALL` (including a message that has not sent its first byte)
-    // reconnects. That bound is longer than the 8s pause-proxy test.
+    // Bytes of one RTMP message. The next packet is pulled only after this
+    // message is fully written, so a short socket pause sits in the 256-slot
+    // broadcast queue instead of cutting a chunk short. `Lagged` is the queue
+    // overflow. No write progress for `WRITE_STALL` (including a message that
+    // has not sent its first byte) reconnects. That bound is longer than the
+    // 8s pause-proxy test.
     let mut outgoing: Option<Outgoing> = None;
-    let mut stalled = false;
-    let mut wrote_key = false;
-    let mut held_key: Option<MediaPacket> = None;
     loop {
-        if outgoing.is_none() {
-            if let Some(key) = held_key.take() {
-                pace.cut_to(key.timestamp, Instant::now());
-                let packet = pace.stamp(key);
-                let mut bytes = super::publish::prelude_bytes(weak, &pace, &mut session)?;
-                bytes.extend(super::publish::encode_media(&mut session, &packet)?);
-                outgoing = Some(Outgoing::new(bytes));
-                wrote_key = true;
-                note_video_step(&mut video_step, last_video, &packet);
-                let _ = keep_timestamp(&mut last_video, &mut last_audio, &packet);
-                stats.note_video(&packet);
-            }
-        }
         let write_timeout = outgoing
             .as_ref()
             .map(|out| WRITE_STALL.saturating_sub(out.progress.elapsed()));
@@ -198,47 +184,15 @@ where
                 }
             }
             done = write_one(&writer, &mut outgoing, meter), if outgoing.is_some() => {
-                if done? {
-                    let was_key = wrote_key;
-                    wrote_key = false;
-                    if held_key.is_none() {
-                        stalled = false;
-                        if was_key {
-                            need_keyframe = false;
-                            asked = false;
-                        }
-                    }
-                }
+                done?;
             }
             _ = tokio::time::sleep(write_timeout.unwrap_or(WRITE_STALL)), if write_timeout.is_some() => {
                 return Err(PublishError::WriteTimeout);
             }
-            incoming = packets.recv() => {
+            incoming = packets.recv(), if outgoing.is_none() => {
                 match incoming {
                     Ok(packet) => {
-                        if stalled || outgoing.is_some() {
-                            if !stalled {
-                                note(dest, "socket stalled, waiting for a keyframe");
-                                stalled = true;
-                            }
-                            if starts_at_keyframe(&packet) {
-                                held_key = Some(packet);
-                            } else if !asked {
-                                ask_keyframe(weak);
-                                asked = true;
-                            }
-                            need_keyframe = true;
-                            continue;
-                        }
-                        // A backlog is not flushed. Video resumes on the next IDR and audio
-                        // older than that cut is dropped, then both continue at 1x.
-                        let decision = admit(
-                            &mut pace,
-                            &packet,
-                            Instant::now(),
-                            need_keyframe,
-                            asked,
-                        );
+                        let decision = admit(&pace, &packet, need_keyframe, asked);
                         need_keyframe = decision.need_keyframe;
                         asked = decision.asked;
                         if decision.ask {
@@ -247,11 +201,15 @@ where
                         if !decision.send {
                             continue;
                         }
-                        if !decision.sleep.is_zero() {
-                            tokio::time::sleep(decision.sleep).await;
-                        }
                         let mut writer = writer.lock().await;
                         if need_keyframe && starts_at_keyframe(&packet) {
+                            rebase_cut(
+                                &mut pace,
+                                packet.timestamp,
+                                Instant::now(),
+                                last_video,
+                                video_step,
+                            );
                             super::publish::send_prelude(&mut *writer, &mut session, weak, meter, &pace).await?;
                             need_keyframe = false;
                             asked = false;
@@ -263,22 +221,20 @@ where
                         }
                         stats.note_video(&packet);
                         queue_media(&mut outgoing, &mut session, &packet)?;
-                        // Finish a writable packet before the next one is read, or
-                        // that next packet is treated as a stall.
                         drive_now(&mut *writer, &mut outgoing, meter).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         note(dest, "dropping to the next keyframe");
                         ask_keyframe(weak);
                         match latest_keyframe(packets) {
-                            Some(key) if outgoing.is_some() => {
-                                held_key = Some(key);
-                                stalled = true;
-                                need_keyframe = true;
-                                asked = true;
-                            }
                             Some(key) => {
-                                pace.cut_to(key.timestamp, Instant::now());
+                                rebase_cut(
+                                    &mut pace,
+                                    key.timestamp,
+                                    Instant::now(),
+                                    last_video,
+                                    video_step,
+                                );
                                 let mut writer = writer.lock().await;
                                 super::publish::send_prelude(&mut *writer, &mut session, weak, meter, &pace).await?;
                                 let packet = pace.stamp(key);
@@ -286,13 +242,12 @@ where
                                 if keep_timestamp(&mut last_video, &mut last_audio, &packet) {
                                     stats.note_video(&packet);
                                     queue_media(&mut outgoing, &mut session, &packet)?;
-                                    wrote_key = true;
                                     drive_now(&mut *writer, &mut outgoing, meter).await?;
-                                    if outgoing.is_none() {
-                                        wrote_key = false;
-                                        need_keyframe = false;
-                                        asked = false;
-                                    }
+                                    need_keyframe = false;
+                                    asked = false;
+                                } else {
+                                    need_keyframe = true;
+                                    asked = true;
                                 }
                             }
                             None => {
@@ -324,7 +279,6 @@ where
                                 super::publish::write_all(&mut *writer, &buf.bytes[buf.pos..], meter).await?;
                             }
                         }
-                        wrote_key = false;
                         super::publish::send_prelude(&mut *writer, &mut session, weak, meter, &pace).await?;
                         let packet = pace.stamp(key);
                         note_video_step(&mut video_step, last_video, &packet);
@@ -334,8 +288,6 @@ where
                         }
                         need_keyframe = false;
                         asked = false;
-                        stalled = false;
-                        held_key = None;
                         outgoing = None;
                         note(dest, "resumed publish on a keyframe");
                     }
@@ -466,8 +418,9 @@ where
     }
 }
 
-/// Holds output to the media clock. A catch-up after a stall rebases instead of
-/// flushing several seconds of timestamps in one wall-clock second.
+/// Maps source timestamps onto the timestamps already sent to this destination.
+/// Live packets go out when they arrive. A lag cut, a reconnect, or a source
+/// gap rebases the mapping so the next timestamp stays monotonic.
 pub(super) struct Pace {
     wall: Instant,
     input: u32,
@@ -485,21 +438,6 @@ impl Pace {
 
     fn map(&self, ts: u32) -> u32 {
         self.output.saturating_add(ts.saturating_sub(self.input))
-    }
-
-    fn delay(&self, ts: u32, now: Instant) -> Duration {
-        let delta = u64::from(ts.saturating_sub(self.input));
-        let due = self.wall + Duration::from_millis(delta);
-        due.saturating_duration_since(now)
-    }
-
-    /// The packet's media time is more than 300ms behind the wall clock, so writing
-    /// it now would dump a backlog faster than real time.
-    fn behind(&self, ts: u32, now: Instant) -> bool {
-        let elapsed =
-            u32::try_from(now.saturating_duration_since(self.wall).as_millis()).unwrap_or(u32::MAX);
-        let media = ts.saturating_sub(self.input);
-        elapsed > media.saturating_add(300)
     }
 
     fn cut_to(&mut self, ts: u32, now: Instant) {
@@ -525,79 +463,57 @@ impl Pace {
     }
 }
 
+/// `cut_to` follows the wall clock. If this destination already sent a later
+/// timestamp (the source ran ahead of the wall), continue from that timestamp
+/// so the cut does not rewind the stream.
+fn rebase_cut(pace: &mut Pace, ts: u32, now: Instant, last_video: u32, step: u32) {
+    pace.cut_to(ts, now);
+    if last_video != u32::MAX && pace.map(ts) <= last_video {
+        pace.resume_at(ts, last_video, step, now);
+    }
+}
+
 struct Admit {
     send: bool,
     ask: bool,
     need_keyframe: bool,
     asked: bool,
-    sleep: Duration,
 }
 
-/// Decide whether this packet is written, dropped, or held to the media clock.
-/// Only a video packet sleeps or cuts `Pace`. Audio is written on that clock
-/// and cannot move it: a mic that leads the camera used to sleep or cut ahead
-/// of the next P-frame, which then looked late and was dropped.
-fn admit(
-    pace: &mut Pace,
-    packet: &MediaPacket,
-    now: Instant,
-    need_keyframe: bool,
-    asked: bool,
-) -> Admit {
+/// Drop packets from before the current timeline, and non-keyframes while this
+/// destination is waiting for an IDR. Audio does not move the timeline: a mic
+/// that leads the camera used to cut ahead of the next P-frame.
+fn admit(pace: &Pace, packet: &MediaPacket, need_keyframe: bool, asked: bool) -> Admit {
     if packet.timestamp < pace.input {
         return Admit {
             send: false,
             ask: false,
             need_keyframe,
             asked,
-            sleep: Duration::ZERO,
         };
     }
-    let late = pace.behind(packet.timestamp, now);
     let video_key = starts_at_keyframe(packet);
-    if (need_keyframe || late) && packet.kind == MediaKind::Video && !video_key {
+    if need_keyframe && packet.kind == MediaKind::Video && !video_key {
         return Admit {
             send: false,
             ask: !asked,
             need_keyframe: true,
             asked: true,
-            sleep: Duration::ZERO,
         };
     }
-    if (need_keyframe || late) && packet.kind == MediaKind::Audio {
+    if need_keyframe && packet.kind == MediaKind::Audio {
         return Admit {
             send: false,
             ask: false,
             need_keyframe,
             asked,
-            sleep: Duration::ZERO,
         };
     }
-    if packet.kind == MediaKind::Audio {
-        return Admit {
-            send: true,
-            ask: false,
-            need_keyframe,
-            asked,
-            sleep: Duration::ZERO,
-        };
-    }
-    if video_key && (need_keyframe || late) {
-        pace.cut_to(packet.timestamp, now);
-    }
-    let delay = pace.delay(packet.timestamp, now);
-    let sleep = if delay > Duration::from_secs(1) {
-        pace.cut_to(packet.timestamp, now);
-        Duration::ZERO
-    } else {
-        delay
-    };
     Admit {
         send: true,
         ask: false,
         need_keyframe,
         asked,
-        sleep,
     }
 }
 
@@ -766,26 +682,49 @@ fn starts_at_keyframe(packet: &MediaPacket) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use std::task::Waker;
+    use tokio::io::AsyncWriteExt;
+    use tokio::task::JoinHandle;
 
     #[test]
-    fn pace_stays_on_the_clock_and_a_cut_does_not_jump_ahead() {
+    fn a_cut_rebases_onto_elapsed_time_and_does_not_rewind() {
         let t0 = Instant::now();
         let mut pace = Pace::new(0);
         pace.wall = t0;
         assert_eq!(pace.map(1000), 1000);
-        assert_eq!(pace.delay(1000, t0), Duration::from_secs(1));
-        assert!(!pace.behind(1800, t0 + Duration::from_secs(2)));
-        assert!(pace.behind(100, t0 + Duration::from_secs(2)));
         pace.cut_to(8000, t0 + Duration::from_secs(2));
         assert_eq!(pace.map(8000), 2000);
-        assert_eq!(
-            pace.delay(8033, t0 + Duration::from_secs(2)),
-            Duration::from_millis(33)
-        );
-        assert!(!pace.behind(8033, t0 + Duration::from_secs(2)));
+        assert_eq!(pace.map(8033), 2033);
         pace.resume_at(0, 5000, 33, t0);
         assert_eq!(pace.map(0), 5033);
         assert_eq!(pace.map(1000), 6033);
+
+        let mut ahead = Pace::new(0);
+        ahead.wall = t0;
+        rebase_cut(&mut ahead, 9000, t0 + Duration::from_secs(1), 5000, 33);
+        assert_eq!(ahead.map(9000), 5033);
+        assert_eq!(ahead.map(9033), 5066);
+    }
+
+    #[test]
+    fn a_frame_is_forwarded_when_its_timestamp_is_off_the_wall_clock() {
+        let pace = Pace::new(0);
+        let late = admit(&pace, &video_tag(33, false), false, false);
+        assert!(late.send);
+        assert!(!late.need_keyframe);
+        let early = admit(&pace, &video_tag(2_000, false), false, false);
+        assert!(early.send);
+        assert_eq!(pace.input, 0);
+        let held = admit(&pace, &video_tag(66, false), true, false);
+        assert!(!held.send);
+        assert!(held.ask);
+        assert!(held.need_keyframe);
+        let key = admit(&pace, &video_tag(2_000, true), true, true);
+        assert!(key.send);
+        assert!(key.need_keyframe);
+        assert!(!key.ask);
     }
 
     #[tokio::test]
@@ -849,14 +788,11 @@ mod tests {
     }
 
     /// Packets arrive on one queue. `lead_ms` is how far audio timestamps sit
-    /// ahead of video. The pump sleeps only inside `admit`, so this clock is
-    /// the same wait the relay would take.
+    /// ahead of video. `admit` forwards on arrival, so audio leading the camera
+    /// cannot drop the next P-frame or move the video timeline.
     fn relay_with_audio_lead(lead_ms: u32) -> RelayRun {
         const SPAN_MS: u32 = 5_000;
-        let t0 = Instant::now();
-        let mut pace = Pace::new(0);
-        pace.wall = t0;
-        let mut now = t0;
+        let pace = Pace::new(0);
         let mut need_keyframe = false;
         let mut asked = false;
         let mut frames = 0u64;
@@ -896,11 +832,7 @@ mod tests {
         }
         evs.sort_by(|a, b| a.wall.cmp(&b.wall).then(a.audio_first.cmp(&b.audio_first)));
         for ev in evs {
-            let arrival = t0 + Duration::from_millis(u64::from(ev.wall));
-            if arrival > now {
-                now = arrival;
-            }
-            let decision = admit(&mut pace, &ev.packet, now, need_keyframe, asked);
+            let decision = admit(&pace, &ev.packet, need_keyframe, asked);
             need_keyframe = decision.need_keyframe;
             asked = decision.asked;
             if decision.ask {
@@ -909,7 +841,6 @@ mod tests {
             if !decision.send {
                 continue;
             }
-            now += decision.sleep;
             if need_keyframe && starts_at_keyframe(&ev.packet) {
                 need_keyframe = false;
                 asked = false;
@@ -977,5 +908,449 @@ mod tests {
     fn a_modest_audio_offset_still_relays_every_video_frame() {
         let run = relay_with_audio_lead(80);
         assert_full_video(&run);
+    }
+
+    #[derive(Clone, Debug)]
+    struct Seen {
+        ts: u32,
+        key: bool,
+    }
+
+    struct Gate {
+        pause: AtomicBool,
+        waker: StdMutex<Option<Waker>>,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                pause: AtomicBool::new(false),
+                waker: StdMutex::new(None),
+            })
+        }
+
+        fn pause(&self) {
+            self.pause.store(true, Ordering::Relaxed);
+        }
+
+        fn resume(&self) {
+            self.pause.store(false, Ordering::Relaxed);
+            if let Some(waker) = self.waker.lock().expect("gate").take() {
+                waker.wake();
+            }
+        }
+
+        fn park(&self, cx: &std::task::Context<'_>) {
+            *self.waker.lock().expect("gate") = Some(cx.waker().clone());
+        }
+    }
+
+    struct Gated<W> {
+        inner: W,
+        gate: Arc<Gate>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for Gated<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.gate.pause.load(Ordering::Relaxed) {
+                self.gate.park(cx);
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct Peer {
+        gate: Arc<Gate>,
+        video: Arc<StdMutex<Vec<Seen>>>,
+        error: Arc<StdMutex<Option<String>>>,
+        pump: JoinHandle<Result<(), PublishError>>,
+        server: JoinHandle<()>,
+    }
+
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            self.pump.abort();
+            self.server.abort();
+        }
+    }
+
+    fn test_destination() -> crate::model::Destination {
+        let url = crate::model::PublishUrl::parse("rtmp://127.0.0.1:1935/live").expect("url");
+        crate::model::Destination::try_new(
+            crate::model::DestId::cli(1),
+            "sink",
+            url,
+            crate::model::Secret::new("test-key"),
+            true,
+        )
+        .expect("dest")
+    }
+
+    async fn connect_peer(fanout: &Arc<Fanout>, first: MediaPacket) -> Peer {
+        let (mut client, server_sock) = tokio::io::duplex(64 * 1024);
+        let video = Arc::new(StdMutex::new(Vec::new()));
+        let error = Arc::new(StdMutex::new(None));
+        let server = tokio::spawn(run_sink(
+            server_sock,
+            Arc::clone(&video),
+            Arc::clone(&error),
+        ));
+        let dest = test_destination();
+        let opened = tokio::time::timeout(
+            Duration::from_secs(3),
+            super::super::publish::open_session(&mut client, &dest, None),
+        )
+        .await;
+        let (session, started) = match opened {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => panic!("open session: {err}; sink {:?}", error.lock().expect("err")),
+            Err(_) => panic!(
+                "open session timed out; sink {:?}",
+                error.lock().expect("err")
+            ),
+        };
+        let (reader, writer) = tokio::io::split(client);
+        let gate = Gate::new();
+        let writer = Gated {
+            inner: writer,
+            gate: Arc::clone(&gate),
+        };
+        let mut packets = fanout.subscribe();
+        let mut weak = Arc::downgrade(fanout);
+        let (source_tx, mut sources) = tokio::sync::watch::channel(Some(Arc::downgrade(fanout)));
+        let mut state = Phase::Connecting;
+        let pump = tokio::spawn(async move {
+            let _hold = source_tx;
+            pump(
+                reader,
+                writer,
+                session,
+                &dest,
+                &mut weak,
+                &mut packets,
+                &mut sources,
+                started,
+                None,
+                &mut state,
+                &None,
+                first,
+            )
+            .await
+        });
+        Peer {
+            gate,
+            video,
+            error,
+            pump,
+            server,
+        }
+    }
+
+    async fn run_sink(
+        mut sock: tokio::io::DuplexStream,
+        video: Arc<StdMutex<Vec<Seen>>>,
+        error: Arc<StdMutex<Option<String>>>,
+    ) {
+        if let Err(err) = sink_session(&mut sock, &video).await {
+            *error.lock().expect("err") = Some(err);
+        }
+    }
+
+    async fn sink_session(
+        sock: &mut tokio::io::DuplexStream,
+        video: &StdMutex<Vec<Seen>>,
+    ) -> Result<(), String> {
+        use kodecs_rtmp::handshake::PeerType;
+        use kodecs_rtmp::sessions::{ServerSession, ServerSessionAny, ServerSessionConfig};
+        let remaining = crate::rtmp::handshake(sock, PeerType::Server)
+            .await
+            .map_err(|err| err.to_string())?;
+        let started = Instant::now();
+        let (session, initial) =
+            ServerSession::new(ServerSessionConfig::new()).map_err(|err| err.to_string())?;
+        write_server(sock, initial).await?;
+        let mut session = ServerSessionAny::Started(session);
+        if !remaining.is_empty() {
+            session = pump_server(sock, session, started, &remaining, video).await?;
+        }
+        let mut buf = vec![0u8; 8 * 1024];
+        loop {
+            let n = sock.read(&mut buf).await.map_err(|err| err.to_string())?;
+            if n == 0 {
+                return Ok(());
+            }
+            session = pump_server(sock, session, started, &buf[..n], video).await?;
+        }
+    }
+
+    async fn pump_server(
+        sock: &mut tokio::io::DuplexStream,
+        session: kodecs_rtmp::sessions::ServerSessionAny,
+        started: Instant,
+        bytes: &[u8],
+        video: &StdMutex<Vec<Seen>>,
+    ) -> Result<kodecs_rtmp::sessions::ServerSessionAny, String> {
+        use kodecs_rtmp::sessions::ServerSessionResult;
+        let (mut session, results) = session
+            .handle_input(bytes, started.elapsed())
+            .map_err(|err| err.to_string())?;
+        for result in results {
+            match result {
+                ServerSessionResult::OutboundResponse(packet) => {
+                    sock.write_all(&packet.bytes)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                }
+                ServerSessionResult::RaisedEvent(event) => {
+                    session = on_server_event(sock, session, started, event, video).await?;
+                }
+                ServerSessionResult::UnhandleableMessageReceived(_) => {}
+            }
+        }
+        Ok(session)
+    }
+
+    async fn on_server_event(
+        sock: &mut tokio::io::DuplexStream,
+        session: kodecs_rtmp::sessions::ServerSessionAny,
+        started: Instant,
+        event: kodecs_rtmp::sessions::ServerSessionEvent,
+        video: &StdMutex<Vec<Seen>>,
+    ) -> Result<kodecs_rtmp::sessions::ServerSessionAny, String> {
+        use kodecs_rtmp::sessions::{ServerSessionAny, ServerSessionEvent};
+        let elapsed = started.elapsed();
+        let next = match (session, event) {
+            (
+                ServerSessionAny::ConnectRequested(session),
+                ServerSessionEvent::ConnectionRequested { .. },
+            ) => {
+                let (session, results) = session
+                    .accept_connect(elapsed)
+                    .map_err(|err| err.to_string())?;
+                write_server(sock, results).await?;
+                ServerSessionAny::Connected(session)
+            }
+            (
+                ServerSessionAny::PublishRequested(session),
+                ServerSessionEvent::PublishStreamRequested { .. },
+            ) => {
+                let (session, results) = session
+                    .accept_publish(elapsed)
+                    .map_err(|err| err.to_string())?;
+                write_server(sock, results).await?;
+                ServerSessionAny::Publishing(session)
+            }
+            (
+                session,
+                ServerSessionEvent::VideoDataReceived {
+                    data, timestamp, ..
+                },
+            ) => {
+                video.lock().expect("video").push(Seen {
+                    ts: timestamp.value,
+                    key: is_video_keyframe(&data),
+                });
+                session
+            }
+            (session, _) => session,
+        };
+        Ok(next)
+    }
+
+    async fn write_server(
+        sock: &mut tokio::io::DuplexStream,
+        results: Vec<kodecs_rtmp::sessions::ServerSessionResult>,
+    ) -> Result<(), String> {
+        use kodecs_rtmp::sessions::ServerSessionResult;
+        for result in results {
+            if let ServerSessionResult::OutboundResponse(packet) = result {
+                sock.write_all(&packet.bytes)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn wait_ts(peer: &mut Peer, ts: u32) {
+        wait_video(peer, |frames| frames.iter().any(|frame| frame.ts == ts)).await;
+    }
+
+    async fn wait_video(peer: &mut Peer, mut pred: impl FnMut(&[Seen]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if pred(&peer.video.lock().expect("video")) {
+                return;
+            }
+            if Instant::now() > deadline {
+                let err = peer.error.lock().expect("err").clone();
+                let frames = peer.video.lock().expect("video").clone();
+                panic!("timed out, frames {frames:?}, sink {err:?}");
+            }
+            tokio::select! {
+                result = &mut peer.pump => panic!("pump ended: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    }
+
+    fn assert_sink_ok(peer: &Peer) {
+        let err = peer.error.lock().expect("err").clone();
+        assert!(err.is_none(), "rtmp parse failed: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_short_socket_pause_does_not_drop_the_gop() {
+        let fanout = Fanout::new();
+        let mut peer = connect_peer(&fanout, video_tag(0, true)).await;
+        wait_ts(&mut peer, 0).await;
+        peer.gate.pause();
+        const N: u32 = 40;
+        for i in 1..=N {
+            fanout.push(video_tag(i * 33, false));
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let during = peer.video.lock().expect("video").len();
+        assert!(
+            during < N as usize,
+            "paused socket still took the burst ({during} frames)"
+        );
+        peer.gate.resume();
+        wait_ts(&mut peer, N * 33).await;
+        let frames = peer.video.lock().expect("video").clone();
+        assert_sink_ok(&peer);
+        let got: Vec<u32> = frames.iter().map(|frame| frame.ts).collect();
+        let want: Vec<u32> = (0..=N).map(|i| i * 33).collect();
+        assert_eq!(got, want, "brief pause dropped or reordered video");
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_drops_to_the_next_keyframe_without_blocking_the_other_sink() {
+        let fanout = Fanout::new();
+        let first = video_tag(0, true);
+        let mut slow = connect_peer(&fanout, first.clone()).await;
+        let mut fast = connect_peer(&fanout, first).await;
+        wait_ts(&mut slow, 0).await;
+        wait_ts(&mut fast, 0).await;
+        slow.gate.pause();
+        const N: u32 = 300;
+        for i in 1..=N {
+            let ts = i * 33;
+            fanout.push(video_tag(ts, i % 15 == 0));
+            wait_ts(&mut fast, ts).await;
+        }
+        let slow_during = slow.video.lock().expect("video").len();
+        assert!(
+            slow_during < 40,
+            "wedged sink kept consuming ({slow_during} frames)"
+        );
+        let fast_frames = fast.video.lock().expect("video").clone();
+        assert_sink_ok(&fast);
+        let fast_ts: Vec<u32> = fast_frames.iter().map(|frame| frame.ts).collect();
+        let want: Vec<u32> = (0..=N).map(|i| i * 33).collect();
+        assert_eq!(
+            fast_ts, want,
+            "fast sink missed frames while the other was wedged"
+        );
+        slow.gate.resume();
+        let resume = Instant::now();
+        loop {
+            let frames = slow.video.lock().expect("video").clone();
+            if frames.len() > slow_during
+                && frames
+                    .windows(2)
+                    .any(|pair| pair[1].ts > pair[0].ts.saturating_add(33))
+            {
+                assert_sink_ok(&slow);
+                let mut previous = None;
+                for frame in &frames {
+                    if let Some(earlier) = previous {
+                        assert!(
+                            frame.ts > earlier,
+                            "timestamp rewound {earlier} -> {}",
+                            frame.ts
+                        );
+                    }
+                    previous = Some(frame.ts);
+                }
+                let mut resumed_on_key = false;
+                for pair in frames.windows(2) {
+                    if pair[1].ts > pair[0].ts.saturating_add(33) {
+                        assert!(
+                            pair[1].key,
+                            "queue overflow resumed at ts {} on a non-keyframe",
+                            pair[1].ts
+                        );
+                        resumed_on_key = true;
+                    }
+                }
+                assert!(resumed_on_key, "wedged sink did not drop, got {frames:?}");
+                break;
+            }
+            if resume.elapsed() > Duration::from_secs(3) {
+                panic!("slow sink did not resume on a keyframe: {frames:?}");
+            }
+            tokio::select! {
+                result = &mut slow.pump => panic!("slow pump ended: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ingest_jitter_over_300ms_is_forwarded() {
+        let fanout = Fanout::new();
+        let mut peer = connect_peer(&fanout, video_tag(0, true)).await;
+        wait_ts(&mut peer, 0).await;
+        let started = Instant::now();
+        fanout.push(video_tag(700, false));
+        wait_ts(&mut peer, 700).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "a frame 700ms ahead of the wall clock was held for {:?}",
+            started.elapsed()
+        );
+
+        let fanout = Fanout::new();
+        let mut peer = connect_peer(&fanout, video_tag(0, true)).await;
+        wait_ts(&mut peer, 0).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        fanout.push(video_tag(33, false));
+        fanout.push(video_tag(66, false));
+        fanout.push(video_tag(99, false));
+        wait_ts(&mut peer, 99).await;
+        assert_sink_ok(&peer);
+        let got: Vec<u32> = peer
+            .video
+            .lock()
+            .expect("video")
+            .iter()
+            .map(|frame| frame.ts)
+            .collect();
+        assert_eq!(
+            got,
+            vec![0, 33, 66, 99],
+            "frames more than 300ms behind the wall clock were dropped"
+        );
     }
 }
