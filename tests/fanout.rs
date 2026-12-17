@@ -37,7 +37,7 @@ fn relays_ffmpeg_publish_to_a_local_sink() {
 }
 
 #[test]
-fn a_fast_publisher_is_not_forwarded_faster_than_realtime() {
+fn a_fast_publisher_is_forwarded_without_wall_clock_pacing() {
     let _guard = ffmpeg_lock();
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pace");
     fs::create_dir_all(&dir).unwrap();
@@ -52,30 +52,29 @@ fn a_fast_publisher_is_not_forwarded_faster_than_realtime() {
     let publish_url = format!("rtmp://127.0.0.1:{ingest}/live/cam");
     let mut publisher = spawn_fast_publisher(&dir, &publish_url, "8");
 
-    let started = Instant::now();
     wait_len(&dir.join("pace.flv"), 8_000, Duration::from_secs(10));
-    let mut pts = 0.0;
-    let mut wall = 0.0;
-    let ahead = wait_until(
-        || {
-            pts = last_video_pts(&dir.join("pace.flv"));
-            wall = started.elapsed().as_secs_f64();
-            pts > wall * 1.05 + 0.4
-        },
-        Duration::from_secs(3).saturating_sub(started.elapsed()),
+    let mark = Instant::now();
+    let pts0 = last_video_pts(&dir.join("pace.flv"));
+    let advanced = wait_until(
+        || last_video_pts(&dir.join("pace.flv")) > pts0 + 1.0,
+        Duration::from_secs(3),
     );
-    let _ = ahead;
+    let wall = mark.elapsed().as_secs_f64();
+    let pts1 = last_video_pts(&dir.join("pace.flv"));
     let context = format!(
-        "pts {pts:.3} wall {wall:.3}\nstreambot:\n{}\npublish:\n{}\nsink:\n{}",
+        "pts {pts0:.3} -> {pts1:.3} in {wall:.3}s\nstreambot:\n{}\npublish:\n{}\nsink:\n{}",
         bot.stderr(),
         publisher.stderr(),
         sink.stderr()
     );
     assert!(
-        !ahead && pts <= wall * 1.05 + 0.4,
-        "media time ran ahead of the wall clock\n{context}"
+        advanced,
+        "sink did not advance a second of media\n{context}"
     );
-    assert!(pts > 0.5, "sink got no video\n{context}");
+    assert!(
+        pts1 - pts0 > wall * 1.5,
+        "fast publish was held to the wall clock\n{context}"
+    );
     let _ = publisher.wait_timeout(Duration::from_secs(20));
     stop_bot(&mut bot);
     let _ = sink.wait_timeout(Duration::from_secs(15));
