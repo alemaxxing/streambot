@@ -185,6 +185,8 @@ pub(crate) struct AudioAssembler {
     encoder: Encoder,
     samples: u64,
     header_sent: bool,
+    /// False until the first video frame. Opus before that is not a clock.
+    clock_started: bool,
 }
 
 impl AudioAssembler {
@@ -198,6 +200,7 @@ impl AudioAssembler {
             encoder,
             samples: 0,
             header_sent: false,
+            clock_started: false,
         })
     }
 
@@ -205,8 +208,22 @@ impl AudioAssembler {
         audio_packet(0, true, &self.encoder.audio_specific_config())
     }
 
+    pub(crate) fn clock_started(&self) -> bool {
+        self.clock_started
+    }
+
+    /// The first video frame is the shared origin. Opus before this is dropped,
+    /// and the sample counter restarts at 0 so audio cannot lead the camera.
+    pub(crate) fn start_clock(&mut self) {
+        if self.clock_started {
+            return;
+        }
+        self.clock_started = true;
+        self.samples = 0;
+    }
+
     pub(crate) fn push(&mut self, packet: &[u8]) -> Vec<MediaPacket> {
-        if packet.is_empty() {
+        if packet.is_empty() || !self.clock_started {
             return Vec::new();
         }
         let decoded = self.decode(packet).or_else(|| {
@@ -560,6 +577,122 @@ mod tests {
         assert_eq!(raw.payload[0], 0xaf);
         assert_eq!(raw.payload[1], 1);
         assert!(!is_audio_sequence(&raw.payload));
+    }
+
+    /// Mono 20 ms Opus silence. The stereo decoder fails this packet, then the mono decoder accepts it.
+    const WARM_OPUS: &[u8] = &[8, 11, 230, 59, 35, 171, 96];
+
+    fn camera_idr() -> Vec<u8> {
+        let sps = [0x67, 0x42, 0x00, 0x1e, 0xaa];
+        let pps = [0x68, 0xce, 0x06, 0xe2];
+        let idr = [0x65, 0x88, 0x84];
+        let mut raw = vec![0, 0, 0, 1];
+        raw.extend_from_slice(&sps);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&pps);
+        raw.extend_from_slice(&[0, 0, 1]);
+        raw.extend_from_slice(&idr);
+        raw
+    }
+
+    fn camera_pframe() -> Vec<u8> {
+        vec![0, 0, 0, 1, 0x41, 0x9a, 0x00]
+    }
+
+    fn note_header(before_media: &mut bool, seen_media: &mut bool, packets: &[MediaPacket]) {
+        for packet in packets {
+            if is_audio_sequence(&packet.payload) {
+                if !*seen_media {
+                    *before_media = true;
+                }
+            } else if packet.kind == MediaKind::Audio {
+                *seen_media = true;
+            }
+        }
+    }
+
+    #[test]
+    fn audio_that_starts_before_video_shares_the_video_clock() {
+        let mut audio = AudioAssembler::new().unwrap();
+        let mut video = VideoAssembler::new();
+        let mut header_before_media = false;
+        let mut seen_media = false;
+        // 1.5s of mic audio before the camera's first frame. 20 ms Opus packets.
+        for _ in 0..(1_500 / 20) {
+            let packets = audio.push(WARM_OPUS);
+            note_header(&mut header_before_media, &mut seen_media, &packets);
+        }
+        let opened = video.push(&camera_idr(), 0, true);
+        let video_ts = opened
+            .iter()
+            .find(|packet| is_video_keyframe(&packet.payload))
+            .expect("keyframe")
+            .timestamp;
+        audio.start_clock();
+
+        let mut first_audio = None;
+        let mut fed = 0u32;
+        while fed < 6 && first_audio.is_none() {
+            fed += 1;
+            let packets = audio.push(WARM_OPUS);
+            for packet in &packets {
+                if !is_audio_sequence(&packet.payload) && first_audio.is_none() {
+                    first_audio = Some(packet.timestamp);
+                }
+            }
+            note_header(&mut header_before_media, &mut seen_media, &packets);
+        }
+        let first_audio = first_audio.expect("aac frame");
+        let origin_gap = first_audio.abs_diff(video_ts);
+        assert!(
+            origin_gap <= 50,
+            "audio timestamp {first_audio} and video timestamp {video_ts} differ by {origin_gap}ms"
+        );
+        assert!(
+            header_before_media,
+            "AAC sequence header follows an audio frame"
+        );
+
+        let mut last_audio = first_audio;
+        let mut last_video = video_ts;
+        let mut next_video = 33u32;
+        let mut anchor = None;
+        let mut max_gap = origin_gap;
+        // 1_500 Opus packets is 30s at 20 ms. `fed` is how many of those are in.
+        // An AAC tag is the start of a 21 ms frame and the encoder holds one
+        // frame, so the tag sits a few dozen milliseconds behind the video tag.
+        while fed < 1_500 {
+            fed += 1;
+            let fed_ms = fed * 20;
+            while next_video <= fed_ms && next_video <= 30_000 {
+                let frames = video.push(&camera_pframe(), next_video, false);
+                if let Some(frame) = frames.last() {
+                    last_video = frame.timestamp;
+                }
+                next_video = next_video.saturating_add(33);
+            }
+            let packets = audio.push(WARM_OPUS);
+            for packet in &packets {
+                if !is_audio_sequence(&packet.payload) {
+                    last_audio = packet.timestamp;
+                }
+            }
+            if fed_ms.is_multiple_of(1_000) {
+                let gap = last_audio.abs_diff(last_video);
+                max_gap = max_gap.max(gap);
+                match anchor {
+                    None => anchor = Some(gap),
+                    Some(start) => assert!(
+                        gap.abs_diff(start) <= 40,
+                        "gap moved from {start}ms at 1s to {gap}ms at {fed_ms}ms"
+                    ),
+                }
+            }
+        }
+        assert!(
+            max_gap <= 64,
+            "audio and video differ by {max_gap}ms over 30s (audio {last_audio}, video {last_video})"
+        );
     }
 
     #[test]

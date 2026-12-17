@@ -262,6 +262,13 @@ impl Session {
 
     /// Opus decode and AAC encode run on the blocking pool.
     async fn transcode_opus(&mut self, packet: &[u8]) -> Vec<crate::session::MediaPacket> {
+        if !self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.clock_started())
+        {
+            return Vec::new();
+        }
         let Some(mut audio) = self.audio.take() else {
             return Vec::new();
         };
@@ -326,7 +333,14 @@ impl Session {
                 }
                 let ms = (data.time.as_seconds() * 1000.0) as u32;
                 let packets = if codec == Codec::H264 {
-                    self.video.push(&data.data, ms, data.is_keyframe())
+                    let packets = self.video.push(&data.data, ms, data.is_keyframe());
+                    // The first picture starts the audio clock. Earlier mic packets are dropped.
+                    if !packets.is_empty() {
+                        if let Some(audio) = self.audio.as_mut() {
+                            audio.start_clock();
+                        }
+                    }
+                    packets
                 } else if codec == Codec::Opus {
                     self.transcode_opus(&data.data).await
                 } else {
