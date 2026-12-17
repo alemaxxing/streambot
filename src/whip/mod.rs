@@ -229,16 +229,15 @@ fn build_rtc() -> Rtc {
         .build(Instant::now())
 }
 
-/// Shared 720p profile, in bits per second. SDP google bitrates use kbps.
-const TARGET_VIDEO_BPS: u64 = 3_500_000;
-const TARGET_VIDEO_KBPS: u32 = (TARGET_VIDEO_BPS / 1000) as u32;
+/// H264 bitrate range written into the answer, in kbps.
+/// Start near the 720p target, cap at 3.5 Mbps, and leave a floor Chrome can
+/// actually reach on a congested uplink. Transport-cc stays in the answer so
+/// Chrome's delay controller sees real arrival times.
+const MAX_VIDEO_KBPS: u32 = 3_500;
+const START_VIDEO_KBPS: u32 = 3_000;
+const MIN_VIDEO_KBPS: u32 = 300;
+pub(super) const MIN_VIDEO_BPS: u64 = MIN_VIDEO_KBPS as u64 * 1_000;
 
-/// Chrome's delay controller treats ±50 ms of arrival jitter as a queue and
-/// pins the encoder near 30 kbps. REMB cannot raise that estimate: the sender
-/// uses min(GCC, REMB). `enable_bwe` estimates what we send, not what Chrome
-/// sends. Drop transport-cc from the answer so Chrome follows REMB, which we
-/// set from the measured receive rate. `x-google-*-bitrate` makes the H264
-/// encoder start at 3.5 Mbps instead of climbing up from that low estimate.
 fn answer_for_chrome(sdp: &str) -> String {
     let h264 = h264_payloads(sdp);
     let mut has_fmtp = Vec::new();
@@ -252,9 +251,6 @@ fn answer_for_chrome(sdp: &str) -> String {
     let mut out = String::with_capacity(sdp.len() + 128);
     for line in sdp.split_inclusive('\n') {
         let trimmed = line.trim();
-        if trimmed.contains("transport-cc") || trimmed.contains("transport-wide-cc") {
-            continue;
-        }
         if let Some(pt) = fmtp_pt(trimmed) {
             if h264.contains(&pt) && !trimmed.contains("x-google-start-bitrate=") {
                 let (body, nl) = split_newline(line);
@@ -268,9 +264,7 @@ fn answer_for_chrome(sdp: &str) -> String {
         if let Some(pt) = rtpmap_pt(trimmed) {
             if h264.contains(&pt) && !has_fmtp.contains(&pt) {
                 let nl = if line.contains('\r') { "\r\n" } else { "\n" };
-                out.push_str(&format!(
-                    "a=fmtp:{pt} x-google-start-bitrate={TARGET_VIDEO_KBPS};x-google-min-bitrate={TARGET_VIDEO_KBPS};x-google-max-bitrate={TARGET_VIDEO_KBPS}{nl}"
-                ));
+                out.push_str(&format!("a=fmtp:{pt} {}{nl}", google_bitrate_params()));
             }
         }
     }
@@ -319,10 +313,14 @@ fn split_newline(line: &str) -> (&str, &str) {
     }
 }
 
-fn google_bitrate_suffix() -> String {
+fn google_bitrate_params() -> String {
     format!(
-        ";x-google-start-bitrate={TARGET_VIDEO_KBPS};x-google-min-bitrate={TARGET_VIDEO_KBPS};x-google-max-bitrate={TARGET_VIDEO_KBPS}"
+        "x-google-start-bitrate={START_VIDEO_KBPS};x-google-min-bitrate={MIN_VIDEO_KBPS};x-google-max-bitrate={MAX_VIDEO_KBPS}"
     )
+}
+
+fn google_bitrate_suffix() -> String {
+    format!(";{}", google_bitrate_params())
 }
 
 #[cfg(test)]
@@ -488,17 +486,18 @@ mod tests {
     }
 
     #[test]
-    fn transport_cc_is_removed_and_rtx_stays() {
+    fn transport_cc_stays_and_rtx_stays() {
         let sdp = "a=rtpmap:102 H264/90000\r\na=rtcp-fb:102 transport-cc\r\na=rtcp-fb:102 nack\r\na=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=102\r\na=extmap:3 urn:ietf:params:rtp-hdrext:sdes:transport-wide-cc\r\n";
         let out = answer_for_chrome(sdp);
         assert!(out.contains("rtx/90000"));
         assert!(out.contains("apt=102"));
         assert!(out.contains("nack"));
-        assert!(!out.contains("transport-cc"));
-        assert!(!out.contains("transport-wide-cc"));
+        assert!(out.contains("a=rtcp-fb:102 transport-cc"));
+        assert!(out.contains("transport-wide-cc"));
         assert!(out.contains(
-            "a=fmtp:102 x-google-start-bitrate=3500;x-google-min-bitrate=3500;x-google-max-bitrate=3500"
+            "a=fmtp:102 x-google-start-bitrate=3000;x-google-min-bitrate=300;x-google-max-bitrate=3500"
         ));
+        assert!(!out.contains("x-google-min-bitrate=3500"));
         assert!(!out.contains("apt=102;x-google"));
     }
 
@@ -507,7 +506,7 @@ mod tests {
         let sdp = "a=rtpmap:102 H264/90000\r\na=fmtp:102 profile-level-id=42e01f;packetization-mode=1\r\na=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=102\r\n";
         let out = answer_for_chrome(sdp);
         assert!(out.contains(
-            "a=fmtp:102 profile-level-id=42e01f;packetization-mode=1;x-google-start-bitrate=3500;x-google-min-bitrate=3500;x-google-max-bitrate=3500\r\n"
+            "a=fmtp:102 profile-level-id=42e01f;packetization-mode=1;x-google-start-bitrate=3000;x-google-min-bitrate=300;x-google-max-bitrate=3500\r\n"
         ));
         assert!(out.contains("a=fmtp:103 apt=102\r\n"));
         assert!(!out.contains("apt=102;x-google"));

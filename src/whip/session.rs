@@ -1,9 +1,10 @@
 use super::candidates::Endpoint;
 use crate::flv::{metadata_packet, AudioAssembler, VideoAssembler};
-use crate::session::Fanout;
+use crate::session::{Fanout, MediaKind, MediaPacket};
 use crate::source::Claim;
 use crate::status::Board;
 use std::net::SocketAddr;
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use str0m::bwe::Bitrate;
@@ -17,7 +18,15 @@ use tokio::sync::{mpsc, watch};
 struct Inbound {
     source: SocketAddr,
     destination: SocketAddr,
+    /// `Instant` at `recv_from`, before this packet waits on the channel.
+    received_at: Instant,
     bytes: Vec<u8>,
+}
+
+enum AudioCmd {
+    /// First video frame. Opus before this is dropped.
+    Start,
+    Packet(Vec<u8>),
 }
 
 fn sock_for(endpoints: &[Endpoint], source: SocketAddr) -> &UdpSocket {
@@ -52,11 +61,16 @@ fn spawn_readers(
         tasks.push(crate::task::AbortOnDrop::spawn(async move {
             let mut buf = vec![0u8; 2048];
             while let Ok((n, source)) = sock.recv_from(&mut buf).await {
+                // TWCC uses this instant. A stamp after the channel hop, or
+                // after AAC encode, looks like queue delay to Chrome.
+                let received_at = Instant::now();
+                let bytes = buf[..n].to_vec();
                 if tx
                     .send(Inbound {
                         source,
                         destination,
-                        bytes: buf[..n].to_vec(),
+                        received_at,
+                        bytes,
                     })
                     .await
                     .is_err()
@@ -69,12 +83,62 @@ fn spawn_readers(
     (rx, tasks)
 }
 
+/// AAC encode off the RTC loop. The loop only enqueues and drains.
+struct AudioWorker {
+    tx: SyncSender<AudioCmd>,
+    rx: mpsc::Receiver<Vec<MediaPacket>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+fn spawn_audio_worker(audio: AudioAssembler) -> Result<AudioWorker, String> {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(32);
+    let (out_tx, out_rx) = mpsc::channel(32);
+    let thread = std::thread::Builder::new()
+        .name("whip-aac".into())
+        .spawn(move || audio_worker(audio, cmd_rx, out_tx))
+        .map_err(|err| format!("aac worker: {err}"))?;
+    Ok(AudioWorker {
+        tx: cmd_tx,
+        rx: out_rx,
+        thread,
+    })
+}
+
+fn audio_worker(
+    mut audio: AudioAssembler,
+    cmd_rx: std::sync::mpsc::Receiver<AudioCmd>,
+    out_tx: mpsc::Sender<Vec<MediaPacket>>,
+) {
+    while let Ok(cmd) = cmd_rx.recv() {
+        let packets = match cmd {
+            AudioCmd::Start => {
+                audio.start_clock();
+                Vec::new()
+            }
+            AudioCmd::Packet(packet) => {
+                if audio.clock_started() {
+                    audio.push(&packet)
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        if packets.is_empty() {
+            continue;
+        }
+        if out_tx.blocking_send(packets).is_err() {
+            break;
+        }
+    }
+}
+
 struct Session {
     rtc: Rtc,
     endpoints: Vec<Endpoint>,
     video_mid: Option<Mid>,
     video: VideoAssembler,
-    audio: Option<AudioAssembler>,
+    audio_tx: SyncSender<AudioCmd>,
+    audio_ready: bool,
     fanout: Arc<Fanout>,
     board: Arc<Board>,
     want_pli: bool,
@@ -102,12 +166,14 @@ pub(super) async fn drive(
 ) -> Result<(), String> {
     let notify = fanout.keyframe_notify();
     let (mut inbound, readers) = spawn_readers(&endpoints);
+    let mut audio_worker = spawn_audio_worker(AudioAssembler::new()?)?;
     let mut session = Session {
         rtc,
         endpoints,
         video_mid: None,
         video: VideoAssembler::new(),
-        audio: Some(AudioAssembler::new()?),
+        audio_tx: audio_worker.tx.clone(),
+        audio_ready: false,
         fanout,
         board,
         want_pli: true,
@@ -127,6 +193,9 @@ pub(super) async fn drive(
     let result = loop {
         if !session.rtc.is_alive() {
             break Ok(());
+        }
+        while let Ok(packets) = audio_worker.rx.try_recv() {
+            session.emit(packets);
         }
         session.note_rate();
         let timeout = match session.drain().await {
@@ -179,10 +248,11 @@ pub(super) async fn drive(
                     );
                     session.last_stun = Some((pkt.source, pkt.destination));
                 }
-                let now = Instant::now();
                 match Receive::new(Protocol::Udp, pkt.source, pkt.destination, &pkt.bytes) {
                     Ok(recv) => {
-                        if let Err(err) = session.rtc.handle_input(Input::Receive(now, recv)) {
+                        if let Err(err) =
+                            session.rtc.handle_input(Input::Receive(pkt.received_at, recv))
+                        {
                             break Err(err.to_string());
                         }
                     }
@@ -194,10 +264,18 @@ pub(super) async fn drive(
                     }
                 }
             }
+            Some(packets) = audio_worker.rx.recv() => {
+                session.emit(packets);
+            }
         }
     };
     drop(readers);
     drop(session.fanout);
+    drop(session.audio_tx);
+    let AudioWorker { tx, rx, thread } = audio_worker;
+    drop(tx);
+    drop(rx);
+    let _ = tokio::task::spawn_blocking(move || thread.join()).await;
     drop(claim);
     result
 }
@@ -241,7 +319,7 @@ impl Session {
                         eprintln!("streambot: whip send: {err}");
                     }
                 }
-                Output::Event(event) => self.on_event(event).await,
+                Output::Event(event) => self.on_event(event),
             }
         }
     }
@@ -260,38 +338,39 @@ impl Session {
         self.last_rate = Instant::now();
     }
 
-    /// Opus decode and AAC encode run on the blocking pool.
-    async fn transcode_opus(&mut self, packet: &[u8]) -> Vec<crate::session::MediaPacket> {
-        if !self
-            .audio
-            .as_ref()
-            .is_some_and(|audio| audio.clock_started())
-        {
-            return Vec::new();
-        }
-        let Some(mut audio) = self.audio.take() else {
-            return Vec::new();
-        };
-        let owned = packet.to_vec();
-        match tokio::task::spawn_blocking(move || {
-            let packets = audio.push(&owned);
-            (audio, packets)
-        })
-        .await
-        {
-            Ok((audio, packets)) => {
-                self.audio = Some(audio);
-                packets
+    fn emit(&mut self, packets: Vec<MediaPacket>) {
+        for packet in packets {
+            if packet.kind == MediaKind::Video {
+                self.board.note_video(packet.timestamp, &packet.payload);
             }
-            Err(_) => {
-                eprintln!("streambot: opus packet dropped");
-                self.audio = AudioAssembler::new().ok();
-                Vec::new()
-            }
+            self.fanout.push(packet);
         }
     }
 
-    async fn on_event(&mut self, event: Event) {
+    /// Queue the first video frame ahead of any Opus packet on the same channel.
+    fn start_audio_clock(&mut self) {
+        if self.audio_ready {
+            return;
+        }
+        if self.audio_tx.try_send(AudioCmd::Start).is_ok() {
+            self.audio_ready = true;
+        }
+    }
+
+    fn enqueue_opus(&mut self, packet: &[u8]) {
+        if !self.audio_ready || packet.is_empty() {
+            return;
+        }
+        if self
+            .audio_tx
+            .try_send(AudioCmd::Packet(packet.to_vec()))
+            .is_err()
+        {
+            eprintln!("streambot: opus packet dropped");
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
         match event {
             Event::MediaAdded(added) => {
                 if added.kind == RtcKind::Video {
@@ -336,13 +415,12 @@ impl Session {
                     let packets = self.video.push(&data.data, ms, data.is_keyframe());
                     // The first picture starts the audio clock. Earlier mic packets are dropped.
                     if !packets.is_empty() {
-                        if let Some(audio) = self.audio.as_mut() {
-                            audio.start_clock();
-                        }
+                        self.start_audio_clock();
                     }
                     packets
                 } else if codec == Codec::Opus {
-                    self.transcode_opus(&data.data).await
+                    self.enqueue_opus(&data.data);
+                    Vec::new()
                 } else {
                     Vec::new()
                 };
@@ -355,12 +433,7 @@ impl Session {
                         self.sized = true;
                     }
                 }
-                for packet in packets {
-                    if packet.kind == crate::session::MediaKind::Video {
-                        self.board.note_video(packet.timestamp, &packet.payload);
-                    }
-                    self.fanout.push(packet);
-                }
+                self.emit(packets);
             }
             Event::IceConnectionStateChange(state) => {
                 eprintln!("streambot: whip ice {state:?}");
@@ -383,9 +456,10 @@ impl Session {
     }
 }
 
-/// REMB is a ceiling Chrome treats as available bandwidth. The floor is the
-/// 3.5 Mbps target so a slow first sample cannot pull the encoder down.
-const REMB_FLOOR_BPS: u64 = super::TARGET_VIDEO_BPS;
+/// REMB is a ceiling. Chrome sends the minimum of its own estimate and REMB.
+/// The floor is low enough for a congested uplink to fall. The ceiling stays
+/// above the 3.5 Mbps target.
+const REMB_FLOOR_BPS: u64 = super::MIN_VIDEO_BPS;
 const REMB_CEILING_BPS: u64 = 4_000_000;
 
 fn clamp_remb(bps: u64) -> u64 {
@@ -414,9 +488,10 @@ mod tests {
     use super::clamp_remb;
 
     #[test]
-    fn remb_stays_at_the_target_bitrate() {
-        assert_eq!(clamp_remb(0), 3_500_000);
-        assert_eq!(clamp_remb(1_000_000), 3_500_000);
+    fn remb_floor_lets_the_estimate_fall() {
+        assert_eq!(clamp_remb(0), 300_000);
+        assert_eq!(clamp_remb(300_000), 300_000);
+        assert_eq!(clamp_remb(1_000_000), 1_000_000);
         assert_eq!(clamp_remb(3_500_000), 3_500_000);
         assert_eq!(clamp_remb(3_800_000), 3_800_000);
         assert_eq!(clamp_remb(8_000_000), 4_000_000);
