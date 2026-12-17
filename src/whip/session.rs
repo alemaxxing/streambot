@@ -1,11 +1,11 @@
 use super::candidates::Endpoint;
-use crate::flv::{metadata_packet, AudioAssembler, VideoAssembler};
+use crate::flv::{metadata_packet, AudioAssembler, RtpStamp, Timeline, VideoAssembler};
 use crate::session::Fanout;
 use crate::source::Claim;
 use crate::status::Board;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use str0m::bwe::Bitrate;
 use str0m::format::Codec;
 use str0m::media::{KeyframeRequestKind, MediaKind as RtcKind, Mid};
@@ -75,6 +75,7 @@ struct Session {
     video_mid: Option<Mid>,
     video: VideoAssembler,
     audio: Option<AudioAssembler>,
+    timeline: Timeline,
     fanout: Arc<Fanout>,
     board: Arc<Board>,
     want_pli: bool,
@@ -108,6 +109,7 @@ pub(super) async fn drive(
         video_mid: None,
         video: VideoAssembler::new(),
         audio: Some(AudioAssembler::new()?),
+        timeline: Timeline::new(),
         fanout,
         board,
         want_pli: true,
@@ -261,26 +263,23 @@ impl Session {
     }
 
     /// Opus decode and AAC encode run on the blocking pool.
-    async fn transcode_opus(&mut self, packet: &[u8]) -> Vec<crate::session::MediaPacket> {
-        if !self
-            .audio
-            .as_ref()
-            .is_some_and(|audio| audio.clock_started())
-        {
-            return Vec::new();
-        }
+    async fn run_audio(&mut self, job: AudioJob) -> Vec<crate::session::MediaPacket> {
         let Some(mut audio) = self.audio.take() else {
             return Vec::new();
         };
-        let owned = packet.to_vec();
+        let mut timeline = self.timeline.clone();
         match tokio::task::spawn_blocking(move || {
-            let packets = audio.push(&owned);
-            (audio, packets)
+            let packets = match job {
+                AudioJob::Packet(packet, stamp) => audio.push(&packet, stamp, &mut timeline),
+                AudioJob::Flush => audio.flush(&mut timeline),
+            };
+            (audio, timeline, packets)
         })
         .await
         {
-            Ok((audio, packets)) => {
+            Ok((audio, timeline, packets)) => {
                 self.audio = Some(audio);
+                self.timeline = timeline;
                 packets
             }
             Err(_) => {
@@ -331,18 +330,31 @@ impl Session {
                         );
                     }
                 }
-                let ms = (data.time.as_seconds() * 1000.0) as u32;
+                let stamp = rtp_stamp(&data);
                 let packets = if codec == Codec::H264 {
-                    let packets = self.video.push(&data.data, ms, data.is_keyframe());
-                    // The first picture starts the audio clock. Earlier mic packets are dropped.
-                    if !packets.is_empty() {
-                        if let Some(audio) = self.audio.as_mut() {
-                            audio.start_clock();
-                        }
+                    let mut packets = self.video.push_at(
+                        &data.data,
+                        stamp,
+                        data.is_keyframe(),
+                        &mut self.timeline,
+                    );
+                    if self.timeline.video_started()
+                        && self.audio.as_ref().is_some_and(|audio| audio.has_early())
+                    {
+                        packets.extend(self.run_audio(AudioJob::Flush).await);
                     }
                     packets
                 } else if codec == Codec::Opus {
-                    self.transcode_opus(&data.data).await
+                    if !self.timeline.video_started() {
+                        self.timeline.note_audio(&stamp);
+                        if let Some(audio) = self.audio.as_mut() {
+                            audio.hold(&data.data, stamp);
+                        }
+                        Vec::new()
+                    } else {
+                        self.run_audio(AudioJob::Packet(data.data.to_vec(), stamp))
+                            .await
+                    }
                 } else {
                     Vec::new()
                 };
@@ -390,6 +402,27 @@ const REMB_CEILING_BPS: u64 = 4_000_000;
 
 fn clamp_remb(bps: u64) -> u64 {
     bps.clamp(REMB_FLOOR_BPS, REMB_CEILING_BPS)
+}
+
+enum AudioJob {
+    Packet(Vec<u8>, RtpStamp),
+    Flush,
+}
+
+fn rtp_stamp(data: &str0m::media::MediaData) -> RtpStamp {
+    let sender = data.last_sender_info.as_ref().map(|info| {
+        let ntp_ms = match info.ntp_time.duration_since(UNIX_EPOCH) {
+            Ok(dur) => i64::try_from(dur.as_millis()).unwrap_or(i64::MAX),
+            Err(err) => -i64::try_from(err.duration().as_millis()).unwrap_or(i64::MAX),
+        };
+        (info.rtp_time.numer(), ntp_ms)
+    });
+    RtpStamp::new(
+        data.time.numer(),
+        data.time.denom(),
+        data.contiguous,
+        sender,
+    )
 }
 
 fn send_pli(rtc: &mut Rtc, mid: Mid) -> bool {
