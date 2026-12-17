@@ -75,6 +75,19 @@ pub(crate) fn is_video_keyframe(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] >> 4 == 1 && data[0] & 0x0f == 7 && data[1] == 1
 }
 
+/// Video this process cannot relay. Classic FLV AVC is codec id 7 with the
+/// enhanced-RTMP bit clear. Enhanced RTMP sets bit 7 (`isExHeader`) and then a
+/// FourCC such as `hvc1` or `av01`. v1 only forwards H.264/AVC.
+pub(crate) fn is_unsupported_video(data: &[u8]) -> bool {
+    let Some(&first) = data.first() else {
+        return false;
+    };
+    if first & 0x80 != 0 {
+        return true;
+    }
+    first & 0x0f != 7
+}
+
 /// Fanout for one ingest publish. Each destination subscribes on its own.
 pub(crate) struct Fanout {
     tx: broadcast::Sender<MediaPacket>,
@@ -174,6 +187,38 @@ mod tests {
         assert!(!is_video_keyframe(&[0x17, 0x00, 0x00, 0x00, 0x00]));
         assert!(!is_video_keyframe(&[0x27, 0x01, 0x00, 0x00, 0x00]));
         assert!(!is_video_keyframe(&[0xaf, 0x01, 0x11]));
+    }
+
+    fn enhanced(header: u8, fourcc: &[u8; 4]) -> Vec<u8> {
+        let mut tag = vec![header];
+        tag.extend_from_slice(fourcc);
+        tag
+    }
+
+    #[test]
+    fn enhanced_rtmp_hevc_and_av1_are_not_avc() {
+        // Keyframe (frame type 1) with isExHeader and coded-frames packet type 1.
+        let hevc_key = enhanced(0x91, b"hvc1");
+        let hevc_seq = enhanced(0x90, b"hev1");
+        let av1_key = enhanced(0x91, b"av01");
+        let av1_inter = enhanced(0xA1, b"av01");
+        for tag in [&hevc_key, &hevc_seq, &av1_key, &av1_inter] {
+            assert!(is_unsupported_video(tag), "{tag:?}");
+            assert!(!is_video_keyframe(tag), "{tag:?}");
+        }
+        // Legacy HEVC codec id 12, keyframe.
+        assert!(is_unsupported_video(&[0x1c, 0x01]));
+        assert!(!is_video_keyframe(&[0x1c, 0x01]));
+        // VP6.
+        assert!(is_unsupported_video(&[0x12]));
+        let avc_key = [0x17, 0x01, 0x00, 0x00, 0x00, 0x01];
+        let avc_seq = [0x17, 0x00, 0x00, 0x00, 0x00];
+        let avc_inter = [0x27, 0x01, 0x00, 0x00, 0x00];
+        assert!(!is_unsupported_video(&avc_key));
+        assert!(is_video_keyframe(&avc_key));
+        assert!(!is_unsupported_video(&avc_seq));
+        assert!(!is_unsupported_video(&avc_inter));
+        assert!(!is_unsupported_video(&[]));
     }
 
     #[test]

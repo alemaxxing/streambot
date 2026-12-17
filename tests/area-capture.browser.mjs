@@ -69,6 +69,7 @@ test("cropStream matches the chosen region", { timeout: 60000 }, async () => {
     await page.goto(origin, { waitUntil: "load" });
     const result = await page.evaluate(runInPage);
     assert.ok(result.areaFps >= 24, "area fps " + result.areaFps);
+    assert.ok(result.hiddenColors >= 2, "hidden colors " + result.hiddenColors);
     assert.equal(result.white.settings.width, 80, JSON.stringify(result.white));
     assert.equal(result.white.settings.height, 40, JSON.stringify(result.white));
     assert.equal(result.white.width, 80);
@@ -316,8 +317,69 @@ async function runInPage() {
   contained.video.remove();
   contained.stream.getTracks().forEach((track) => track.stop());
 
+  let hiddenColors = 0;
+  const hiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
+  Object.defineProperty(Document.prototype, "hidden", {
+    configurable: true,
+    get() {
+      return true;
+    },
+  });
+  try {
+    if (!document.hidden) throw new Error("could not mark the document hidden");
+    const canvas = document.createElement("canvas");
+    canvas.width = 32;
+    canvas.height = 32;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    let n = 0;
+    const paint = () => {
+      n = (n + 40) % 256;
+      ctx.fillStyle = "rgb(" + n + ",0,0)";
+      ctx.fillRect(0, 0, 32, 32);
+    };
+    paint();
+    const stream = canvas.captureStream(30);
+    const timer = setInterval(paint, 30);
+    const changing = new MediaStream([stream.getVideoTracks()[0]]);
+    const cropped = await cropStream(changing, null, { fps: 30 });
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = cropped;
+    video.style.cssText = "position:fixed;left:0;top:0;width:32px;height:32px";
+    document.body.appendChild(video);
+    await video.play();
+    const sample = document.createElement("canvas");
+    sample.width = 32;
+    sample.height = 32;
+    const sctx = sample.getContext("2d", { willReadFrequently: true });
+    const colors = new Set();
+    const start = performance.now();
+    while (performance.now() - start < 1000) {
+      await Promise.race([
+        new Promise((resolve) => {
+          if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => resolve());
+          else setTimeout(resolve, 50);
+        }),
+        new Promise((resolve) => setTimeout(resolve, 100)),
+      ]);
+      if (video.videoWidth >= 2) {
+        sctx.drawImage(video, 0, 0);
+        colors.add(sctx.getImageData(16, 16, 1, 1).data[0]);
+      }
+    }
+    hiddenColors = colors.size;
+    clearInterval(timer);
+    cropped.getTracks().forEach((track) => track.stop());
+    stream.getTracks().forEach((track) => track.stop());
+    video.remove();
+  } finally {
+    if (hiddenDesc) Object.defineProperty(Document.prototype, "hidden", hiddenDesc);
+  }
+
   return {
     areaFps,
+    hiddenColors,
     white,
     red,
     audioLiveAfterOutputStop,

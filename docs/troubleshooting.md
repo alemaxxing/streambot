@@ -13,7 +13,7 @@ The row states are:
 | stopped | The relay is paused. Click Resume next to Relay. |
 | disabled | The row is off. Click Enable on that row. |
 
-The status line says Idle when nothing is publishing. It says `Publishing · rtmp ·` or `Publishing · browser ·`, then a bitrate, while a source is up. Warnings are appended on that same line. The three warnings are `keyframe interval is over 4s`, `audio is not AAC`, and `audio sample rate is not 44.1 or 48 kHz`. They appear only while an RTMP publisher is connected. An interval of exactly 4 seconds does not warn. A browser source clears them.
+The status line says Idle when nothing is publishing. It says `Publishing · rtmp ·` or `Publishing · browser ·`, then a bitrate, while a source is up. Warnings are appended on that same line. The warnings are `keyframe interval is over 4s`, `audio is not AAC`, `audio sample rate is not 44.1 or 48 kHz`, and `v1 only supports H.264/AVC. Set the encoder to H.264/AVC`. They appear only while an RTMP publisher is connected. An interval of exactly 4 seconds does not warn. A browser source clears them.
 
 ## Bad stream key
 

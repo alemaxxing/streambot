@@ -77,7 +77,7 @@ Keep the license MIT OR Apache-2.0. `publish` in `Cargo.toml` stays false until 
 
 Do not add merged chat, recording, scenes or a compositor, video transcoding, analytics, or a hosted service.
 
-The recommended shared profile is H264, 1280x720, 30 fps, 3.5 Mbps CBR, a keyframe every 2 seconds, no B-frames, and AAC-LC stereo at 128 kbps and 48 kHz. The browser asks for 1280x720, 30 fps, and 3.5 Mbps. The dashboard warning strings are exactly `keyframe interval is over 4s`, `audio is not AAC`, and `audio sample rate is not 44.1 or 48 kHz`.
+The recommended shared profile is H264, 1280x720, 30 fps, 3.5 Mbps CBR, a keyframe every 2 seconds, no B-frames, and AAC-LC stereo at 128 kbps and 48 kHz. The browser asks for 1280x720, 30 fps, and 3.5 Mbps. The dashboard warning strings are exactly `keyframe interval is over 4s`, `audio is not AAC`, `audio sample rate is not 44.1 or 48 kHz`, and `v1 only supports H.264/AVC. Set the encoder to H.264/AVC`.
 
 ## What the binary reads
 

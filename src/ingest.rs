@@ -1,6 +1,6 @@
 use crate::model::Secret;
 use crate::rtmp;
-use crate::session::{is_video_keyframe, Fanout, MediaKind};
+use crate::session::{is_unsupported_video, is_video_keyframe, Fanout, MediaKind};
 use crate::source::{Claim, SourceKind, SourceSlot};
 use crate::status::Board;
 use crate::timeouts::{self, INGEST_PRE_PUBLISH_IDLE, INGEST_READ_IDLE};
@@ -341,12 +341,26 @@ impl Conn {
     }
 
     fn push(&mut self, kind: MediaKind, timestamp: RtmpTimestamp, payload: Bytes) {
+        if self.fanout.is_none() {
+            return;
+        }
+        let unsupported = kind == MediaKind::Video && is_unsupported_video(&payload);
+        if self.watch.observe(kind, timestamp.value, &payload) {
+            self.board.set_ingest_warnings(self.watch.messages());
+            if unsupported {
+                eprintln!("streambot: {NOT_AVC}");
+            }
+        }
+        if unsupported {
+            // Destinations only start on an AVC keyframe. Leaving this fan-out
+            // up makes them report a keyframe-interval error. Drop it. The
+            // claim stays, so the warning remains while this publisher is up.
+            self.fanout = None;
+            return;
+        }
         let Some(fanout) = &self.fanout else {
             return;
         };
-        if self.watch.observe(kind, timestamp.value, &payload) {
-            self.board.set_ingest_warnings(self.watch.messages());
-        }
         if kind == MediaKind::Video {
             self.board.note_video(timestamp.value, &payload);
         }
@@ -370,12 +384,16 @@ impl Conn {
     }
 }
 
-/// Platform rules for an RTMP passthrough. Warn only; the bytes are not rewritten.
+/// Shown on the dashboard and in the log when the publish is not H.264/AVC.
+const NOT_AVC: &str = "v1 only supports H.264/AVC. Set the encoder to H.264/AVC";
+
+/// Platform rules for an RTMP passthrough. Warn only; AVC bytes are not rewritten.
 struct PlatformWatch {
     last_key: Option<u32>,
     long_gop: bool,
     not_aac: bool,
     bad_rate: bool,
+    not_avc: bool,
 }
 
 impl PlatformWatch {
@@ -385,20 +403,25 @@ impl PlatformWatch {
             long_gop: false,
             not_aac: false,
             bad_rate: false,
+            not_avc: false,
         }
     }
 
     fn observe(&mut self, kind: MediaKind, timestamp: u32, payload: &[u8]) -> bool {
-        let before = (self.long_gop, self.not_aac, self.bad_rate);
+        let before = (self.long_gop, self.not_aac, self.bad_rate, self.not_avc);
         match kind {
             MediaKind::Video => self.note_video(timestamp, payload),
             MediaKind::Audio => self.note_audio(payload),
             MediaKind::Script => {}
         }
-        before != (self.long_gop, self.not_aac, self.bad_rate)
+        before != (self.long_gop, self.not_aac, self.bad_rate, self.not_avc)
     }
 
     fn note_video(&mut self, timestamp: u32, payload: &[u8]) {
+        if is_unsupported_video(payload) {
+            self.not_avc = true;
+            return;
+        }
         if !is_video_keyframe(payload) {
             return;
         }
@@ -431,6 +454,9 @@ impl PlatformWatch {
 
     fn messages(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.not_avc {
+            out.push(NOT_AVC.into());
+        }
         if self.long_gop {
             out.push("keyframe interval is over 4s".into());
         }
@@ -489,6 +515,35 @@ mod tests {
             aac.messages(),
             vec!["audio sample rate is not 44.1 or 48 kHz".to_string()]
         );
+    }
+
+    fn enhanced(header: u8, fourcc: &[u8; 4]) -> Vec<u8> {
+        let mut tag = vec![header];
+        tag.extend_from_slice(fourcc);
+        tag
+    }
+
+    #[test]
+    fn enhanced_rtmp_hevc_and_av1_ask_for_h264_and_skip_the_gop_warning() {
+        let mut watch = PlatformWatch::new();
+        let hevc_seq = enhanced(0x90, b"hvc1");
+        assert!(watch.observe(MediaKind::Video, 0, &hevc_seq));
+        assert_eq!(watch.messages(), vec![NOT_AVC.to_string()]);
+        // A later enhanced keyframe is not an AVC keyframe, so it must not
+        // turn into "keyframe interval is over 4s".
+        let hevc_key = enhanced(0x91, b"hvc1");
+        assert!(!watch.observe(MediaKind::Video, 8_000, &hevc_key));
+        assert_eq!(watch.messages(), vec![NOT_AVC.to_string()]);
+        assert!(!watch.messages().iter().any(|m| m.contains("keyframe")));
+
+        let mut av1 = PlatformWatch::new();
+        assert!(av1.observe(MediaKind::Video, 0, &enhanced(0x91, b"av01")));
+        assert_eq!(av1.messages(), vec![NOT_AVC.to_string()]);
+        assert!(!av1.observe(MediaKind::Video, 5_000, &enhanced(0xA1, b"av01")));
+
+        let mut avc = PlatformWatch::new();
+        assert!(!avc.observe(MediaKind::Video, 0, &video_key()));
+        assert!(avc.messages().is_empty());
     }
 
     #[tokio::test]
