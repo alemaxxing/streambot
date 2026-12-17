@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  captureClock,
   contentBox,
   evenSourceRect,
+  hiddenFrameDelayMs,
   mapPreviewPoint,
   mapPreviewRect,
   mapSourceRectToPreview,
@@ -160,4 +162,15 @@ test("regionForSourceSize keeps the same fraction when the source resizes", () =
     width: 640,
     height: 360,
   });
+});
+
+test("a hidden tab uses a timer at the target frame interval", () => {
+  assert.equal(captureClock(true, true), "timer");
+  assert.equal(captureClock(true, false), "timer");
+  assert.equal(captureClock(false, true), "video");
+  assert.equal(captureClock(false, false), "raf");
+  assert.equal(hiddenFrameDelayMs(30), 33);
+  assert.equal(hiddenFrameDelayMs(15), 67);
+  assert.equal(hiddenFrameDelayMs(0), 33);
+  assert.equal(hiddenFrameDelayMs(1), 1000);
 });

@@ -42,9 +42,9 @@ Both sources push the same fan-out. The relay does not grow a second path for th
 
 The relay does not transcode video. The H264 bitstream from OBS, ffmpeg, or the browser is what each destination receives. One encode serves every platform, and the CPU cost stays on the publisher. There is no flag that sets resolution, frame rate, bitrate, or B-frames.
 
-The browser page asks the capture device for an ideal of 1280x720 at 30 frames per second. It then sets the video sender minimum and maximum bitrate to 3500000 bits per second (3.5 Mbps). Screen and area capture ask the browser to keep the resolution. Camera capture asks it to keep the frame rate. If the browser rejects that sender update, the browser keeps its own bitrate. You set the OBS encode in OBS. This process does not rewrite it.
+The browser page asks the capture device for an ideal of 1280x720 at 30 frames per second. It then sets the video sender minimum and maximum bitrate to 3500000 bits per second (3.5 Mbps). Screen, area, and camera capture ask the browser to keep the resolution. If the browser rejects that sender update, the browser keeps its own bitrate. You set the OBS encode in OBS. This process does not rewrite it.
 
-An RTMP publisher is watched, not rewritten. While that source is connected, `GET /api/status` can list `keyframe interval is over 4s`, `audio is not AAC`, or `audio sample rate is not 44.1 or 48 kHz`. An interval of exactly 4 seconds does not warn. The tags are still forwarded. A browser source clears those warnings, because that path is not the RTMP watch.
+An RTMP publisher is watched, not rewritten. While that source is connected, `GET /api/status` can list `keyframe interval is over 4s`, `audio is not AAC`, `audio sample rate is not 44.1 or 48 kHz`, or `v1 only supports H.264/AVC. Set the encoder to H.264/AVC`. An interval of exactly 4 seconds does not warn. H.264/AVC tags are still forwarded. Enhanced RTMP and any other video codec are not relayed, and that codec warning is set instead of a keyframe-interval error. A browser source clears those warnings, because that path is not the RTMP watch.
 
 ## Browser audio becomes AAC
 
@@ -68,7 +68,7 @@ The browser session uses `str0m` as a recv-only, ice-lite peer. Crypto is `str0m
 
 Each destination subscribes to the fan-out and waits for a video keyframe before it sends media. A destination that falls behind drops to the next keyframe and asks the browser source for one when the source is a browser.
 
-A failed dial scrubs the stream key out of the error, records `backoff`, and waits. The first wait in a series is 1 second. Every later wait in that series is 2 seconds. A failure that happens while the destination is `live` starts the series again at 1 second. The relay keeps trying while the source fan-out is alive and the relay switch is on. DNS lookup gives up after 10 seconds. A destination write gives up after 5 seconds. Both become a backoff error.
+A failed dial scrubs the stream key out of the error, records `backoff`, and waits. The waits in one series are about 1s, 2s, 4s, 8s, 16s, 32s, and then 60s. Each wait is moved by up to a quarter so destinations do not retry together. A failure while the destination is `live` starts the series again at about 1 second. The relay keeps trying while the source fan-out is alive and the relay switch is on. DNS lookup gives up after 10 seconds. A destination write gives up after 5 seconds. Both become a backoff error.
 
 When the publisher disconnects, a live destination holds its RTMP session for up to 10 seconds. If a new source appears in that window, the destination continues from the next keyframe. If it does not, the publish ends without a backoff error.
 
