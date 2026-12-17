@@ -106,10 +106,11 @@ assert body["width"] == 1280 and body["height"] == 720, body
 answers = [line[len("ANSWER "):] for line in text if line.startswith("ANSWER ")]
 pinned = [
     line for line in answers
-    if "x-google-start-bitrate=3500" in line
-    and "x-google-min-bitrate=3500" in line
+    if "x-google-start-bitrate=3000" in line
+    and "x-google-min-bitrate=300" in line
     and "x-google-max-bitrate=3500" in line
 ]
+assert any("transport-cc" in line for line in answers), answers
 assert pinned, answers
 assert all("apt=" not in line for line in pinned), pinned
 print("sender settings ok", body)
