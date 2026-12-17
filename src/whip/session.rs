@@ -1,12 +1,12 @@
 use super::candidates::Endpoint;
-use crate::flv::{metadata_packet, AudioAssembler, VideoAssembler};
+use crate::flv::{metadata_packet, AudioAssembler, RtpStamp, Timeline, VideoAssembler};
 use crate::session::{Fanout, MediaKind, MediaPacket};
 use crate::source::Claim;
 use crate::status::Board;
 use std::net::SocketAddr;
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use str0m::bwe::Bitrate;
 use str0m::format::Codec;
 use str0m::media::{KeyframeRequestKind, MediaKind as RtcKind, Mid};
@@ -23,10 +23,16 @@ struct Inbound {
     bytes: Vec<u8>,
 }
 
-enum AudioCmd {
-    /// First video frame. Opus before this is dropped.
-    Start,
-    Packet(Vec<u8>),
+enum WorkCmd {
+    Video {
+        data: Vec<u8>,
+        stamp: RtpStamp,
+        key: bool,
+    },
+    Audio {
+        data: Vec<u8>,
+        stamp: RtpStamp,
+    },
 }
 
 fn sock_for(endpoints: &[Endpoint], source: SocketAddr) -> &UdpSocket {
@@ -83,19 +89,20 @@ fn spawn_readers(
     (rx, tasks)
 }
 
-/// AAC encode off the RTC loop. The loop only enqueues and drains.
+/// Video tags and AAC encode off the RTC loop, in arrival order.
+/// The loop only enqueues and drains. One thread owns the timeline.
 struct AudioWorker {
-    tx: SyncSender<AudioCmd>,
+    tx: SyncSender<WorkCmd>,
     rx: mpsc::Receiver<Vec<MediaPacket>>,
     thread: std::thread::JoinHandle<()>,
 }
 
 fn spawn_audio_worker(audio: AudioAssembler) -> Result<AudioWorker, String> {
-    let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(32);
-    let (out_tx, out_rx) = mpsc::channel(32);
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(128);
+    let (out_tx, out_rx) = mpsc::channel(128);
     let thread = std::thread::Builder::new()
         .name("whip-aac".into())
-        .spawn(move || audio_worker(audio, cmd_rx, out_tx))
+        .spawn(move || media_worker(audio, cmd_rx, out_tx))
         .map_err(|err| format!("aac worker: {err}"))?;
     Ok(AudioWorker {
         tx: cmd_tx,
@@ -104,25 +111,34 @@ fn spawn_audio_worker(audio: AudioAssembler) -> Result<AudioWorker, String> {
     })
 }
 
-fn audio_worker(
+fn media_worker(
     mut audio: AudioAssembler,
-    cmd_rx: std::sync::mpsc::Receiver<AudioCmd>,
+    cmd_rx: std::sync::mpsc::Receiver<WorkCmd>,
     out_tx: mpsc::Sender<Vec<MediaPacket>>,
 ) {
+    let mut video = VideoAssembler::new();
+    let mut timeline = Timeline::new();
+    let mut sized = false;
     while let Ok(cmd) = cmd_rx.recv() {
-        let packets = match cmd {
-            AudioCmd::Start => {
-                audio.start_clock();
-                Vec::new()
-            }
-            AudioCmd::Packet(packet) => {
-                if audio.clock_started() {
-                    audio.push(&packet)
-                } else {
-                    Vec::new()
+        let mut packets = match cmd {
+            WorkCmd::Video { data, stamp, key } => {
+                let mut packets = video.push_at(&data, stamp, key, &mut timeline);
+                if timeline.video_started() && audio.has_early() {
+                    packets.extend(audio.flush(&mut timeline));
                 }
+                packets
             }
+            WorkCmd::Audio { data, stamp } => audio.push(&data, stamp, &mut timeline),
         };
+        if !sized {
+            if let Some((width, height)) = video.dimensions() {
+                packets.insert(
+                    0,
+                    metadata_packet(Some(f64::from(width)), Some(f64::from(height))),
+                );
+                sized = true;
+            }
+        }
         if packets.is_empty() {
             continue;
         }
@@ -136,14 +152,11 @@ struct Session {
     rtc: Rtc,
     endpoints: Vec<Endpoint>,
     video_mid: Option<Mid>,
-    video: VideoAssembler,
-    audio_tx: SyncSender<AudioCmd>,
-    audio_ready: bool,
+    work_tx: SyncSender<WorkCmd>,
     fanout: Arc<Fanout>,
     board: Arc<Board>,
     want_pli: bool,
     last_pli: Instant,
-    sized: bool,
     video_bytes: u64,
     audio_bytes: u64,
     logged_video: bool,
@@ -171,14 +184,11 @@ pub(super) async fn drive(
         rtc,
         endpoints,
         video_mid: None,
-        video: VideoAssembler::new(),
-        audio_tx: audio_worker.tx.clone(),
-        audio_ready: false,
+        work_tx: audio_worker.tx.clone(),
         fanout,
         board,
         want_pli: true,
         last_pli: Instant::now() - Duration::from_secs(1),
-        sized: false,
         video_bytes: 0,
         audio_bytes: 0,
         logged_video: false,
@@ -271,7 +281,7 @@ pub(super) async fn drive(
     };
     drop(readers);
     drop(session.fanout);
-    drop(session.audio_tx);
+    drop(session.work_tx);
     let AudioWorker { tx, rx, thread } = audio_worker;
     drop(tx);
     drop(rx);
@@ -347,26 +357,10 @@ impl Session {
         }
     }
 
-    /// Queue the first video frame ahead of any Opus packet on the same channel.
-    fn start_audio_clock(&mut self) {
-        if self.audio_ready {
-            return;
-        }
-        if self.audio_tx.try_send(AudioCmd::Start).is_ok() {
-            self.audio_ready = true;
-        }
-    }
-
-    fn enqueue_opus(&mut self, packet: &[u8]) {
-        if !self.audio_ready || packet.is_empty() {
-            return;
-        }
-        if self
-            .audio_tx
-            .try_send(AudioCmd::Packet(packet.to_vec()))
-            .is_err()
-        {
-            eprintln!("streambot: opus packet dropped");
+    fn enqueue(&mut self, cmd: WorkCmd) {
+        if self.work_tx.try_send(cmd).is_err() {
+            eprintln!("streambot: whip media packet dropped");
+            self.want_pli = true;
         }
     }
 
@@ -410,30 +404,19 @@ impl Session {
                         );
                     }
                 }
-                let ms = (data.time.as_seconds() * 1000.0) as u32;
-                let packets = if codec == Codec::H264 {
-                    let packets = self.video.push(&data.data, ms, data.is_keyframe());
-                    // The first picture starts the audio clock. Earlier mic packets are dropped.
-                    if !packets.is_empty() {
-                        self.start_audio_clock();
-                    }
-                    packets
+                let stamp = rtp_stamp(&data);
+                if codec == Codec::H264 {
+                    self.enqueue(WorkCmd::Video {
+                        data: data.data.to_vec(),
+                        stamp,
+                        key: data.is_keyframe(),
+                    });
                 } else if codec == Codec::Opus {
-                    self.enqueue_opus(&data.data);
-                    Vec::new()
-                } else {
-                    Vec::new()
-                };
-                if !self.sized {
-                    if let Some((width, height)) = self.video.dimensions() {
-                        self.fanout.push(metadata_packet(
-                            Some(f64::from(width)),
-                            Some(f64::from(height)),
-                        ));
-                        self.sized = true;
-                    }
+                    self.enqueue(WorkCmd::Audio {
+                        data: data.data.to_vec(),
+                        stamp,
+                    });
                 }
-                self.emit(packets);
             }
             Event::IceConnectionStateChange(state) => {
                 eprintln!("streambot: whip ice {state:?}");
@@ -464,6 +447,22 @@ const REMB_CEILING_BPS: u64 = 4_000_000;
 
 fn clamp_remb(bps: u64) -> u64 {
     bps.clamp(REMB_FLOOR_BPS, REMB_CEILING_BPS)
+}
+
+fn rtp_stamp(data: &str0m::media::MediaData) -> RtpStamp {
+    let sender = data.last_sender_info.as_ref().map(|info| {
+        let ntp_ms = match info.ntp_time.duration_since(UNIX_EPOCH) {
+            Ok(dur) => i64::try_from(dur.as_millis()).unwrap_or(i64::MAX),
+            Err(err) => -i64::try_from(err.duration().as_millis()).unwrap_or(i64::MAX),
+        };
+        (info.rtp_time.numer(), ntp_ms)
+    });
+    RtpStamp::new(
+        data.time.numer(),
+        data.time.denom(),
+        data.contiguous,
+        sender,
+    )
 }
 
 fn send_pli(rtc: &mut Rtc, mid: Mid) -> bool {

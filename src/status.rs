@@ -668,12 +668,19 @@ mod tests {
         raw.extend_from_slice(&pps);
         raw.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
         let mut video = crate::flv::VideoAssembler::new();
-        for packet in video.push(&raw, 0, true) {
+        let mut timeline = crate::flv::Timeline::new();
+        for packet in video.push_at(
+            &raw,
+            crate::flv::RtpStamp::new(0, 90_000, true, None),
+            true,
+            &mut timeline,
+        ) {
             board.note_video(packet.timestamp, &packet.payload);
         }
         let inter = [0, 0, 0, 1, 0x41, 0x9a, 0x00];
-        for step in 1..45 {
-            for packet in video.push(&inter, step * 33, false) {
+        for step in 1u32..45 {
+            let stamp = crate::flv::RtpStamp::new(u64::from(step) * 33 * 90, 90_000, true, None);
+            for packet in video.push_at(&inter, stamp, false, &mut timeline) {
                 board.note_video(packet.timestamp, &packet.payload);
             }
         }

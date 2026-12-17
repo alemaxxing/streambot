@@ -2,6 +2,7 @@ use crate::session::{MediaKind, MediaPacket};
 use bytes::Bytes;
 use filmcraft_aac::{Encoder, EncoderConfig};
 use opus_decoder::OpusDecoder;
+use std::collections::VecDeque;
 
 const AAC_RATE: u32 = 48_000;
 const AAC_FRAME: u64 = 1024;
@@ -51,14 +52,232 @@ fn nalu_type(nalu: &[u8]) -> u8 {
     nalu.first().map(|b| b & 0x1f).unwrap_or(0)
 }
 
+const OPUS_RATE: u32 = 48_000;
+/// PLC for a hole this short. A longer hole is silence of the same length.
+const PLC_MAX_SAMPLES: usize = OPUS_RATE as usize / 10;
+/// Opus that arrives before the first picture. Four seconds at 20 ms.
+const EARLY_CAP: usize = 200;
+
+/// One depayloaded frame's RTP clock, plus the latest RTCP sender report.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RtpStamp {
+    rtp: u64,
+    rate: u32,
+    contiguous: bool,
+    sender_rtp: Option<u64>,
+    sender_ntp_ms: Option<i64>,
+}
+
+impl RtpStamp {
+    pub(crate) fn new(rtp: u64, rate: u32, contiguous: bool, sender: Option<(u64, i64)>) -> Self {
+        Self {
+            rtp,
+            rate,
+            contiguous,
+            sender_rtp: sender.map(|item| item.0),
+            sender_ntp_ms: sender.map(|item| item.1),
+        }
+    }
+
+    #[cfg(test)]
+    fn video_millis(ms: u32) -> Self {
+        Self::new(u64::from(ms).saturating_mul(90), 90_000, true, None)
+    }
+
+    #[cfg(test)]
+    fn audio_rtp(rtp: u64, sender: Option<(u64, i64)>) -> Self {
+        Self::new(rtp, OPUS_RATE, true, sender)
+    }
+}
+
+/// NTP instant mapped from one RTP clock by an RTCP sender report.
+#[derive(Clone, Copy, Debug)]
+struct SrFix {
+    rtp: u64,
+    ntp_ms: i64,
+}
+
+/// Shared capture timeline for the browser's audio and video.
+///
+/// Before both tracks have a sender report, video is RTP-relative and audio
+/// sample 0 sits on the first picture. After both reports exist, both tracks
+/// use one NTP origin. That origin is chosen so a late report cannot move a
+/// timestamp backwards.
+#[derive(Clone, Debug)]
+pub(crate) struct Timeline {
+    video_sr: Option<SrFix>,
+    audio_sr: Option<SrFix>,
+    synced: bool,
+    origin_ntp_ms: Option<i64>,
+    video_origin_rtp: Option<u64>,
+    video_rate: u32,
+    last_video_ms: u32,
+    last_video_rtp: Option<u64>,
+    video_started: bool,
+    fallback_audio_base: u32,
+    audio_emitted: bool,
+    last_audio_ms: u32,
+    audio_zero_rtp: Option<u64>,
+    audio_frame_sample: Option<u64>,
+}
+
+impl Timeline {
+    pub(crate) fn new() -> Self {
+        Self {
+            video_sr: None,
+            audio_sr: None,
+            synced: false,
+            origin_ntp_ms: None,
+            video_origin_rtp: None,
+            video_rate: 0,
+            last_video_ms: 0,
+            last_video_rtp: None,
+            video_started: false,
+            fallback_audio_base: 0,
+            audio_emitted: false,
+            last_audio_ms: 0,
+            audio_zero_rtp: None,
+            audio_frame_sample: None,
+        }
+    }
+
+    pub(crate) fn video_started(&self) -> bool {
+        self.video_started
+    }
+
+    pub(crate) fn note_audio(&mut self, stamp: &RtpStamp) {
+        self.note_sr(true, stamp);
+    }
+
+    fn note_sr(&mut self, audio: bool, stamp: &RtpStamp) {
+        let (Some(rtp), Some(ntp_ms)) = (stamp.sender_rtp, stamp.sender_ntp_ms) else {
+            return;
+        };
+        let slot = if audio {
+            &mut self.audio_sr
+        } else {
+            &mut self.video_sr
+        };
+        if slot.is_some_and(|sr| ntp_ms < sr.ntp_ms) {
+            return;
+        }
+        *slot = Some(SrFix { rtp, ntp_ms });
+        self.maybe_sync();
+    }
+
+    fn maybe_sync(&mut self) {
+        if self.synced || self.video_sr.is_none() || self.audio_sr.is_none() {
+            return;
+        }
+        let video_origin = self.video_sr.and_then(|sr| {
+            let rtp = self.last_video_rtp?;
+            if !self.video_started || self.video_rate == 0 {
+                return None;
+            }
+            Some(map_ntp(rtp, self.video_rate, sr) - i64::from(self.last_video_ms))
+        });
+        let audio_origin = self.audio_sr.and_then(|sr| {
+            if !self.audio_emitted {
+                return None;
+            }
+            let rtp = self
+                .audio_zero_rtp?
+                .saturating_add(self.audio_frame_sample?);
+            Some(map_ntp(rtp, OPUS_RATE, sr) - i64::from(self.last_audio_ms))
+        });
+        self.origin_ntp_ms = match (video_origin, audio_origin) {
+            (Some(video), Some(audio)) => Some(video.min(audio)),
+            (Some(video), None) => Some(video),
+            (None, Some(audio)) => Some(audio),
+            (None, None) => None,
+        };
+        self.synced = true;
+    }
+
+    fn stamp_video(&mut self, stamp: &RtpStamp) -> u32 {
+        self.note_sr(false, stamp);
+        let ms = if self.synced {
+            match self.video_sr {
+                Some(sr) if stamp.rate > 0 => {
+                    let ntp = map_ntp(stamp.rtp, stamp.rate, sr);
+                    let origin = *self.origin_ntp_ms.get_or_insert(ntp);
+                    ntp_to_flv(ntp, origin)
+                }
+                _ => self.fallback_video_ms(stamp),
+            }
+        } else {
+            self.fallback_video_ms(stamp)
+        };
+        let ms = if self.video_started && ms < self.last_video_ms {
+            self.last_video_ms
+        } else {
+            ms
+        };
+        if !self.video_started {
+            self.fallback_audio_base = ms;
+        }
+        self.video_started = true;
+        self.last_video_ms = ms;
+        self.last_video_rtp = Some(stamp.rtp);
+        if stamp.rate > 0 {
+            self.video_rate = stamp.rate;
+        }
+        ms
+    }
+
+    fn fallback_video_ms(&mut self, stamp: &RtpStamp) -> u32 {
+        let origin = *self.video_origin_rtp.get_or_insert(stamp.rtp);
+        let rate = u64::from(stamp.rate.max(1));
+        let delta = stamp.rtp.saturating_sub(origin);
+        u32::try_from(delta.saturating_mul(1000) / rate).unwrap_or(u32::MAX)
+    }
+
+    fn audio_base(&self, zero_rtp: u64) -> i64 {
+        if self.synced {
+            if let (Some(sr), Some(origin)) = (self.audio_sr, self.origin_ntp_ms) {
+                return map_ntp(zero_rtp, OPUS_RATE, sr) - origin;
+            }
+        }
+        i64::from(self.fallback_audio_base)
+    }
+
+    fn note_audio_frame(&mut self, ts: u32, zero_rtp: u64, sample: u64) {
+        self.audio_emitted = true;
+        self.last_audio_ms = ts;
+        self.audio_zero_rtp = Some(zero_rtp);
+        self.audio_frame_sample = Some(sample);
+    }
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn map_ntp(rtp: u64, rate: u32, sr: SrFix) -> i64 {
+    let rate = i64::from(rate.max(1));
+    let delta = rtp as i64 - sr.rtp as i64;
+    let ms = (i128::from(delta) * 1000) / i128::from(rate);
+    let ms = i64::try_from(ms).unwrap_or(if ms > 0 { i64::MAX } else { i64::MIN });
+    sr.ntp_ms.saturating_add(ms)
+}
+
+fn ntp_to_flv(ntp: i64, origin: i64) -> u32 {
+    let delta = ntp.saturating_sub(origin);
+    if delta <= 0 {
+        0
+    } else {
+        u32::try_from(delta).unwrap_or(u32::MAX)
+    }
+}
+
 /// H264 from the browser, turned into FLV AVC tags. Video bytes are not re-encoded.
 pub(crate) struct VideoAssembler {
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     config: Option<Bytes>,
     sent: Option<Bytes>,
-    origin_ms: Option<u32>,
-    last_ms: u32,
 }
 
 impl VideoAssembler {
@@ -68,16 +287,15 @@ impl VideoAssembler {
             pps: None,
             config: None,
             sent: None,
-            origin_ms: None,
-            last_ms: 0,
         }
     }
 
-    pub(crate) fn push(
+    pub(crate) fn push_at(
         &mut self,
         annexb: &[u8],
-        rtp_ms: u32,
+        stamp: RtpStamp,
         marked_key: bool,
+        timeline: &mut Timeline,
     ) -> Vec<MediaPacket> {
         let nalus = annexb_nalus(annexb);
         for nalu in &nalus {
@@ -105,7 +323,7 @@ impl VideoAssembler {
         if sample.is_empty() {
             return Vec::new();
         }
-        let ms = self.timestamp(rtp_ms);
+        let ms = timeline.stamp_video(&stamp);
         let mut packets = Vec::new();
         if let Some(config) = &self.config {
             if self.sent.as_ref() != Some(config) {
@@ -121,14 +339,6 @@ impl VideoAssembler {
 
     pub(crate) fn dimensions(&self) -> Option<(u32, u32)> {
         self.sps.as_deref().and_then(sps_dimensions)
-    }
-
-    fn timestamp(&mut self, rtp_ms: u32) -> u32 {
-        let origin = *self.origin_ms.get_or_insert(rtp_ms);
-        let ms = rtp_ms.wrapping_sub(origin);
-        let ms = if ms < self.last_ms { self.last_ms } else { ms };
-        self.last_ms = ms;
-        ms
     }
 }
 
@@ -183,10 +393,17 @@ pub(crate) struct AudioAssembler {
     decoder: OpusDecoder,
     channels: usize,
     encoder: Encoder,
-    samples: u64,
+    /// Samples already emitted as AAC frames. Timestamps are `base + emitted * 1000 / 48000`.
+    emitted: u64,
     header_sent: bool,
-    /// False until the first video frame. Opus before that is not a clock.
-    clock_started: bool,
+    zero_rtp: Option<u64>,
+    next_rtp: Option<u64>,
+    /// RTP ticks of the last decoded Opus frame. A sequence hole uses this length.
+    span: u64,
+    base_ms: i64,
+    holding: bool,
+    last_ts: Option<u32>,
+    early: VecDeque<(Vec<u8>, RtpStamp)>,
 }
 
 impl AudioAssembler {
@@ -198,9 +415,15 @@ impl AudioAssembler {
             decoder,
             channels: 2,
             encoder,
-            samples: 0,
+            emitted: 0,
             header_sent: false,
-            clock_started: false,
+            zero_rtp: None,
+            next_rtp: None,
+            span: 960,
+            base_ms: 0,
+            holding: false,
+            last_ts: None,
+            early: VecDeque::new(),
         })
     }
 
@@ -208,54 +431,225 @@ impl AudioAssembler {
         audio_packet(0, true, &self.encoder.audio_specific_config())
     }
 
-    pub(crate) fn clock_started(&self) -> bool {
-        self.clock_started
+    pub(crate) fn has_early(&self) -> bool {
+        !self.early.is_empty()
     }
 
-    /// The first video frame is the shared origin. Opus before this is dropped,
-    /// and the sample counter restarts at 0 so audio cannot lead the camera.
-    pub(crate) fn start_clock(&mut self) {
-        if self.clock_started {
+    /// Keep Opus that shows up before the first picture. The picture's capture
+    /// time, not its arrival, decides which of these packets are early.
+    pub(crate) fn hold(&mut self, packet: &[u8], stamp: RtpStamp) {
+        if packet.is_empty() {
             return;
         }
-        self.clock_started = true;
-        self.samples = 0;
+        if self.early.len() >= EARLY_CAP {
+            self.early.pop_front();
+        }
+        self.early.push_back((packet.to_vec(), stamp));
     }
 
-    pub(crate) fn push(&mut self, packet: &[u8]) -> Vec<MediaPacket> {
-        if packet.is_empty() || !self.clock_started {
+    pub(crate) fn flush(&mut self, timeline: &mut Timeline) -> Vec<MediaPacket> {
+        if !timeline.video_started() {
             return Vec::new();
         }
-        let decoded = self.decode(packet).or_else(|| {
-            if self.channels != 2 {
-                return None;
-            }
-            let Ok(decoder) = OpusDecoder::new(AAC_RATE, 1) else {
-                return None;
-            };
-            self.decoder = decoder;
-            self.channels = 1;
-            self.decode(packet)
-        });
-        let Some((left, right)) = decoded else {
+        let early = std::mem::take(&mut self.early);
+        if early.is_empty() || !timeline.synced {
             return Vec::new();
-        };
-        let aus = self.encoder.encode(&[&left, &right]);
+        }
         let mut packets = Vec::new();
-        if !self.header_sent && !aus.is_empty() {
-            packets.push(self.sequence_packet());
-            self.header_sent = true;
-        }
-        for au in aus {
-            let timestamp = u32::try_from(self.samples.saturating_mul(1000) / u64::from(AAC_RATE))
-                .unwrap_or(u32::MAX);
-            self.samples = self.samples.saturating_add(AAC_FRAME);
-            packets.push(audio_packet(timestamp, false, &au));
+        for (packet, stamp) in early {
+            packets.extend(self.push_one(&packet, &stamp, timeline));
         }
         packets
     }
 
+    pub(crate) fn push(
+        &mut self,
+        packet: &[u8],
+        stamp: RtpStamp,
+        timeline: &mut Timeline,
+    ) -> Vec<MediaPacket> {
+        if packet.is_empty() {
+            return Vec::new();
+        }
+        timeline.note_audio(&stamp);
+        if !timeline.video_started() {
+            self.hold(packet, stamp);
+            return Vec::new();
+        }
+        let mut packets = self.flush(timeline);
+        packets.extend(self.push_one(packet, &stamp, timeline));
+        packets
+    }
+
+    fn push_one(
+        &mut self,
+        packet: &[u8],
+        stamp: &RtpStamp,
+        timeline: &mut Timeline,
+    ) -> Vec<MediaPacket> {
+        timeline.note_audio(stamp);
+        if self.too_early(stamp, timeline) {
+            return Vec::new();
+        }
+        if self.zero_rtp.is_none() {
+            self.zero_rtp = Some(stamp.rtp);
+            self.next_rtp = Some(stamp.rtp);
+        }
+        if stamp.rtp < self.next_rtp.unwrap_or(0) {
+            return Vec::new();
+        }
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        if let Some(next) = self.next_rtp {
+            let gap = self.hole(stamp, next);
+            if gap > 0 {
+                let (gap_left, gap_right) = self.conceal(gap);
+                left = gap_left;
+                right = gap_right;
+            }
+        }
+        match self.decode(packet) {
+            Some((decoded_left, decoded_right)) => {
+                let samples = decoded_left.len() as u64;
+                if samples > 0 {
+                    self.span = samples;
+                }
+                left.extend(decoded_left);
+                right.extend(decoded_right);
+                self.next_rtp = Some(stamp.rtp.saturating_add(samples));
+            }
+            None => {
+                if stamp.rtp > self.next_rtp.unwrap_or(0) {
+                    self.next_rtp = Some(stamp.rtp);
+                }
+            }
+        }
+        self.emit_pcm(&left, &right, timeline)
+    }
+
+    /// RTP timestamp distance is the missing audio. A contiguous packet with a
+    /// sub-frame jitter is not a hole.
+    fn hole(&self, stamp: &RtpStamp, next: u64) -> usize {
+        let delta = stamp.rtp.saturating_sub(next);
+        if delta == 0 || (stamp.contiguous && delta < self.span / 2) {
+            return 0;
+        }
+        gap_samples(delta, stamp.rate)
+    }
+
+    fn too_early(&self, stamp: &RtpStamp, timeline: &Timeline) -> bool {
+        if !timeline.synced {
+            return false;
+        }
+        let Some(origin) = timeline.origin_ntp_ms else {
+            return false;
+        };
+        let Some(sr) = timeline.audio_sr else {
+            return false;
+        };
+        let ntp = map_ntp(stamp.rtp, OPUS_RATE, sr);
+        ntp + 20 < origin
+    }
+
+    fn conceal(&mut self, gap: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut left = Vec::with_capacity(gap.min(PLC_MAX_SAMPLES));
+        let mut right = Vec::with_capacity(gap.min(PLC_MAX_SAMPLES));
+        if gap <= PLC_MAX_SAMPLES {
+            while left.len() < gap {
+                let Some((plc_left, plc_right)) = self.decode_pcm(&[]) else {
+                    break;
+                };
+                if plc_left.is_empty() {
+                    break;
+                }
+                let room = gap - left.len();
+                let take = plc_left.len().min(room);
+                left.extend_from_slice(&plc_left[..take]);
+                right.extend_from_slice(&plc_right[..take.min(plc_right.len())]);
+                if right.len() < left.len() {
+                    right.resize(left.len(), 0.0);
+                }
+                if take < plc_left.len() {
+                    break;
+                }
+            }
+        }
+        if left.len() < gap {
+            left.resize(gap, 0.0);
+            right.resize(gap, 0.0);
+        }
+        (left, right)
+    }
+
+    fn emit_pcm(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        timeline: &mut Timeline,
+    ) -> Vec<MediaPacket> {
+        if left.is_empty() {
+            return Vec::new();
+        }
+        let aus = self.encoder.encode(&[left, right]);
+        let mut packets = Vec::new();
+        for au in aus {
+            let Some(ts) = self.frame_timestamp(timeline) else {
+                self.emitted = self.emitted.saturating_add(AAC_FRAME);
+                continue;
+            };
+            if !self.header_sent {
+                packets.push(self.sequence_packet());
+                self.header_sent = true;
+            }
+            let sample = self.emitted;
+            self.emitted = self.emitted.saturating_add(AAC_FRAME);
+            self.last_ts = Some(ts);
+            if let Some(zero) = self.zero_rtp {
+                timeline.note_audio_frame(ts, zero, sample);
+            }
+            packets.push(audio_packet(ts, false, &au));
+        }
+        packets
+    }
+
+    /// `samples * 1000 / 48000` from an NTP anchor. A sender report that would
+    /// step backwards keeps the previous slope instead.
+    fn frame_timestamp(&mut self, timeline: &Timeline) -> Option<u32> {
+        let zero = self.zero_rtp?;
+        let sample = self.emitted;
+        let desired = timeline.audio_base(zero);
+        let desired_ts = desired + sample_ms(sample);
+        if self.holding {
+            let held = self.base_ms + sample_ms(sample);
+            if desired_ts > held {
+                self.base_ms = desired;
+                self.holding = false;
+                return non_negative(desired_ts);
+            }
+            return non_negative(held);
+        }
+        if let Some(last) = self.last_ts {
+            if desired_ts <= i64::from(last) {
+                let ts = i64::from(last) + 1;
+                self.base_ms = ts - sample_ms(sample);
+                self.holding = true;
+                return non_negative(ts);
+            }
+        }
+        self.base_ms = desired;
+        non_negative(desired_ts)
+    }
+
     fn decode(&mut self, packet: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
+        if let Some(pcm) = self.decode_pcm(packet) {
+            return Some(pcm);
+        }
+        if self.channels != 2 || packet.is_empty() {
+            return None;
+        }
+        let decoder = OpusDecoder::new(AAC_RATE, 1).ok()?;
+        self.decoder = decoder;
+        self.channels = 1;
         self.decode_pcm(packet)
     }
 
@@ -278,6 +672,21 @@ impl AudioAssembler {
         }
         Some((left, right))
     }
+}
+
+fn sample_ms(sample: u64) -> i64 {
+    i64::try_from(sample.saturating_mul(1000) / u64::from(AAC_RATE)).unwrap_or(i64::MAX)
+}
+
+fn non_negative(ts: i64) -> Option<u32> {
+    u32::try_from(ts).ok()
+}
+
+fn gap_samples(delta_rtp: u64, rate: u32) -> usize {
+    if rate == 0 || rate == OPUS_RATE {
+        return delta_rtp as usize;
+    }
+    (delta_rtp as u128 * u128::from(OPUS_RATE) / u128::from(rate)) as usize
 }
 
 fn audio_packet(timestamp: u32, sequence: bool, body: &[u8]) -> MediaPacket {
@@ -508,14 +917,15 @@ mod tests {
         raw.extend_from_slice(&[0, 0, 1]);
         raw.extend_from_slice(&idr);
         let mut video = VideoAssembler::new();
-        let packets = video.push(&raw, 90, false);
+        let mut timeline = Timeline::new();
+        let packets = video.push_at(&raw, RtpStamp::video_millis(90), false, &mut timeline);
         assert!(packets.len() >= 2);
         assert!(is_video_sequence(&packets[0].payload));
         let frame = packets.last().unwrap();
         assert!(is_video_keyframe(&frame.payload));
         assert_eq!(frame.timestamp, 0);
         let inter = [0, 0, 0, 1, 0x41, 0x9a, 0x00];
-        let later = video.push(&inter, 180, false);
+        let later = video.push_at(&inter, RtpStamp::video_millis(180), false, &mut timeline);
         assert_eq!(later.len(), 1);
         assert!(!is_video_keyframe(&later[0].payload));
         assert_eq!(later[0].payload[0], 0x27);
@@ -524,7 +934,7 @@ mod tests {
         wider.extend_from_slice(&pps);
         wider.extend_from_slice(&[0, 0, 1]);
         wider.extend_from_slice(&idr);
-        let changed = video.push(&wider, 270, true);
+        let changed = video.push_at(&wider, RtpStamp::video_millis(270), true, &mut timeline);
         assert!(
             changed
                 .iter()
@@ -551,7 +961,8 @@ mod tests {
         raw.extend_from_slice(&[0, 0, 0, 1]);
         raw.extend_from_slice(&idr);
         let mut video = VideoAssembler::new();
-        let packets = video.push(&raw, 0, true);
+        let mut timeline = Timeline::new();
+        let packets = video.push_at(&raw, RtpStamp::video_millis(0), true, &mut timeline);
         let header = packets
             .iter()
             .find(|packet| is_video_sequence(&packet.payload))
@@ -611,34 +1022,70 @@ mod tests {
         }
     }
 
+    fn opus_span() -> u64 {
+        let mut dec = OpusDecoder::new(AAC_RATE, 1).unwrap();
+        let mut pcm = vec![0f32; 5760];
+        let samples = dec.decode_float(WARM_OPUS, &mut pcm, false).unwrap();
+        samples as u64
+    }
+
+    fn audio_timestamps(packets: &[MediaPacket]) -> Vec<u32> {
+        packets
+            .iter()
+            .filter(|packet| packet.kind == MediaKind::Audio && !is_audio_sequence(&packet.payload))
+            .map(|packet| packet.timestamp)
+            .collect()
+    }
+
+    fn open_picture(video: &mut VideoAssembler, timeline: &mut Timeline, rtp_ms: u32) -> u32 {
+        let frames = if rtp_ms == 0 {
+            video.push_at(&camera_idr(), RtpStamp::video_millis(0), true, timeline)
+        } else {
+            video.push_at(
+                &camera_pframe(),
+                RtpStamp::video_millis(rtp_ms),
+                false,
+                timeline,
+            )
+        };
+        frames
+            .iter()
+            .rfind(|packet| !is_video_sequence(&packet.payload))
+            .expect("picture")
+            .timestamp
+    }
+
     #[test]
     fn audio_that_starts_before_video_shares_the_video_clock() {
         let mut audio = AudioAssembler::new().unwrap();
         let mut video = VideoAssembler::new();
+        let mut timeline = Timeline::new();
         let mut header_before_media = false;
         let mut seen_media = false;
+        let span = opus_span();
+        let mut rtp = 0u64;
         // 1.5s of mic audio before the camera's first frame. 20 ms Opus packets.
         for _ in 0..(1_500 / 20) {
-            let packets = audio.push(WARM_OPUS);
+            let packets = audio.push(WARM_OPUS, RtpStamp::audio_rtp(rtp, None), &mut timeline);
+            rtp += span;
+            assert!(packets.is_empty());
             note_header(&mut header_before_media, &mut seen_media, &packets);
         }
-        let opened = video.push(&camera_idr(), 0, true);
-        let video_ts = opened
-            .iter()
-            .find(|packet| is_video_keyframe(&packet.payload))
-            .expect("keyframe")
-            .timestamp;
-        audio.start_clock();
+        let video_ts = open_picture(&mut video, &mut timeline, 0);
+        let dropped = audio.flush(&mut timeline);
+        assert!(
+            dropped.is_empty(),
+            "audio that arrived before the picture is not a head start"
+        );
 
         let mut first_audio = None;
         let mut fed = 0u32;
         while fed < 6 && first_audio.is_none() {
             fed += 1;
-            let packets = audio.push(WARM_OPUS);
-            for packet in &packets {
-                if !is_audio_sequence(&packet.payload) && first_audio.is_none() {
-                    first_audio = Some(packet.timestamp);
-                }
+            let packets = audio.push(WARM_OPUS, RtpStamp::audio_rtp(rtp, None), &mut timeline);
+            rtp += span;
+            for ts in audio_timestamps(&packets) {
+                first_audio.get_or_insert(ts);
             }
             note_header(&mut header_before_media, &mut seen_media, &packets);
         }
@@ -665,17 +1112,13 @@ mod tests {
             fed += 1;
             let fed_ms = fed * 20;
             while next_video <= fed_ms && next_video <= 30_000 {
-                let frames = video.push(&camera_pframe(), next_video, false);
-                if let Some(frame) = frames.last() {
-                    last_video = frame.timestamp;
-                }
+                last_video = open_picture(&mut video, &mut timeline, next_video);
                 next_video = next_video.saturating_add(33);
             }
-            let packets = audio.push(WARM_OPUS);
-            for packet in &packets {
-                if !is_audio_sequence(&packet.payload) {
-                    last_audio = packet.timestamp;
-                }
+            let packets = audio.push(WARM_OPUS, RtpStamp::audio_rtp(rtp, None), &mut timeline);
+            rtp += span;
+            if let Some(ts) = audio_timestamps(&packets).last().copied() {
+                last_audio = ts;
             }
             if fed_ms.is_multiple_of(1_000) {
                 let gap = last_audio.abs_diff(last_video);
@@ -693,6 +1136,227 @@ mod tests {
             max_gap <= 64,
             "audio and video differ by {max_gap}ms over 30s (audio {last_audio}, video {last_video})"
         );
+    }
+
+    /// `minutes` of 20 ms Opus. `lossy` drops a 5-packet burst about every
+    /// two seconds, a bit over 5% of the packets. The first packet is kept,
+    /// so the run has a shared RTP origin.
+    fn drive_opus(lossy: bool, minutes: u32) -> Vec<u32> {
+        let mut audio = AudioAssembler::new().unwrap();
+        let mut video = VideoAssembler::new();
+        let mut timeline = Timeline::new();
+        let _ = open_picture(&mut video, &mut timeline, 0);
+        let span = opus_span();
+        let mut rtp = 0u64;
+        let mut stamps = Vec::new();
+        let packets = minutes * 60 * 50;
+        for index in 0..packets {
+            let drop = lossy && index > 0 && index % 97 < 5;
+            if !drop {
+                let pushed = audio.push(WARM_OPUS, RtpStamp::audio_rtp(rtp, None), &mut timeline);
+                stamps.extend(audio_timestamps(&pushed));
+            }
+            rtp += span;
+        }
+        stamps
+    }
+
+    #[test]
+    fn opus_loss_does_not_pull_the_aac_timeline_early() {
+        let clean = drive_opus(false, 3);
+        let lossy = drive_opus(true, 3);
+        assert!(!clean.is_empty() && !lossy.is_empty());
+        let mut previous = 0u32;
+        for ts in &lossy {
+            assert!(*ts >= previous, "timestamp went backwards to {ts}");
+            previous = *ts;
+        }
+        let clean_last = *clean.last().unwrap();
+        let lossy_last = *lossy.last().unwrap();
+        let drift = clean_last.abs_diff(lossy_last);
+        assert!(
+            drift <= 22,
+            "5% loss moved the 3 minute timestamp from {clean_last} to {lossy_last}"
+        );
+        // 9000 packets of 20 ms is 180s. The encoder holds one AAC frame.
+        let elapsed = 3 * 60 * 1000;
+        assert!(
+            clean_last + 80 >= elapsed && lossy_last + 80 >= elapsed,
+            "timeline stopped early at clean {clean_last} lossy {lossy_last}"
+        );
+        for second in 1..=180 {
+            let mark = second * 1000;
+            let clean_at = clean.iter().rfind(|ts| **ts <= mark).copied();
+            let lossy_at = lossy.iter().rfind(|ts| **ts <= mark).copied();
+            if let (Some(clean_at), Some(lossy_at)) = (clean_at, lossy_at) {
+                assert!(
+                    clean_at.abs_diff(lossy_at) <= 22,
+                    "drift {clean_at} vs {lossy_at} at {mark}ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sender_reports_align_different_rtp_epochs() {
+        let mut audio = AudioAssembler::new().unwrap();
+        let mut video = VideoAssembler::new();
+        let mut timeline = Timeline::new();
+        let span = opus_span();
+        // Unrelated RTP epochs, one NTP clock. Video rtp 9_000_000 and audio
+        // rtp 50_000_000 are the same capture instant.
+        let ntp0 = 1_700_000_000_000i64;
+        let video_epoch = 9_000_000u64;
+        let audio_epoch = 50_000_000u64;
+        let video_sr = (video_epoch, ntp0);
+        let audio_sr = (audio_epoch, ntp0);
+        // One second of audio arrives before the keyframe (encode delay).
+        for index in 0..50 {
+            let rtp = audio_epoch + index * span;
+            let packets = audio.push(
+                WARM_OPUS,
+                RtpStamp::audio_rtp(rtp, Some(audio_sr)),
+                &mut timeline,
+            );
+            assert!(packets.is_empty());
+        }
+        let reported = video.push_at(
+            &camera_idr(),
+            RtpStamp::new(video_epoch, 90_000, true, Some(video_sr)),
+            true,
+            &mut timeline,
+        );
+        let video_ts = reported
+            .iter()
+            .rfind(|packet| is_video_keyframe(&packet.payload))
+            .expect("keyframe")
+            .timestamp;
+        let flushed = audio.flush(&mut timeline);
+        let audio_ts = audio_timestamps(&flushed);
+        let first_audio = audio_ts.first().copied().expect("aligned audio");
+        let origin_gap = first_audio.abs_diff(video_ts);
+        assert!(
+            origin_gap <= 50,
+            "arrival was 1s early but timestamps differ by {origin_gap}ms (audio {first_audio}, video {video_ts})"
+        );
+        let mut last_audio = *audio_ts.last().unwrap();
+        let mut previous_audio = 0u32;
+        for ts in &audio_ts {
+            assert!(*ts >= previous_audio);
+            previous_audio = *ts;
+        }
+        let mut last_video = video_ts;
+        let mut previous_video = video_ts;
+        // The held second is already flushed. Continue both clocks from 1s.
+        for step in 50..150 {
+            let rtp = video_epoch + step * span * 90 / 48;
+            let frame = video.push_at(
+                &camera_pframe(),
+                RtpStamp::new(rtp, 90_000, true, Some(video_sr)),
+                false,
+                &mut timeline,
+            );
+            let ts = frame.last().expect("frame").timestamp;
+            assert!(ts >= previous_video, "video went backwards to {ts}");
+            previous_video = ts;
+            last_video = ts;
+            let packets = audio.push(
+                WARM_OPUS,
+                RtpStamp::audio_rtp(audio_epoch + step * span, Some(audio_sr)),
+                &mut timeline,
+            );
+            for ts in audio_timestamps(&packets) {
+                assert!(ts >= previous_audio, "audio went backwards to {ts}");
+                previous_audio = ts;
+                last_audio = ts;
+            }
+        }
+        // Two seconds of capture. Both clocks share NTP, so the tags meet.
+        let gap = last_audio.abs_diff(last_video);
+        assert!(
+            gap <= 64,
+            "ntp clocks diverged by {gap}ms (audio {last_audio}, video {last_video})"
+        );
+    }
+
+    #[test]
+    fn a_late_sender_report_does_not_rewind_timestamps() {
+        let mut audio = AudioAssembler::new().unwrap();
+        let mut video = VideoAssembler::new();
+        let mut timeline = Timeline::new();
+        let span = opus_span();
+        let mut audio_rtp = 0u64;
+        let mut last_audio = 0u32;
+        let mut last_video = 0u32;
+        let mut saw_audio = false;
+        for step in 0..50 {
+            last_video = open_picture(&mut video, &mut timeline, step * 20);
+            assert!(last_video >= last_audio || !saw_audio);
+            let packets = audio.push(
+                WARM_OPUS,
+                RtpStamp::audio_rtp(audio_rtp, None),
+                &mut timeline,
+            );
+            audio_rtp += span;
+            for ts in audio_timestamps(&packets) {
+                assert!(ts >= last_audio);
+                last_audio = ts;
+                saw_audio = true;
+            }
+        }
+        // The report says this audio was captured 300ms before the video it was
+        // pinned to. Following it would rewind the AAC timestamps.
+        let ntp0 = 5_000_000i64;
+        let video_sr = (0u64, ntp0);
+        let audio_sr = (0u64, ntp0 - 300);
+        let video_rtp = 50u64 * 20 * 90;
+        let frame = video.push_at(
+            &camera_pframe(),
+            RtpStamp::new(video_rtp, 90_000, true, Some(video_sr)),
+            false,
+            &mut timeline,
+        );
+        let video_ts = frame.last().expect("frame").timestamp;
+        assert!(
+            video_ts >= last_video,
+            "video rewound from {last_video} to {video_ts}"
+        );
+        last_video = video_ts;
+        let packets = audio.push(
+            WARM_OPUS,
+            RtpStamp::audio_rtp(audio_rtp, Some(audio_sr)),
+            &mut timeline,
+        );
+        audio_rtp += span;
+        for ts in audio_timestamps(&packets) {
+            assert!(
+                ts >= last_audio,
+                "sender report rewound audio from {last_audio} to {ts}"
+            );
+            last_audio = ts;
+        }
+        for step in 1u64..25 {
+            let rtp = video_rtp + step * 20 * 90;
+            let frame = video.push_at(
+                &camera_pframe(),
+                RtpStamp::new(rtp, 90_000, true, Some(video_sr)),
+                false,
+                &mut timeline,
+            );
+            let ts = frame.last().expect("frame").timestamp;
+            assert!(ts >= last_video);
+            last_video = ts;
+            let packets = audio.push(
+                WARM_OPUS,
+                RtpStamp::audio_rtp(audio_rtp, Some(audio_sr)),
+                &mut timeline,
+            );
+            audio_rtp += span;
+            for ts in audio_timestamps(&packets) {
+                assert!(ts >= last_audio);
+                last_audio = ts;
+            }
+        }
     }
 
     #[test]
