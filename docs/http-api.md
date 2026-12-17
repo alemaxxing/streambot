@@ -121,13 +121,14 @@ curl -sS http://127.0.0.1:8080/api/status \
 
 `ingest.width` and `ingest.height` are the picture size from the latest video sequence header. `ingest.fps` is the video frame rate over the last 2 seconds of frame timestamps. Each is `null` when nothing is publishing, or before that value is known.
 
-`ingest.warnings` is a list of strings. Stream Bot sets it only while the source is `rtmp`, and clears it otherwise. The bytes are still forwarded. The strings are:
+`ingest.warnings` is a list of strings. Stream Bot sets it only while the source is `rtmp`, and clears it otherwise. H.264/AVC tags are still forwarded. A video tag that is not H.264/AVC is not relayed. The strings are:
 
 | Warning | When it appears |
 | --- | --- |
 | `keyframe interval is over 4s` | Two video keyframes are more than 4 seconds apart. An interval of exactly 4 seconds does not warn. |
 | `audio is not AAC` | An audio tag's format is not AAC. |
 | `audio sample rate is not 44.1 or 48 kHz` | An AAC sequence header names another sample rate. |
+| `v1 only supports H.264/AVC. Set the encoder to H.264/AVC` | The video tag is Enhanced RTMP or a codec other than AVC. |
 
 `destinations` lists saved destinations, then command-line destinations from `--dest` and `STREAMBOT_DEST`. Each row is:
 

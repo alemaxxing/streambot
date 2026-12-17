@@ -119,10 +119,53 @@ impl PublishError {
 
 type Meter = Arc<StdMutex<SlidingBytes>>;
 
-/// 1s, then 2s. A long outage is probed every 2s. `attempt` starts at 1.
-pub(crate) fn backoff_delay(attempt: u32) -> Duration {
-    let shift = attempt.saturating_sub(1).min(1);
-    Duration::from_secs(1u64 << shift)
+/// Base wait for `attempt`, which starts at 1: 1s, 2s, 4s, 8s, 16s, 32s, then 60s.
+fn backoff_base_ms(attempt: u32) -> u64 {
+    let shift = attempt.saturating_sub(1).min(6);
+    (1_000u64 << shift).min(60_000)
+}
+
+/// ±25% of [`backoff_base_ms`], capped at 60s. `salt` is mixed with `attempt`
+/// so two destinations that fail together do not dial on the same tick.
+/// The same pair of inputs always waits the same length.
+pub(crate) fn backoff_delay(attempt: u32, salt: u64) -> Duration {
+    let base = backoff_base_ms(attempt);
+    let swing = base / 4;
+    if swing == 0 {
+        return Duration::from_millis(base);
+    }
+    let span = swing.saturating_mul(2);
+    let offset = backoff_mix(salt, attempt) % span;
+    let ms = if offset < swing {
+        base - swing + offset
+    } else {
+        base.saturating_add(offset - swing).min(60_000)
+    };
+    Duration::from_millis(ms.max(1))
+}
+
+fn backoff_mix(salt: u64, attempt: u32) -> u64 {
+    let mut z = salt
+        .wrapping_add(u64::from(attempt))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn backoff_salt(name: &str) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01B3);
+    }
+    hash
+}
+
+/// A failure while `live` starts the series over at attempt 1.
+fn next_backoff_attempt(was_live: bool, attempt: u32) -> u32 {
+    let base = if was_live { 0 } else { attempt };
+    base.saturating_add(1)
 }
 
 pub(crate) async fn run(
@@ -371,7 +414,7 @@ async fn supervise(
                     break;
                 };
                 log_state(&dest, &state, &sink);
-                tokio::time::sleep(backoff_delay(attempt)).await;
+                tokio::time::sleep(backoff_delay(attempt, backoff_salt(dest.name()))).await;
             }
             Err(err) => {
                 if !err.is_cancelled() {
@@ -466,16 +509,13 @@ async fn drive(
                 if weak.upgrade().is_none() {
                     continue;
                 }
-                if matches!(state, Phase::Live { .. }) {
-                    attempt = 0;
-                }
-                attempt = attempt.saturating_add(1);
+                attempt = next_backoff_attempt(matches!(state, Phase::Live { .. }), attempt);
                 state = match state.fail(attempt, error) {
                     Ok(next) => next,
                     Err(current) => current,
                 };
                 log_state(&dest, &state, &sink);
-                tokio::time::sleep(backoff_delay(attempt)).await;
+                tokio::time::sleep(backoff_delay(attempt, backoff_salt(dest.name()))).await;
             }
         }
     }
@@ -577,10 +617,51 @@ mod tests {
     }
 
     #[test]
-    fn backoff_probes_every_two_seconds_after_the_first() {
-        assert_eq!(backoff_delay(1), Duration::from_secs(1));
-        assert_eq!(backoff_delay(2), Duration::from_secs(2));
-        assert_eq!(backoff_delay(3), Duration::from_secs(2));
-        assert_eq!(backoff_delay(30), Duration::from_secs(2));
+    fn backoff_doubles_until_a_minute_and_a_live_failure_starts_over() {
+        assert_eq!(backoff_base_ms(1), 1_000);
+        assert_eq!(backoff_base_ms(2), 2_000);
+        assert_eq!(backoff_base_ms(3), 4_000);
+        assert_eq!(backoff_base_ms(4), 8_000);
+        assert_eq!(backoff_base_ms(5), 16_000);
+        assert_eq!(backoff_base_ms(6), 32_000);
+        assert_eq!(backoff_base_ms(7), 60_000);
+        assert_eq!(backoff_base_ms(30), 60_000);
+
+        let mut distinct = std::collections::BTreeSet::new();
+        for salt in 0..32u64 {
+            for attempt in 1..8 {
+                let delay = backoff_delay(attempt, salt);
+                let base = backoff_base_ms(attempt);
+                let low = u128::from(base - base / 4);
+                let high = u128::from((base + base / 4).min(60_000));
+                let ms = delay.as_millis();
+                assert!(
+                    (low..=high).contains(&ms),
+                    "attempt {attempt} salt {salt} waited {ms}ms, want {low}..={high}"
+                );
+                assert!(delay <= Duration::from_secs(60));
+                distinct.insert(delay);
+            }
+            assert_eq!(backoff_delay(4, salt), backoff_delay(4, salt));
+        }
+        assert!(
+            distinct.len() > 8,
+            "jitter did not spread retries: {distinct:?}"
+        );
+
+        assert_eq!(next_backoff_attempt(true, 12), 1);
+        assert_eq!(next_backoff_attempt(false, 3), 4);
+        let again = backoff_delay(next_backoff_attempt(true, 40), 3);
+        assert!(again >= Duration::from_millis(750));
+        assert!(again <= Duration::from_millis(1_250));
+        let names = ["twitch", "youtube", "kick"];
+        let mut by_name = std::collections::BTreeSet::new();
+        for name in names {
+            by_name.insert(backoff_delay(2, backoff_salt(name)));
+        }
+        assert!(
+            by_name.len() > 1,
+            "destinations shared one retry delay: {by_name:?}"
+        );
     }
 }

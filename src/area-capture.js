@@ -7,7 +7,9 @@
  * returns just the chosen rectangle. Width and height are forced to even
  * numbers because H264 rejects odd dimensions. There is no recording and no
  * transcoding: the result is a MediaStream the page can hand to a WHIP
- * RTCPeerConnection.
+ * RTCPeerConnection. A hidden tab throttles requestVideoFrameCallback, so the
+ * crop then draws from a worker timer at the target frame rate and returns to
+ * the video callback when the tab is visible.
  *
  * How that page should call this:
  *
@@ -242,6 +244,42 @@ export function regionForSourceSize(rect, baseWidth, baseHeight, nextWidth, next
   );
 }
 
+/** Which clock `cropStream` uses. Hidden tabs throttle video and animation frames. */
+export function captureClock(hidden, hasVideoFrameCallback) {
+  if (hidden) return "timer";
+  if (hasVideoFrameCallback) return "video";
+  return "raf";
+}
+
+/** Milliseconds between draws while the page is hidden. `fps` 0 uses 30. */
+export function hiddenFrameDelayMs(fps) {
+  const rate = fps > 0 ? fps : 30;
+  return Math.max(1, Math.round(1000 / rate));
+}
+
+function startHiddenClock(intervalMs, onTick) {
+  const interval = Math.max(1, Math.round(intervalMs));
+  const script = "setInterval(function(){postMessage(0)}," + interval + ")";
+  try {
+    const blob = new Blob([script], { type: "application/javascript" });
+    const url = URL.createObjectURL(blob);
+    const worker = new Worker(url);
+    worker.onmessage = function () {
+      onTick();
+    };
+    return function () {
+      worker.onmessage = null;
+      worker.terminate();
+      URL.revokeObjectURL(url);
+    };
+  } catch {
+    const id = setInterval(onTick, interval);
+    return function () {
+      clearInterval(id);
+    };
+  }
+}
+
 /**
  * Crop `displayStream` to `rect` (source pixels; null is the full frame) and
  * return a MediaStream. The video track is canvas.captureStream at `options.fps`
@@ -319,14 +357,29 @@ export async function cropStream(displayStream, rect, options) {
   let stopped = false;
   let frameId = 0;
   let frameKind = "";
-  const stopOutput = () => {
-    if (stopped) return;
-    stopped = true;
+  let stopTimer = null;
+  let arm = () => {};
+  const clearPending = () => {
+    if (stopTimer) {
+      stopTimer();
+      stopTimer = null;
+    }
     if (frameKind === "video" && typeof video.cancelVideoFrameCallback === "function") {
       video.cancelVideoFrameCallback(frameId);
     } else if (frameKind === "raf") {
       cancelAnimationFrame(frameId);
     }
+    frameKind = "";
+    frameId = 0;
+  };
+  const onVisibility = () => {
+    if (!stopped) arm();
+  };
+  const stopOutput = () => {
+    if (stopped) return;
+    stopped = true;
+    document.removeEventListener("visibilitychange", onVisibility);
+    clearPending();
     sourceTrack.removeEventListener("ended", stopOutput);
     const produced = output.getVideoTracks();
     for (let i = 0; i < produced.length; i++) {
@@ -337,32 +390,52 @@ export async function cropStream(displayStream, rect, options) {
   };
   // Canvas capture tracks set readyState to "ended" without firing the event,
   // so the draw loop watches both. getDisplayMedia does fire "ended".
-  const tick = () => {
-    if (stopped) return;
+  const outputIsEnded = () => {
+    if (sourceTrack.readyState === "ended") return true;
     const produced = output.getVideoTracks();
-    let outputEnded = false;
     for (let i = 0; i < produced.length; i++) {
-      if (produced[i].readyState === "ended") outputEnded = true;
+      if (produced[i].readyState === "ended") return true;
     }
-    if (sourceTrack.readyState === "ended" || outputEnded) {
-      stopOutput();
+    return false;
+  };
+  arm = () => {
+    if (stopped) return;
+    clearPending();
+    const mode = captureClock(
+      typeof document !== "undefined" && document.hidden,
+      typeof video.requestVideoFrameCallback === "function",
+    );
+    if (mode === "timer") {
+      frameKind = "timer";
+      stopTimer = startHiddenClock(hiddenFrameDelayMs(fps), () => {
+        if (stopped || !document.hidden) return;
+        if (outputIsEnded()) {
+          stopOutput();
+          return;
+        }
+        draw();
+      });
       return;
     }
-    draw();
-    schedule();
-  };
-  const schedule = () => {
-    if (stopped) return;
-    // Follow the source frames. requestAnimationFrame is the display clock.
-    if (typeof video.requestVideoFrameCallback === "function") {
+    const next = () => {
+      if (stopped) return;
+      if (outputIsEnded()) {
+        stopOutput();
+        return;
+      }
+      draw();
+      arm();
+    };
+    if (mode === "video") {
       frameKind = "video";
-      frameId = video.requestVideoFrameCallback(() => tick());
-    } else {
-      frameKind = "raf";
-      frameId = requestAnimationFrame(tick);
+      frameId = video.requestVideoFrameCallback(next);
+      return;
     }
+    frameKind = "raf";
+    frameId = requestAnimationFrame(next);
   };
-  schedule();
+  arm();
+  document.addEventListener("visibilitychange", onVisibility);
   sourceTrack.addEventListener("ended", stopOutput);
   const produced = output.getVideoTracks();
   for (let i = 0; i < produced.length; i++) produced[i].addEventListener("ended", stopOutput);
