@@ -6,6 +6,6 @@
     "test:area": "node --test tests/area-capture.test.mjs tests/area-capture.browser.mjs"
   },
   "devDependencies": {
-    "puppeteer-core": "26.2.0"
+    "puppeteer-core": "26.3.0"
   }
 }
