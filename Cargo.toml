@@ -25,7 +25,7 @@ bytes = "1"
 chacha20poly1305 = "0.11.0"
 dirs = "7.0.0"
 futures-util = "0.3.34"
-kodecs-rtmp = "0.4"
+kodecs-rtmp = "0.7"
 libc = "0.2"
 rand = "0.10.5"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
