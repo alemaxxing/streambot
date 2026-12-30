@@ -208,12 +208,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "byteorder"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
-
-[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -888,14 +882,11 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.4.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872ab362a1eb2e218d244789c0e5dbd1d82674bdb98b0d3e7ebc0e9a3a5dbd85"
+checksum = "ff64021d7cd1d475126c0aaccde2373eda0700ff6015bd22b0e691a56d83a526"
 dependencies = [
- "byteorder",
  "bytes",
- "rand 0.10.5",
- "rind",
  "thiserror",
 ]
 
@@ -910,35 +901,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libcrux-hacl-rs"
-version = "0.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "762189c1588b1b79ebd035cb7685d9c4eb5ecf4a8cd39806e33f3850ac25bc8c"
-dependencies = [
- "libcrux-macros",
-]
-
-[[package]]
-name = "libcrux-macros"
-version = "0.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2afdd4da30d6e23f76bd6f3ad61be5c773720349eef3e791f8b79cfea3fe1436"
-dependencies = [
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "libcrux-poly1305"
-version = "0.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "095f778be28b50af4c32887b31c8cc1911c8cd3cb3d51529232f17434cb90c20"
-dependencies = [
- "libcrux-hacl-rs",
- "libcrux-macros",
-]
 
 [[package]]
 name = "libredox"
@@ -1307,22 +1269,6 @@ checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
  "crypto-bigint",
  "hmac",
-]
-
-[[package]]
-name = "rind"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc8cb87a3726642d42df517cd0e805eff1a068457c088feefa26977a72d66c80"
-dependencies = [
- "cfg-if",
- "curve25519-dalek",
- "fiat-crypto",
- "getrandom 0.4.4",
- "libc",
- "libcrux-hacl-rs",
- "libcrux-macros",
- "libcrux-poly1305",
 ]
 
 [[package]]
