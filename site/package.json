@@ -15,7 +15,7 @@
     "@astrojs/markdown-satteri": "^0.5.0",
     "@astrojs/sitemap": "^3.7.8",
     "@resvg/resvg-js": "^2.6.2",
-    "astro": "^7.5.2",
+    "astro": "^7.5.3",
     "mermaid": "^12.4.1",
     "playwright": "^1.66.0",
     "satori": "^0.65.0"
